@@ -39,4 +39,4 @@
   gEfiRealTimeClockArchProtocolGuid
 
 [Depex]
-  TRUE
+  gEfiRuntimeArchProtocolGuid

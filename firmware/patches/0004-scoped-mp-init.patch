@@ -1,3 +1,28 @@
+diff --git a/UefiCpuPkg/CpuDxe/CpuDxe.c b/UefiCpuPkg/CpuDxe/CpuDxe.c
+index 472de55..25c92d9 100644
+--- a/UefiCpuPkg/CpuDxe/CpuDxe.c
++++ b/UefiCpuPkg/CpuDxe/CpuDxe.c
+@@ -720,13 +720,17 @@ InitInterruptDescriptorTable (
+ 
+   AsmReadIdtr (&IdtDescriptor);
+   IdtEntryCount = (IdtDescriptor.Limit + 1) / sizeof (IA32_IDT_GATE_DESCRIPTOR);
+-  if (IdtEntryCount < CPU_INTERRUPT_NUM) {
++  if ((IdtDescriptor.Base == 0) || (IdtEntryCount < CPU_INTERRUPT_NUM)) {
+     //
+-    // Increase Interrupt Descriptor Table and Copy the old IDT table in
++    // SideKernel Patch 0004: Always allocate a private IDT if IDTR.Base == 0
++    // (hardware INIT-SIPI-SIPI reset sets Base=0, Limit=0xFFFF) so CpuDxe
++    // never reads or overwrites host Linux physical page 0.
+     //
+     IdtTable = AllocateZeroPool (sizeof (IA32_IDT_GATE_DESCRIPTOR) * CPU_INTERRUPT_NUM);
+     ASSERT (IdtTable != NULL);
+-    CopyMem (IdtTable, (VOID *)IdtDescriptor.Base, sizeof (IA32_IDT_GATE_DESCRIPTOR) * IdtEntryCount);
++    if ((IdtDescriptor.Base != 0) && (IdtEntryCount > 0)) {
++      CopyMem (IdtTable, (VOID *)IdtDescriptor.Base, sizeof (IA32_IDT_GATE_DESCRIPTOR) * IdtEntryCount);
++    }
+ 
+     //
+     // Load Interrupt Descriptor Table
 diff --git a/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c b/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c
 index 7fa997c..c8b6bad 100644
 --- a/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c

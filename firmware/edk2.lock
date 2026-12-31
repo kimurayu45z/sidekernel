@@ -42,16 +42,16 @@ summary = "Remove IoWrite8(0x21, 0xFF) and IoWrite8(0xA1, 0xFF) legacy 8259 PIC 
 order = 4
 name = "0004-scoped-mp-init.patch"
 status = "verified"
-sha256 = "6af8ae0edd769fa77e9598c13dd9fe231f1934f48f37a77a0b956a34e73ad670"
-targets = ["UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c", "UefiCpuPkg/Library/MpInitLib/MpLib.c", "UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm"]
+sha256 = "64fa95a63bb02e5efa86c0361d687453a009f14273382038b469a036920ae5ce"
+targets = ["UefiCpuPkg/CpuDxe/CpuDxe.c", "UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c", "UefiCpuPkg/Library/MpInitLib/MpLib.c", "UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm"]
 summary = "Eliminate broadcast INIT-SIPI-SIPI, IA32_APIC_BASE (0x1B) writes, and SEV-ES GHCB/VMGEXIT; enforce constant-ECX x2APIC writes and NO_SHORTHAND ICR mask"
 
 [[patches]]
 order = 5
 name = "0005-local-timers.patch"
 status = "verified"
-sha256 = "69453996dd353f6e88ab49a513ed8035964883b09757054f105f64b691104072"
-targets = ["UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
+sha256 = "65be3175d6ac0a60c0adf3c855dcc9ed2ac407a2d1c797bcb94890a7f8057cf8"
+targets = ["UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c", "UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
 summary = "Select LocalApicTimerDxe and CPU-based timer libraries; exclude HPET, PM timer, PIT, and legacy RTC"
 
 [[patches]]
@@ -74,9 +74,9 @@ summary = "Replace ResetSystemLib and PcatRealTimeClockRuntimeDxe with SideKerne
 order = 8
 name = "0008-remove-shared-platform-io.patch"
 status = "verified"
-sha256 = "ce9fd3d0594796cde6f61d95233343c46d767e697f02078e058f81a51dd1d7c6"
+sha256 = "77d42d6dadc006a94283e29c546650accf3e1760154607927c6d6bf4481bc51c"
 targets = ["UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
-summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 34-module runtime-complete closure with MmioOnlyCpuIo2Dxe, HiiDatabaseDxe, EnglishDxe, and BDSFV in FD"
+summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 35-module runtime-complete closure with MmioOnlyCpuIo2Dxe, CapsuleRuntimeDxe, HiiDatabaseDxe, EnglishDxe, and BDSFV in FD"
 
 [[artifacts]]
 path = "SideKernelPayload.dsc.in"
@@ -161,7 +161,7 @@ sha256 = "5f7042bbcd6515f4aadd3076e1019a9559a6d6b457bbedc7feaf3a8754754b32"
 [[artifacts]]
 path = "SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf"
 kind = "edk2_module_inf"
-sha256 = "aafdfda2e9d75cc819e742c432b64fec7c4ffdf54a4fee7cbb6011573922a96c"
+sha256 = "fe5316bcda1afa676bfc33365a9c1ffb4acdb45f04cba6bae711a2f1d2d5edb8"
 
 [[artifacts]]
 path = "SideKernelPkg/SideKernelPkg.dec"
@@ -211,12 +211,12 @@ sha256 = "be43c1eac9f0035053451b3b6a6c6c8670fb1b1f77b8a4e1cd20c29a3b70f579"
 [[artifacts]]
 path = "patches/0004-scoped-mp-init.patch"
 kind = "edk2_patch"
-sha256 = "6af8ae0edd769fa77e9598c13dd9fe231f1934f48f37a77a0b956a34e73ad670"
+sha256 = "64fa95a63bb02e5efa86c0361d687453a009f14273382038b469a036920ae5ce"
 
 [[artifacts]]
 path = "patches/0005-local-timers.patch"
 kind = "edk2_patch"
-sha256 = "69453996dd353f6e88ab49a513ed8035964883b09757054f105f64b691104072"
+sha256 = "65be3175d6ac0a60c0adf3c855dcc9ed2ac407a2d1c797bcb94890a7f8057cf8"
 
 [[artifacts]]
 path = "patches/0006-scoped-pci.patch"
@@ -231,7 +231,7 @@ sha256 = "5df6b04a070ef66ab807fa946d95dcb858d2e417006fdcbf9da73a365298f8cd"
 [[artifacts]]
 path = "patches/0008-remove-shared-platform-io.patch"
 kind = "edk2_patch"
-sha256 = "ce9fd3d0594796cde6f61d95233343c46d767e697f02078e058f81a51dd1d7c6"
+sha256 = "77d42d6dadc006a94283e29c546650accf3e1760154607927c6d6bf4481bc51c"
 
 [[artifacts]]
 path = "policy/libraries.toml"
@@ -241,4 +241,4 @@ sha256 = "7af4db869100086beef872cb0c5c20b20090cae71f1da82febf8efa8aa513314"
 [[artifacts]]
 path = "policy/modules.toml"
 kind = "policy"
-sha256 = "28d64a22d5dc840974ca2cefb309480dfa85626124eae66291c5d68569fdd125"
+sha256 = "c0c53e34e4c98a3ffb63ace1e862f8f055440df1a668dd57b47681ef8812a49f"

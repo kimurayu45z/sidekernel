@@ -1709,6 +1709,18 @@ mod tests {
     }
 
     #[test]
+    fn pi_hob_type_constants_match_edk2_pihob_h() {
+        // Regression guard against Stage 2 live QEMU TCG finding where EFI_HOB_TYPE_CPU was 0x0009
+        // (`EFI_HOB_TYPE_FV2`) instead of PI spec `0x0006`, causing DxeCore GCD to drop all HOBs.
+        assert_eq!(EFI_HOB_TYPE_HANDOFF, 0x0001u16);
+        assert_eq!(EFI_HOB_TYPE_MEMORY_ALLOCATION, 0x0002u16);
+        assert_eq!(EFI_HOB_TYPE_RESOURCE_DESCRIPTOR, 0x0003u16);
+        assert_eq!(EFI_HOB_TYPE_GUID_EXTENSION, 0x0004u16);
+        assert_eq!(EFI_HOB_TYPE_CPU, 0x0006u16);
+        assert_eq!(EFI_HOB_TYPE_END_OF_HOB_LIST, 0xFFFFu16);
+    }
+
+    #[test]
     fn m7_3a_c_and_rust_workspace_selection_match_bit_for_bit_over_binary_hobs() {
         use std::io::Write;
         use std::path::PathBuf;

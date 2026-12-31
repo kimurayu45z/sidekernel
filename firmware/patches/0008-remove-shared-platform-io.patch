@@ -1,5 +1,5 @@
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
-index b66981a..58e7286 100644
+index b66981a..e57aeb1 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.dsc
 +++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
 @@ -23,7 +23,7 @@
@@ -165,7 +165,7 @@ index b66981a..58e7286 100644
    gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate|$(UART_DEFAULT_BAUD_RATE)
    gEfiMdePkgTokenSpaceGuid.PcdUartDefaultDataBits|$(UART_DEFAULT_DATA_BITS)
    gEfiMdePkgTokenSpaceGuid.PcdUartDefaultParity|$(UART_DEFAULT_PARITY)
-@@ -969,59 +956,20 @@
+@@ -969,43 +956,8 @@
    SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
  !endif
  
@@ -210,11 +210,7 @@ index b66981a..58e7286 100644
  
    MdeModulePkg/Universal/Metronome/Metronome.inf
    MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
-   MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
--  MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
-   MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
- !if $(DISABLE_RESET_SYSTEM) == FALSE
-   MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+@@ -1017,11 +969,8 @@
  !endif
    # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
    SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
@@ -227,7 +223,7 @@ index b66981a..58e7286 100644
    #
    MdeModulePkg/Universal/PCD/Dxe/Pcd.inf {
      <LibraryClasses>
-@@ -1029,35 +977,12 @@
+@@ -1029,35 +978,12 @@
    }
  
    MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
@@ -263,7 +259,7 @@ index b66981a..58e7286 100644
  
    #
    # PCI Support
-@@ -1069,52 +994,23 @@
+@@ -1069,52 +995,23 @@
    }
  
    #
@@ -318,7 +314,7 @@ index b66981a..58e7286 100644
  
    #
    # ISA Support
-@@ -1201,6 +1097,8 @@
+@@ -1201,6 +1098,8 @@
  
  [Components.X64]
    UefiCpuPkg/CpuDxe/CpuDxe.inf
@@ -328,7 +324,7 @@ index b66981a..58e7286 100644
    # SideKernel Patch 0005: LocalApicTimerDxe only (HpetTimerDxe excluded).
    OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf {
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
-index 1edb1f9..a6722db 100644
+index 1edb1f9..549bafa 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.fdf
 +++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
 @@ -30,8 +30,16 @@ ErasePolarity = 1
@@ -384,18 +380,15 @@ index 1edb1f9..a6722db 100644
    INF MdeModulePkg/Universal/Metronome/Metronome.inf
    # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
    INF SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
-@@ -191,9 +196,9 @@ INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntime
- !endif
- 
- INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
--INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+@@ -194,6 +199,7 @@ INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+ INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
  INF MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
  INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
 +INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
  
  !if $(DISABLE_RESET_SYSTEM) == FALSE
  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
-@@ -238,25 +243,8 @@ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+@@ -238,25 +244,8 @@ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
    !endif
  !endif
  
@@ -421,7 +414,7 @@ index 1edb1f9..a6722db 100644
  #
  # PCI Support
  #
-@@ -299,41 +287,19 @@ INF UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
+@@ -299,41 +288,19 @@ INF UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
  #
  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf

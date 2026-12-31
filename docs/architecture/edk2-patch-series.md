@@ -10,7 +10,7 @@ This document specifies the exact 8 ordered upstream patches checked into `firmw
    - Reproducible offline container (`tools/edk2-builder/Dockerfile.edk2-builder`, run with `--network=none --memory=6g --cpus=4` and zero private keys mounted) uses a 4-directory topology (`/inputs/edk2:ro`, `/inputs/firmware:ro`, `/work/stage_hash`, `/work/build_ws` with `PACKAGES_PATH=/work/build_ws:/inputs/firmware`) to compute `patched_source_tree_sha256` (`SKTREE-V1`), compile `CLANGDWARF-NOPIE` (`-flto`, `-ffile-prefix-map`, `-Wl,--build-id=none`, `--gc-sections`), emit raw `BuildReport.raw.txt` (`-Y PCD -Y LIBRARY -Y FLASH -Y DEPEX`), and package fixed-address `SideKernelPayload.elf` at `--LoadAddress 0x40000000` (1 GiB physical base).
    - **Flat Uncompressed FV Requirement**: `[FV.DXEFV]` and `[FV.BDSFV]` are flat uncompressed PI 1.10 FFS2 volumes (`FvForceRebase = FALSE`, zero outer LZMA `EFI_SECTION_GUID_DEFINED` -> `EFI_SECTION_FIRMWARE_VOLUME_IMAGE` wrapper) so `enumerate_pi_fv_ffs_members` audits every multi-section PI FFS2/FFS3 file (`DXE_DEPEX` + `PE32` + `UI`/`VERSION`, plus `PcdDxe`'s `RAW` PCD DB and `APRIORI DXE` GUID validation) byte-for-byte against each compiled `.efi` module.
    - Detached host signing (`tools/edk2-builder/sign-build-record.sh`) produces the 64-byte raw Ed25519 signature (`build-record.toml.sig`) over `"sidekernel-edk2-build-record-v1\n<sha256>\n"`.
-   - `mint_production_firmware_evidence` enforces all 8 patches `"verified"` (with exact unified-diff header targets matching `edk2.lock`), `attestation.status == "verified"`, Ed25519 verification, exact `SKTREE-V1` `patched_source_tree_sha256` match, 1:1 ELF64/PI FFS2+FFS3 bijection across all 34 resolved modules, and `LC_ALL=C objdump -d -M intel` confirming zero forbidden I/O (`in`/`out`/`ins*`/`outs*`), zero HPET MMIO (`0xFED00000..=0xFED003FF`), zero forbidden platform MSRs (`0x1B`, `0x79`, `0x200..0x2FF` excl. `0x277`), and zero broadcast IPIs across all 35 x86-64 binaries.
+   - `mint_production_firmware_evidence` enforces all 8 patches `"verified"` (with exact unified-diff header targets matching `edk2.lock`), `attestation.status == "verified"`, Ed25519 verification, exact `SKTREE-V1` `patched_source_tree_sha256` match, 1:1 ELF64/PI FFS2+FFS3 bijection across all 35 resolved modules, and `LC_ALL=C objdump -d -M intel` confirming zero forbidden I/O (`in`/`out`/`ins*`/`outs*`), zero HPET MMIO (`0xFED00000..=0xFED003FF`), zero forbidden platform MSRs (`0x1B`, `0x79`, `0x200..0x2FF` excl. `0x277`), and zero broadcast IPIs across all 36 x86-64 binaries.
 
 ## 2. Ordered Patch Specifications (`0001`–`0008`)
 
@@ -30,13 +30,13 @@ This document specifies the exact 8 ordered upstream patches checked into `firmw
 - **Gate**: `audit_x86_disassembly` forbids all I/O to ports `0x20`, `0x21`, `0xA0`, `0xA1` (`AuditCategory::LegacyPicIo`).
 
 ### `0004-scoped-mp-init.patch`
-- **Targets**: `UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c`, `UefiCpuPkg/Library/MpInitLib/MpLib.c`, `UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm`
-- **Change**: Eliminate broadcast `INIT-SIPI-SIPI` (`Destination Shorthand = 0b10 / 0b11`) AP discovery; enumerate APs from MADT with directed physical IPIs; disable `SetApicMode`/`SetLocalApicBaseAddress`/`SwitchBSPWorker` `IA32_APIC_BASE (0x1B)` writes; replace AMD SEV-ES GHCB (`0xC0010130`)/`vmgexit` routines with bare-metal stubs while preserving `SwitchToRealProc`; dispatch only the 7 core-local x2APIC MSRs (`0x80B`, `0x80F`, `0x832`, `0x835`, `0x836`, `0x838`, `0x83E`) with compile-time constant `ECX`; enforce `NO_SHORTHAND` (`andl $0xfff3ffff, %eax`) immediately before `wrmsr 0x830` in `SendIpi`.
-- **Gate**: `PcdFirstTimeWakeUpAPsBySipi = FALSE` + `audit_x86_disassembly` basic-block tracking (`push <imm>; pop rcx`, `rdmsr`-preserving `ecx`, and hardware-masked `0x830`).
+- **Targets**: `UefiCpuPkg/CpuDxe/CpuDxe.c`, `UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c`, `UefiCpuPkg/Library/MpInitLib/MpLib.c`, `UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm`
+- **Change**: Eliminate broadcast `INIT-SIPI-SIPI` (`Destination Shorthand = 0b10 / 0b11`) AP discovery; enumerate APs from MADT with directed physical IPIs; guard `CpuDxe` `InitInterruptDescriptorTable()` against hardware-reset `IDTR { Base = 0, Limit = 0xFFFF }` so `CpuDxe` always allocates a partition-private IDT and never reads or overwrites host Linux physical page 0; disable `SetApicMode`/`SetLocalApicBaseAddress`/`SwitchBSPWorker` `IA32_APIC_BASE (0x1B)` writes; replace AMD SEV-ES GHCB (`0xC0010130`)/`vmgexit` routines with bare-metal stubs while preserving `SwitchToRealProc`; dispatch only the 7 core-local x2APIC MSRs (`0x80B`, `0x80F`, `0x832`, `0x835`, `0x836`, `0x838`, `0x83E`) with compile-time constant `ECX`; enforce `NO_SHORTHAND` (`andl $0xfff3ffff, %eax`) immediately before `wrmsr 0x830` in `SendIpi`.
+- **Gate**: `PcdFirstTimeWakeUpAPsBySipi = FALSE` + `audit_x86_disassembly` basic-block tracking (`push <imm>; pop rcx`, `rdmsr`-preserving `ecx`, and hardware-masked `0x830`) + Stage 2 QEMU TCG 3-CPU multikernel verification.
 
 ### `0005-local-timers.patch`
-- **Targets**: `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
-- **Change**: Bind `TimerLib` to `UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf`, include `OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf`, and exclude HPET, ACPI PM Timer, 8254 PIT (`0x40..0x43`), and legacy RTC timer paths.
+- **Targets**: `UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c`, `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
+- **Change**: Bind `TimerLib` to `UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf`, add CPUID leaf `0x16` / nominal `PcdCpuCoreCrystalClockFrequency * 100` fallback when CPUID leaf `0x15` returns zero (preventing 0 Hz `CheckTimeout` deadlock in `MpInitLib` on AMD/older Intel/TCG), include `OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf`, and exclude HPET, ACPI PM Timer, 8254 PIT (`0x40..0x43`), and legacy RTC timer paths.
 - **Gate**: Level C library/module policy + `PcdFSBClock` / `PcdCpuCoreCrystalClockFrequency` validation + `audit_x86_disassembly` (`AuditCategory::HpetAccess` / `ForbiddenLegacyIo`).
 
 ### `0006-scoped-pci.patch`
@@ -46,10 +46,23 @@ This document specifies the exact 8 ordered upstream patches checked into `firmw
 
 ### `0007-private-runtime.patch`
 - **Targets**: `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
-- **Change**: Replace `ResetSystemLib` with `SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf`, replace `PcatRealTimeClockRuntimeDxe` with `SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf`, and enable `PcdEmuVariableNvModeEnable = TRUE` (zero host SPI flash / CMOS `0x70`/`0x71` / `0xCF9` access).
-- **Gate**: Mandatory 7-class Level C policy + host ASan/UBSan C tests (`test_clock_runtime.c` 12/12, `test_reset_lib.c` 6/6) + zero `0x70`/`0x71`/`0xCF9` I/O.
+- **Change**: Replace `ResetSystemLib` with `SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf`, replace `PcatRealTimeClockRuntimeDxe` with `SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf` (`[Depex] gEfiRuntimeArchProtocolGuid` so `gBS->CalculateCrc32` is registered by `RuntimeDxe` first), and enable `PcdEmuVariableNvModeEnable = TRUE` (zero host SPI flash / CMOS `0x70`/`0x71` / `0xCF9` access).
+- **Gate**: Mandatory 7-class Level C policy + host ASan/UBSan C tests (`test_clock_runtime.c` 12/12, `test_reset_lib.c` 6/6) + zero `0x70`/`0x71`/`0xCF9` I/O + Stage 2 live `SKCK` v2 `GetTime` verification.
 
 ### `0008-remove-shared-platform-io.patch`
 - **Targets**: `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
-- **Change**: Bind `DebugLib` -> `BaseDebugLibNull`, `SerialPortLib` -> `BaseSerialPortLibNull`, `MtrrLib` -> `SideKernelPkg/Library/ReadOnlyMtrrLib`, `MicrocodeLib` -> `SideKernelPkg/Library/MicrocodeLibNull`; include `SideKernelPkg/MmioOnlyCpuIo2Dxe`, `HiiDatabaseDxe`, and `EnglishDxe` for complete 34-module DXE/BDS/FAT32 runtime dispatch; include `BDSFV` in `[FD.UefiPayload]`; exclude SIO, PS/2 (`0x60`/`0x64`), COM UART (`0x3F8`/`0x2F8`), Option ROM execution, microcode updates (`PcdCpuMicrocodePatchAddress = 0`, `PcdCpuMicrocodePatchRegionSize = 0`), and global MTRR mutation.
-- **Gate**: Mandatory 7-class Level C policy + 14-PCD policy + 35-binary disassembly audit (0 errors, 0 manual reviews).
+- **Change**: Bind `DebugLib` -> `BaseDebugLibNull`, `SerialPortLib` -> `BaseSerialPortLibNull`, `MtrrLib` -> `SideKernelPkg/Library/ReadOnlyMtrrLib`, `MicrocodeLib` -> `SideKernelPkg/Library/MicrocodeLibNull`; include `SideKernelPkg/MmioOnlyCpuIo2Dxe`, `CapsuleRuntimeDxe` (backed by `DxeCapsuleLibNull` for zero I/O, satisfying `CoreAllEfiServicesAvailable()`'s mandatory `gEfiCapsuleArchProtocolGuid`), `HiiDatabaseDxe`, and `EnglishDxe` for complete 35-module DXE/UEFI/BDS/FAT32 runtime dispatch; include `BDSFV` in `[FD.UefiPayload]`; exclude SIO, PS/2 (`0x60`/`0x64`), COM UART (`0x3F8`/`0x2F8`), Option ROM execution, microcode updates (`PcdCpuMicrocodePatchAddress = 0`, `PcdCpuMicrocodePatchRegionSize = 0`), and global MTRR mutation.
+- **Gate**: Mandatory 7-class Level C policy + 14-PCD policy + 36-binary disassembly audit (0 errors, 0 manual reviews).
+
+## 3. Stage 2 Dynamic Boot Verification (Unprivileged Offline Docker + QEMU TCG)
+
+The real Stage 1 ELF (`SideKernelPayload.elf` @ `0x40000000`) and real `stage_partition_artifacts` (`crates/backend-native/examples/stage_qemu_boot.rs`) are verified dynamically inside an unprivileged offline Docker container (`tools/stage2-qemu-harness/Dockerfile.stage2-qemu`, `--network=none --memory=4g --cpus=4`, zero `/dev/kvm`, pure software QEMU TCG `-machine q35,accel=tcg -smp 3 -m 3G`):
+
+- **CPU 0 (Host Linux Sentinel)**: Parks in `cli; hlt` after directed INIT-SIPI-SIPI to APIC ID 1; verified `sentinel=b"HOST"` & `undisturbed=1` after full partition lifecycle.
+- **CPUs 1–2 (Partition BSP + AP)**: Boot `SideKernelPayload.elf` -> `UniversalPayloadEntry` -> `SKOC` workspace -> `DxeCore` -> all 35 DXE/UEFI/BDS modules -> isolated Bus 1 NVMe `01:00.0` (64 MiB GPT+FAT32 ESP) -> `\EFI\BOOT\BOOTX64.EFI` verification oracle (`tools/stage2-qemu-harness/boot_oracle.c`).
+- **Verified Live Assertions (`AllPassed = 1`, `triple_fault = False`)**:
+  1. `EFI_MP_SERVICES_PROTOCOL.GetNumberOfProcessors()` = `(2, 2)` via MADT-scoped directed INIT-SIPI-SIPI.
+  2. `gRT->GetTime()` = `EFI_SUCCESS` (`2026-12-31 12:34:59 UTC`) serviced live over `SKCK` v2 shared pages (`ClockAuthority` seqlock responder, zero CMOS I/O).
+  3. `gRT->SetVariable` / `GetVariable` EMU NV round-trip = `EFI_SUCCESS` (`0x534B3256`).
+  4. `EFI_CPU_IO2_PROTOCOL->Io.Read(0x21)` = `EFI_UNSUPPORTED` (`0x8000000000000003`, fail-closed `MmioOnlyCpuIo2Dxe`).
+  5. `gRT->ResetSystem(EfiResetShutdown)` parks cleanly in `PrivateResetSystemLib` (`cli; hlt`, zero host reset I/O).

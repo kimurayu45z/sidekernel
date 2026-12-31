@@ -1,3 +1,35 @@
+diff --git a/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c b/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c
+index 1955b90..070990a 100644
+--- a/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c
++++ b/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c
+@@ -60,9 +60,24 @@ CpuidCoreClockCalculateTscFrequency (
+   // If EAX or EBX returns 0, the XTAL ratio is not enumerated.
+   //
+   if ((RegEax == 0) || (RegEbx == 0)) {
+-    ASSERT (RegEax != 0);
+-    ASSERT (RegEbx != 0);
+-    return 0;
++    //
++    // SideKernel Patch 0005: On CPUs/TCG where CPUID leaf 0x15 is unpopulated,
++    // fall back to CPUID leaf 0x16 (base MHz) or nominal XTAL * 100 so
++    // MpInitLib CheckTimeout never deadlocks on a 0 Hz TSC frequency.
++    //
++    UINT32  MaxLeaf;
++    UINT32  BaseMhz;
++
++    AsmCpuid (0, &MaxLeaf, NULL, NULL, NULL);
++    if (MaxLeaf >= 0x16) {
++      AsmCpuid (0x16, &BaseMhz, NULL, NULL, NULL);
++      if ((BaseMhz & 0xFFFFu) != 0) {
++        return MultU64x32 ((UINT64)(BaseMhz & 0xFFFFu), 1000000u);
++      }
++    }
++
++    CoreXtalFrequency = PcdGet64 (PcdCpuCoreCrystalClockFrequency);
++    return (CoreXtalFrequency != 0) ? MultU64x32 (CoreXtalFrequency, 100u) : 1000000000ULL;
+   }
+ 
+   //
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
 index db4875e..657a3b6 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.dsc

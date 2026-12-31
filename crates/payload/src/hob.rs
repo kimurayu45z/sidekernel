@@ -28,8 +28,8 @@ pub const EFI_HOB_TYPE_MEMORY_ALLOCATION: u16 = 0x0002;
 pub const EFI_HOB_TYPE_RESOURCE_DESCRIPTOR: u16 = 0x0003;
 /// PI HOB Type: GUID Extension.
 pub const EFI_HOB_TYPE_GUID_EXTENSION: u16 = 0x0004;
-/// PI HOB Type: CPU.
-pub const EFI_HOB_TYPE_CPU: u16 = 0x0009;
+/// PI HOB Type: CPU (`PiHob.h`: `EFI_HOB_TYPE_CPU = 0x0006`).
+pub const EFI_HOB_TYPE_CPU: u16 = 0x0006;
 /// PI HOB Type: End of HOB List.
 pub const EFI_HOB_TYPE_END_OF_HOB_LIST: u16 = 0xFFFF;
 

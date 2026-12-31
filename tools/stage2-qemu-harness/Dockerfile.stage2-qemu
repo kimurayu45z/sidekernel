@@ -1,0 +1,22 @@
+# Unprivileged Stage 2 QEMU TCG Dynamic Boot Verification Image.
+# Runs strictly software-emulated x86_64 (`-accel tcg`) with zero `/dev/kvm`,
+# zero host kernel modules, and `--network=none` at test time.
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    qemu-system-x86 \
+    clang-19 \
+    lld-19 \
+    llvm-19 \
+    nasm \
+    dosfstools \
+    mtools \
+    python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/clang-19 /usr/local/bin/clang \
+    && ln -sf /usr/bin/lld-link-19 /usr/local/bin/lld-link \
+    && ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+
+WORKDIR /work

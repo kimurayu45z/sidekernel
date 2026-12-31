@@ -13,6 +13,7 @@ allowed = [
   "MdeModulePkg/Universal/PCD/Dxe/Pcd.inf",
   "MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf",
   "MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf",
+  "MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf",
   "MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf",
   "UefiCpuPkg/CpuDxe/CpuDxe.inf",
   "SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.inf",
