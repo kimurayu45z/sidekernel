@@ -11,7 +11,9 @@ use clap::Parser;
 use sidekernel_audio::AudioStreamSpec;
 use sidekernel_backend_mock::MockBackend;
 use sidekernel_backend_native::NativeBackend;
-use sidekernel_backend_native::session_runtime::ProfileNvramStore;
+use sidekernel_backend_native::session_runtime::{
+    CONTROL_PLANE_POLL_INTERVAL_MS, ProfileNvramStore,
+};
 use sidekernel_boot::{discover_sidekernel_firmware, discover_sidekernel_firmware_in};
 use sidekernel_core::{BackendKind, ExecutionBackend, HardwareInventory, InstanceStatus};
 use sidekernel_protocol::{DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
@@ -93,6 +95,10 @@ impl ManagerService {
             Err(_) => false,
         }
     }
+
+    async fn control_plane_poll_interval_ms(&self) -> u64 {
+        CONTROL_PLANE_POLL_INTERVAL_MS
+    }
 }
 
 fn select_backend(
@@ -128,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cpus = inventory.cpu.logical_cpus,
         memory_mib = inventory.total_memory_mib,
         gpus = inventory.gpus.len(),
+        control_plane_poll_ms = CONTROL_PLANE_POLL_INTERVAL_MS,
         "Starting sidekerneld"
     );
 
@@ -219,6 +226,7 @@ mod tests {
 
         assert!(svc.firmware_bundle_ready().await);
         assert!(svc.profile_nvram_exists(String::from("win11-main")).await);
+        assert_eq!(svc.control_plane_poll_interval_ms().await, 1);
         // Traversal attempt returns false cleanly.
         assert!(!svc.profile_nvram_exists(String::from("../etc")).await);
 

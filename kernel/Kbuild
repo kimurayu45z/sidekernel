@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m += sidekernel.o
+
+sidekernel-y := \
+	sidekernel_main.o \
+	sidekernel_state.o \
+	sidekernel_mem.o \
+	sidekernel_cpu.o \
+	sidekernel_pci.o \
+	sidekernel_trampoline.o
+
+ccflags-y += -I$(src)/include/uapi -I$(src)
+asflags-y += -I$(src)/include/uapi -I$(src)

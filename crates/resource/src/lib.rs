@@ -2,10 +2,17 @@
 //! recommendation engine, and resource lease tracking.
 
 pub mod discovery;
+pub mod host_memory;
 pub mod lease;
 pub mod topology;
 
 pub use discovery::{discover_host_hardware, recommend_allocation};
+pub use host_memory::{
+    BareMetalLowMemoryPlan, CONSERVATIVE_EBDA_FLOOR, E820Entry, MIN_HOST_ZONE_DMA_BYTES,
+    MIN_SAFE_SIPI_WINDOW_BASE, MIN_SIPI_WINDOW_BYTES, MIN_WINDOWS_HAL_LOW_RAM_BYTES,
+    WINDOWS_HAL_LOW_RAM_CEILING, ZONE_DMA_BASE, discover_bare_metal_low_memory,
+    host_zone_dma_available_bytes, parse_e820_memmap, validate_bare_metal_low_memory,
+};
 pub use lease::{ResourceLease, ResourceLeaseManager};
 pub use topology::{
     BridgeWindowSet, EcamAllocation, HostBar, HostCpu, HostPciFunction, HostTopology, IomemNode,

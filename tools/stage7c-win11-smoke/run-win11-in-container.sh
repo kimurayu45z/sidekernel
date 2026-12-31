@@ -9,9 +9,13 @@ mkdir -p /work_shared/build /work_shared/out /tmp/swtpm7c
 
 case "${MODE}" in
   prep)
-    echo "================ [Stage 7C Prep: Shim + 1 GiB GPT/FAT32 Windows 11 NVMe ESP Image] ================"
+    echo "================ [Stage 7C Prep: Shim (xAPIC + x2APIC) + 1 GiB GPT/FAT32 Windows 11 NVMe ESP Image] ================"
     clang -target i386-pc-linux-gnu -m32 -c /inputs/stage4/shim64_stage4.S -o /work_shared/build/shim64_7c.o
     ld.lld -m elf_i386 -T /inputs/stage4/shim64_stage4.lds /work_shared/build/shim64_7c.o -o /work_shared/build/shim64_7c.elf
+    clang -target i386-pc-linux-gnu -m32 -DSTAGE4_X2APIC -c /inputs/stage4/shim64_stage4.S -o /work_shared/build/shim64_7c_x2apic.o
+    ld.lld -m elf_i386 -T /inputs/stage4/shim64_stage4.lds /work_shared/build/shim64_7c_x2apic.o -o /work_shared/build/shim64_7c_x2apic.elf
+    clang -target i386-pc-linux-gnu -m32 -DSTAGE4_X2APIC -DSTAGE4_X2APIC_STEPDOWN -c /inputs/stage4/shim64_stage4.S -o /work_shared/build/shim64_7c_x2apic_stepdown.o
+    ld.lld -m elf_i386 -T /inputs/stage4/shim64_stage4.lds /work_shared/build/shim64_7c_x2apic_stepdown.o -o /work_shared/build/shim64_7c_x2apic_stepdown.elf
 
     # Generate offline PK + KEK RSA-2048 certs (db will hold Microsoft's REAL Production PCA 2011!)
     for pair in "pk:SideKernel Stage7C PK" "kek:SideKernel Stage7C KEK"; do
@@ -90,7 +94,15 @@ PY
 
   boot)
     DURATION_SECS="${2:-90}"
-    echo "================ [Stage 7C Boot: Unmodified Windows 11 on SideKernelPayload.elf (QEMU Q35 TCG, ${DURATION_SECS}s)] ================"
+    SHIM_MODE="${3:-xapic}"
+    if [[ "${SHIM_MODE}" == "x2apic" ]]; then
+      SHIM_ELF="/work_shared/build/shim64_7c_x2apic.elf"
+    elif [[ "${SHIM_MODE}" == "x2apic-stepdown" ]]; then
+      SHIM_ELF="/work_shared/build/shim64_7c_x2apic_stepdown.elf"
+    else
+      SHIM_ELF="/work_shared/build/shim64_7c.elf"
+    fi
+    echo "================ [Stage 7C Boot (${SHIM_MODE}): Unmodified Windows 11 on SideKernelPayload.elf (QEMU Q35 TCG, ${DURATION_SECS}s)] ================"
     rm -rf /tmp/swtpm7c /tmp/swtpm7c.sock && mkdir -p /tmp/swtpm7c
     swtpm socket --tpm2 --tpmstate dir=/tmp/swtpm7c --ctrl type=unixio,path=/tmp/swtpm7c.sock \
       --log file=/work_shared/out/swtpm-7c.log,level=1 &
@@ -98,7 +110,7 @@ PY
     trap 'kill ${SWTPM_PID} 2>/dev/null || true' EXIT
     for _ in $(seq 1 50); do [[ -S /tmp/swtpm7c.sock ]] && break; sleep 0.05; done
 
-    DURATION_SECS="${DURATION_SECS}" python3 - <<'PY'
+    DURATION_SECS="${DURATION_SECS}" SHIM_ELF="${SHIM_ELF}" python3 - <<'PY'
 import json, mmap, os, re, socket, struct, subprocess, sys, time, zlib
 
 manifest = json.load(open("/inputs/staged/stage_manifest.json"))
@@ -161,7 +173,7 @@ qemu_cmd = [
     "-device", "pcie-root-port,id=rp2,slot=3,chassis=3,bus=pcie.0,addr=0x4",
     "-device", "qemu-xhci,id=xhci0,bus=rp2",
     "-device", "usb-kbd,bus=xhci0.0",
-    "-kernel", "/work_shared/build/shim64_7c.elf",
+    "-kernel", os.environ["SHIM_ELF"],
 ]
 for b in manifest["blobs"]:
     qemu_cmd += ["-device", f"loader,file=/inputs/staged/{b['file']},addr={hex(b['addr'])},force-raw=on"]
@@ -277,7 +289,7 @@ if os.path.exists(ppm):
 
 nvram_after = mm[nv_off:nv_off + 0x40000]
 open("/work_shared/out/post_win11_nvram.bin", "wb").write(nvram_after)
-sent = mm[res_off + 0x1000:res_off + 0x1010]
+sent = mm[res_off + 0x1000:res_off + 0x101C]
 rst_raw = mm[rst_off:rst_off + 32]
 
 if qmp is not None:
@@ -290,11 +302,11 @@ if proc.poll() is None:
 mm.close(); os.close(ram_fd)
 
 host_magic = sent[0:4]
-host_undist, cpu1_entered = struct.unpack_from("<II", sent, 4)
+host_undist, cpu1_entered, cpu2_ready, msr0, msr1, msr2 = struct.unpack_from("<IIIIII", sent, 4)
 qlog = open(QLOG, errors="replace").read() if os.path.exists(QLOG) else ""
 triple_fault = "triple fault" in qlog.lower()
 cpu_resets = qlog.lower().count("cpu reset")
-print(f"[7C Summary] Host CPU 0: magic={host_magic!r} undisturbed={host_undist} cpu1_entered={cpu1_entered} | cpu_resets={cpu_resets} triple_fault={triple_fault}")
+print(f"[7C Summary] Host CPU 0: magic={host_magic!r} undisturbed={host_undist} cpu1_entered={cpu1_entered} cpu2_x2_ready={cpu2_ready} MSR1B(cpu0={msr0:#x},cpu1={msr1:#x},cpu2={msr2:#x}) | cpu_resets={cpu_resets} triple_fault={triple_fault}")
 PY
     ;;
 esac

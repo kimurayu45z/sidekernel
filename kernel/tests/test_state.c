@@ -16,7 +16,7 @@ static struct sk_topology make_topology(void)
 	memset(&t, 0, sizeof(t));
 	t.direct_physical_msi = true;
 
-	t.pool_count = 3;
+	t.pool_count = 4;
 	t.pools[0].pool_id = 0;
 	t.pools[0].range.base = 0x100000000ULL;
 	t.pools[0].range.len = 0x400000000ULL;
@@ -31,6 +31,12 @@ static struct sk_topology make_topology(void)
 	t.pools[2].range.base = 0x7F000000ULL;
 	t.pools[2].range.len = 0x00200000ULL;
 	t.pools[2].range.kind = SK_RAM_KIND_ACPI_RECLAIM;
+
+	/* Below-4 GiB UsableRam pool for bootstrap 4-level CR3 page tables (R26-P0-03). */
+	t.pools[3].pool_id = 3;
+	t.pools[3].range.base = 0x40000000ULL;
+	t.pools[3].range.len = 0x01000000ULL;
+	t.pools[3].range.kind = SK_RAM_KIND_USABLE;
 
 	t.group_count = 2;
 	t.groups[0].group_id = 18;
@@ -51,12 +57,13 @@ static struct sk_staged_manifest make_manifest(void)
 	m.bsp_apic_id = 10;
 	m.entry_phys = 0x100100000ULL;
 	m.stack_top_phys = 0x100210000ULL;
-	m.cr3_phys = 0x100050000ULL;
+	m.cr3_phys = 0x40050000ULL;
 	m.hob_phys = 0x104000000ULL;
-	m.range_count = 2;
-	/* Spans across two adjacent 64 MiB slices to test coalesced union coverage! */
+	m.range_count = 3;
+	/* Spans across two adjacent 64 MiB slices to test coalesced union coverage + <4GiB CR3! */
 	m.ranges[0] = (struct sk_phys_range){ 0x100050000ULL, 0x001C0000ULL, SK_RAM_KIND_USABLE };
 	m.ranges[1] = (struct sk_phys_range){ 0x103FE0000ULL, 0x00060000ULL, SK_RAM_KIND_USABLE };
+	m.ranges[2] = (struct sk_phys_range){ 0x40050000ULL, 0x00010000ULL, SK_RAM_KIND_USABLE };
 	return m;
 }
 
@@ -92,10 +99,12 @@ static void configure_valid(struct sk_session *s, const struct sk_topology *t)
 	req.u.ram = (struct sk_ram){ 1, 0x04000000ULL, 0x04000000ULL, 0, SK_RAM_KIND_USABLE };
 	assert(apply_ok(s, &req, t) == 0);
 
-	/* Low conventional RAM (no DMA) + ACPI reclaim (no DMA). */
+	/* Low conventional RAM (no DMA) + ACPI reclaim (no DMA) + <4GiB CR3 usable slice. */
 	req.u.ram = (struct sk_ram){ 1, 0, 0x00020000ULL, 1, SK_RAM_KIND_LOW_CONVENTIONAL };
 	assert(apply_ok(s, &req, t) == 0);
 	req.u.ram = (struct sk_ram){ 1, 0, 0x00100000ULL, 2, SK_RAM_KIND_ACPI_RECLAIM };
+	assert(apply_ok(s, &req, t) == 0);
+	req.u.ram = (struct sk_ram){ 1, 0, 0x00100000ULL, 3, SK_RAM_KIND_USABLE };
 	assert(apply_ok(s, &req, t) == 0);
 
 	req.kind = SK_REQ_ADD_PCI;
@@ -391,6 +400,31 @@ static void test_faults_dma_and_invariants(void)
 	assert(s.state == SK_STATE_QUARANTINED);
 	assert(s.cpus[0].state == SK_CPU_QUARANTINED);
 	assert(s.cpus[1].state == SK_CPU_QUARANTINED);
+	/* R26-P0-03: Reject bootstrap CR3 >= 4 GiB to prevent 32-bit protected-mode truncation. */
+	assert(sk_session_init(&s) == 0);
+	{
+		struct sk_topology high_topo = topo;
+		high_topo.pools[high_topo.pool_count].pool_id = 9;
+		high_topo.pools[high_topo.pool_count].range.base = 0x200000000ULL;
+		high_topo.pools[high_topo.pool_count].range.len = 0x01000000ULL;
+		high_topo.pools[high_topo.pool_count].range.kind = SK_RAM_KIND_USABLE;
+		high_topo.pool_count++;
+
+		struct sk_request bad_cr3 = { .kind = SK_REQ_STAGE };
+		bad_cr3.u.stage.image.generation = 1;
+		bad_cr3.u.stage.image.fd = 3;
+		bad_cr3.u.stage.manifest.bsp_linux_cpu = 2;
+		bad_cr3.u.stage.manifest.bsp_apic_id = 2;
+		bad_cr3.u.stage.manifest.entry_phys = 0x200000000ULL;
+		bad_cr3.u.stage.manifest.stack_top_phys = 0x200200000ULL;
+		bad_cr3.u.stage.manifest.cr3_phys = 0x200100000ULL; /* >= 4 GiB -> MUST FAIL */
+		bad_cr3.u.stage.manifest.hob_phys = 0x200300000ULL;
+		bad_cr3.u.stage.manifest.range_count = 1;
+		bad_cr3.u.stage.manifest.ranges[0].base = 0x200000000ULL;
+		bad_cr3.u.stage.manifest.ranges[0].len = 0x01000000ULL;
+		bad_cr3.u.stage.manifest.ranges[0].kind = SK_RAM_KIND_USABLE;
+		assert(sk_validate_request(&s, &bad_cr3, &high_topo) == -EINVAL);
+	}
 }
 
 int main(void)

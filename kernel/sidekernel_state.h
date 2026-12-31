@@ -14,9 +14,21 @@
 #ifndef _SIDEKERNEL_STATE_H
 #define _SIDEKERNEL_STATE_H
 
+#ifdef __KERNEL__
+#include <linux/errno.h>
+#include <linux/string.h>
+#include <linux/types.h>
+#ifndef UINT64_MAX
+#define UINT64_MAX ((u64)~0ULL)
+#endif
+#ifndef UINT32_MAX
+#define UINT32_MAX ((u32)~0U)
+#endif
+#else
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#endif
 #include <linux/sidekernel.h>
 #include "sidekernel_slot.h"
 

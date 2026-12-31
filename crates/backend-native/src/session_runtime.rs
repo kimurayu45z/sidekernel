@@ -33,6 +33,17 @@ use crate::{
 /// Canonical filename for a profile's persistent 256 KiB authenticated EMU NVRAM image.
 pub const PROFILE_NVRAM_FILENAME: &str = "nvram_256k.bin";
 
+/// Maximum polling cadence (`1 ms`) for the host `sidekerneld` control-plane loop servicing
+/// `SKCK` UEFI/ACPI clock mailbox requests and `SKRS` reset mailboxes.
+///
+/// Empirically required by unmodified Windows 11 `bootx64.efi` (`BlTimeInitialize`): stalls
+/// exceeding ~20 ms on `gRT->GetTime()` fail boot manager initialization with `0xc0000185`.
+pub const CONTROL_PLANE_POLL_INTERVAL_MS: u64 = 1;
+
+/// `std::time::Duration` form of [`CONTROL_PLANE_POLL_INTERVAL_MS`].
+pub const CONTROL_PLANE_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(CONTROL_PLANE_POLL_INTERVAL_MS);
+
 /// Atomic per-profile persistent 256 KiB (`0x40000`) authenticated EMU NVRAM store.
 ///
 /// Safety invariants:
@@ -724,6 +735,15 @@ mod tests {
         assert_eq!(session.status().state, InstanceState::Running);
         assert_eq!(session.kernel_session_state(), SessionState::Running);
         assert!(session.smbios3_ram().is_some());
+        assert_eq!(
+            session.phantom_ioapic_ram(),
+            Some(&[0u8; sidekernel_partition::PHANTOM_IOAPIC_SIZE_BYTES as usize][..])
+        );
+        assert_eq!(CONTROL_PLANE_POLL_INTERVAL_MS, 1);
+        assert_eq!(
+            CONTROL_PLANE_POLL_INTERVAL,
+            std::time::Duration::from_millis(1)
+        );
 
         // Simulate guest writing a new variable into the live 256 KiB NVRAM store.
         let mut updated_entries: Vec<AuthenticatedNvramEntry> = initial_nvram.clone();

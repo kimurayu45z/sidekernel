@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include "sidekernel_state.h"
 
+#ifndef __KERNEL__
 #include <errno.h>
 #include <string.h>
+#endif
 
 static uint64_t g_next_session_id = 1ULL;
 
@@ -351,9 +353,11 @@ static int validate_stage(
 		return -EINVAL;
 	if (s->state != SK_STATE_CONFIGURING)
 		return -EBUSY;
+	/* R26-P0-03: 32-bit protected-mode trampoline loads CR3 before enabling long mode,
+	 * so bootstrap 4-level page tables MUST reside strictly below 4 GiB. */
 	if (m->entry_phys == 0 || m->entry_phys > UINT64_MAX - 1ULL ||
 	    m->stack_top_phys < 4096ULL || (m->stack_top_phys & 0xFULL) != 0 ||
-	    m->cr3_phys == 0 || (m->cr3_phys & 0xFFFULL) != 0 || m->cr3_phys > UINT64_MAX - 4096ULL ||
+	    m->cr3_phys == 0 || (m->cr3_phys & 0xFFFULL) != 0 || m->cr3_phys > 0xFFFFF000ULL ||
 	    m->hob_phys == 0 || (m->hob_phys & 0x7ULL) != 0 || m->hob_phys > UINT64_MAX - 64ULL ||
 	    m->range_count == 0 || m->range_count > SK_MAX_STAGED_RANGES)
 		return -EINVAL;

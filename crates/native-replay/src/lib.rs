@@ -813,8 +813,8 @@ mod tests {
                     0,
                     WireRange {
                         kind: SK_RAM_KIND_USABLE,
-                        base: 0x1_0000_0000,
-                        len: 0x2_0000_0000,
+                        base: 0x4000_0000,
+                        len: 0x2000_0000,
                     },
                 ),
                 (
@@ -843,19 +843,19 @@ mod tests {
         WireManifest {
             bsp_linux_cpu: 10,
             bsp_apic_id: 10,
-            entry_phys: 0x1_0010_0000,
-            stack_top_phys: 0x1_0021_0000,
-            cr3_phys: 0x1_0005_0000,
-            hob_phys: 0x1_0400_0000,
+            entry_phys: 0x4010_0000,
+            stack_top_phys: 0x4021_0000,
+            cr3_phys: 0x4005_0000,
+            hob_phys: 0x4400_0000,
             ranges: vec![
                 WireRange {
                     kind: SK_RAM_KIND_USABLE,
-                    base: 0x1_0005_0000,
+                    base: 0x4005_0000,
                     len: 0x0020_0000,
                 },
                 WireRange {
                     kind: SK_RAM_KIND_USABLE,
-                    base: 0x1_0400_0000,
+                    base: 0x4400_0000,
                     len: 0x0004_0000,
                 },
             ],
@@ -1604,6 +1604,52 @@ mod tests {
             zero_gen_trace.initial_generation = 0;
             assert!(run_rust_replay(&zero_gen_trace).is_err());
             assert!(run_c_replay(&zero_gen_trace, &c_bin).is_err());
+        }
+
+        // 7. R26-P0-03 parity: bootstrap CR3 >= 4 GiB MUST return -22 (-EINVAL) in BOTH Rust and C!
+        {
+            let mut cr3_trace: ReplayTrace = base_trace(vec![ReplayStep {
+                op: ReplayOp::Stage {
+                    image: SkImage {
+                        generation: 1,
+                        fd: 3,
+                        reserved: 0,
+                    },
+                    manifest: WireManifest {
+                        bsp_linux_cpu: 10,
+                        bsp_apic_id: 10,
+                        entry_phys: 0x1_0010_0000,
+                        stack_top_phys: 0x1_0021_0000,
+                        cr3_phys: 0x1_0005_0000,
+                        hob_phys: 0x1_0400_0000,
+                        ranges: vec![
+                            WireRange {
+                                base: 0x1_0005_0000,
+                                len: 0x0020_0000,
+                                kind: SK_RAM_KIND_USABLE,
+                            },
+                            WireRange {
+                                base: 0x1_0400_0000,
+                                len: 0x0004_0000,
+                                kind: SK_RAM_KIND_USABLE,
+                            },
+                        ],
+                    },
+                },
+                faults: Vec::<ReplayFault>::new(),
+            }]);
+            cr3_trace.pools.push((
+                3,
+                WireRange {
+                    kind: SK_RAM_KIND_USABLE,
+                    base: 0x1_0000_0000,
+                    len: 0x1000_0000,
+                },
+            ));
+            let rs: Vec<ReplaySnapshot> = run_rust_replay(&cr3_trace).expect("rust");
+            let cs: Vec<ReplaySnapshot> = run_c_replay(&cr3_trace, &c_bin).expect("c");
+            assert_eq!(rs, cs);
+            assert_eq!(rs.last().expect("last").ret_errno, -22);
         }
 
         let _ = std::fs::remove_file(&c_bin);

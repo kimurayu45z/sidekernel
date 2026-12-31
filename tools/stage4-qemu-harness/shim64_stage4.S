@@ -16,10 +16,14 @@
 .set BOOT_PARAMS,     0x4010F000
 .set HOST_SENTINEL,   0x7F201000
 .set TRAMP_PHYS,      0x00008000
+.set CPU2_TRAMP_PHYS, 0x00007000
 .set LAPIC_BASE,      0xFEE00000
 .set LAPIC_ICR_LOW,   (LAPIC_BASE + 0x300)
 .set LAPIC_ICR_HIGH,  (LAPIC_BASE + 0x310)
 .set LAPIC_SVR,       (LAPIC_BASE + 0x0F0)
+.set MSR_APIC_BASE,   0x0000001B
+.set MSR_X2APIC_SVR,  0x0000080F
+.set MSR_X2APIC_ICR,  0x00000830
 .set BOCHS_DISPI_MMIO, 0xD3000500
 
 .section .multiboot, "a"
@@ -124,12 +128,76 @@ _start:
     movl $0x54534F48, 0(%edi)
     movl $1, 4(%edi)
     movl $0, 8(%edi)
+    movl $0, 12(%edi)
+    movl $0, 16(%edi)
+    movl $0, 20(%edi)
+    movl $0, 24(%edi)
 
     /* Enable Host CPU 0 LAPIC SVR */
     movl $LAPIC_SVR, %edi
     movl (%edi), %eax
     orl  $0x100, %eax
     movl %eax, (%edi)
+
+#ifdef STAGE4_X2APIC
+    /* 6a. Pre-enable hardware x2APIC on Host CPU 0 (`MSR 0x1B |= EN|EXTD`) */
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    orl  $0x00000C00, %eax
+    wrmsr
+    movl %eax, (HOST_SENTINEL + 16)
+
+    movl $MSR_X2APIC_SVR, %ecx
+    movl $0x000001FF, %eax
+    xorl %edx, %edx
+    wrmsr
+
+    /* 6b. Pre-configure AP CPU 2 into x2APIC mode (`0x0000_7000`) to simulate bare-metal BIOS x2APIC */
+    movl $cpu2_prep_start, %esi
+    movl $CPU2_TRAMP_PHYS, %edi
+    movl $(cpu2_prep_end - cpu2_prep_start), %ecx
+    rep movsb
+
+    movl $MSR_X2APIC_ICR, %ecx
+    movl $2, %edx
+    movl $0x00004500, %eax
+    wrmsr
+    movl $0x00040000, %ecx
+10: pause
+    decl %ecx
+    jnz 10b
+
+    movl $MSR_X2APIC_ICR, %ecx
+    movl $2, %edx
+    movl $0x00004607, %eax
+    wrmsr
+
+11: pause
+    cmpl $1, (HOST_SENTINEL + 12)
+    jne 11b
+
+    /* Directed x2APIC INIT + SIPI strictly to APIC ID 1 */
+    movl $MSR_X2APIC_ICR, %ecx
+    movl $1, %edx
+    movl $0x00004500, %eax
+    wrmsr
+    movl $0x00040000, %ecx
+1:  pause
+    decl %ecx
+    jnz 1b
+
+    movl $MSR_X2APIC_ICR, %ecx
+    movl $1, %edx
+    movl $0x00004608, %eax
+    wrmsr
+    movl $0x00020000, %ecx
+2:  pause
+    decl %ecx
+    jnz 2b
+#else
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    movl %eax, (HOST_SENTINEL + 16)
 
     /* Directed physical INIT + SIPI strictly to APIC ID 1 */
     movl $0x01000000, (LAPIC_ICR_HIGH)
@@ -145,11 +213,86 @@ _start:
 2:  pause
     decl %ecx
     jnz 2b
+#endif
 
 host_cpu0_park:
     cli
     hlt
     jmp host_cpu0_park
+
+#ifdef STAGE4_X2APIC
+.align 16
+cpu2_prep_start:
+.code16
+    cli
+    cld
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    lgdtl (CPU2_TRAMP_PHYS + (cpu2_gdt32_ptr - cpu2_prep_start))
+    movl %cr0, %eax
+    orl  $0x00000001, %eax
+    movl %eax, %cr0
+    .byte 0x66, 0xEA
+    .long cpu2_prep_pm32
+    .word 0x08
+
+.align 8
+cpu2_gdt32:
+    .quad 0x0000000000000000
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+cpu2_gdt32_end:
+
+cpu2_gdt32_ptr:
+    .word cpu2_gdt32_end - cpu2_gdt32 - 1
+    .long CPU2_TRAMP_PHYS + (cpu2_gdt32 - cpu2_prep_start)
+cpu2_prep_end:
+
+.code32
+cpu2_prep_pm32:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    orl  $0x00000C00, %eax
+    wrmsr
+
+    movl $MSR_X2APIC_SVR, %ecx
+    movl $0x000001FF, %eax
+    xorl %edx, %edx
+    wrmsr
+
+#ifdef STAGE4_X2APIC_STEPDOWN
+    /*
+     * Intel SDM Vol. 3A §10.12.5.1 core-local x2APIC -> Disabled -> xAPIC step-down
+     * on offlined Partition AP (CPU 2) while Host CPU 0 stays in x2APIC (EXTD=1).
+     * Because INIT does NOT clear EXTD, every partition CPU must step down before entry.
+     */
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    andl $0xFFFFF3FF, %eax
+    wrmsr
+    orl  $0x00000800, %eax
+    wrmsr
+    movl $LAPIC_SVR, %edi
+    movl $0x000001FF, (%edi)
+#endif
+
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    movl %eax, (HOST_SENTINEL + 24)
+
+    movl $1, (HOST_SENTINEL + 12)
+cpu2_park_wait:
+    cli
+    hlt
+    jmp cpu2_park_wait
+#endif
 
 .align 16
 ap_trampoline_start:
@@ -190,6 +333,39 @@ cpu1_pm32_entry:
     movw %ax, %gs
 
     lock incl (HOST_SENTINEL + 8)
+
+#ifdef STAGE4_X2APIC
+    /* Pre-enable hardware x2APIC on Partition BSP CPU 1 before entering SideKernelPayload */
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    orl  $0x00000C00, %eax
+    wrmsr
+
+    movl $MSR_X2APIC_SVR, %ecx
+    movl $0x000001FF, %eax
+    xorl %edx, %edx
+    wrmsr
+
+#ifdef STAGE4_X2APIC_STEPDOWN
+    /* Intel SDM Vol. 3A §10.12.5.1 core-local x2APIC -> Disabled -> xAPIC step-down on BSP CPU 1 */
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    andl $0xFFFFF3FF, %eax
+    wrmsr
+    orl  $0x00000800, %eax
+    wrmsr
+    movl $LAPIC_SVR, %edi
+    movl $0x000001FF, (%edi)
+#endif
+
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    movl %eax, (HOST_SENTINEL + 20)
+#else
+    movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    movl %eax, (HOST_SENTINEL + 20)
+#endif
 
     lgdt gdt64_ptr
     movl (BOOT_PARAMS + 24), %eax

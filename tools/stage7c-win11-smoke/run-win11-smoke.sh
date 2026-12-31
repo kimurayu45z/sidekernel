@@ -2,13 +2,14 @@
 # Stage 7C Host Orchestrator: Offline Unmodified Windows 11 Boot Smoke Test (100% Zero Host Risk).
 #
 # Usage:
-#   bash tools/stage7c-win11-smoke/run-win11-smoke.sh [duration_secs] [path/to/SideKernelPayload.elf]
+#   bash tools/stage7c-win11-smoke/run-win11-smoke.sh [duration_secs] [path/to/SideKernelPayload.elf] [xapic|x2apic|x2apic-stepdown]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DURATION_SECS="${1:-90}"
 ELF_PATH="${2:-/scratch/worktrees/agy/sidekernel-edk2-out/SideKernelPayload.elf}"
-WORK_DIR="/scratch/worktrees/agy/sidekernel-stage7c-work"
+SHIM_MODE="${3:-xapic}"
+WORK_DIR="${SIDEKERNEL_WIN11_WORKDIR:-/scratch/worktrees/agy/sidekernel-stage7c-work}"
 STAGED_DIR="${WORK_DIR}/staged"
 RAM_DIR="${WORK_DIR}/ram"
 RAM_FILE="${RAM_DIR}/qemu-ram-7c.bin"
@@ -32,7 +33,7 @@ trap cleanup EXIT
 
 mkdir -p "${WORK_DIR}/build" "${WORK_DIR}/keys" "${WORK_DIR}/out" "${STAGED_DIR}" "${RAM_DIR}"
 
-if [[ ! -f "${WORK_DIR}/build/win11_nvme.img" || ! -f "${WORK_DIR}/build/shim64_7c.elf" || ! -f "${WORK_DIR}/keys/pk.der" ]]; then
+if [[ ! -f "${WORK_DIR}/build/win11_nvme.img" || ! -f "${WORK_DIR}/build/shim64_7c.elf" || ! -f "${WORK_DIR}/build/shim64_7c_x2apic.elf" || ! -f "${WORK_DIR}/build/shim64_7c_x2apic_stepdown.elf" || ! -f "${WORK_DIR}/keys/pk.der" ]]; then
   echo "================ [1/3] Prep Shim, Keys, & 1 GiB Windows 11 NVMe ESP ================"
   docker run --rm --user "$(id -u):$(id -g)" --network=none --memory=4g --cpus=4 \
     -v "${REPO_ROOT}/tools/stage4-qemu-harness:/inputs/stage4:ro" \
@@ -75,7 +76,7 @@ docker run --rm --user "$(id -u):$(id -g)" --network=none --memory=6g --cpus=4 \
   -v "${WORK_DIR}:/work_shared" \
   -v "${RAM_DIR}:/ram" \
   sidekernel-stage4-qemu:trixie \
-  bash /inputs/stage7c/run-win11-in-container.sh boot "${DURATION_SECS}"
+  bash /inputs/stage7c/run-win11-in-container.sh boot "${DURATION_SECS}" "${SHIM_MODE}"
 
 kill "${CP_PID}" 2>/dev/null || true
 wait "${CP_PID}" 2>/dev/null || true

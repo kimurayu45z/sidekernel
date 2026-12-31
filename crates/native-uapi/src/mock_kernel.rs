@@ -601,13 +601,15 @@ impl SimulatedKernelSession {
                 op: "SK_STAGE",
             });
         }
+        // R26-P0-03: 32-bit protected-mode SIPI trampoline loads CR3 before enabling long mode,
+        // so bootstrap 4-level page tables MUST reside strictly below 4 GiB (`<= 0xFFFF_F000`).
         if dispatch.entry_phys == 0
             || dispatch.entry_phys.checked_add(1).is_none()
             || dispatch.stack_top_phys < 4096
             || !dispatch.stack_top_phys.is_multiple_of(16)
             || dispatch.cr3_phys == 0
             || !dispatch.cr3_phys.is_multiple_of(4096)
-            || dispatch.cr3_phys.checked_add(4096).is_none()
+            || dispatch.cr3_phys > 0xFFFF_F000
             || dispatch.hob_phys == 0
             || !dispatch.hob_phys.is_multiple_of(8)
             || dispatch.hob_phys.checked_add(64).is_none()
@@ -1410,6 +1412,10 @@ mod tests {
             2,
             PhysicalRange::new(0x7F00_0000, 0x0020_0000, MemoryKind::AcpiReclaim).expect("acpi"),
         );
+        pools.insert(
+            3,
+            PhysicalRange::new(0x4000_0000, 0x0100_0000, MemoryKind::UsableRam).expect("low4g"),
+        );
         SimulatedKernelSession::new(groups, pools)
     }
 
@@ -1419,12 +1425,12 @@ mod tests {
             bsp_apic_id: 10,
             entry_phys: 0x1_0010_0000,
             stack_top_phys: 0x1_0021_0000,
-            cr3_phys: 0x1_0005_0000,
+            cr3_phys: 0x4005_0000,
             hob_phys: 0x1_0400_0000,
             staged_ranges: vec![
                 PhysicalRange::new(0x1_0010_0000, 0x0000_1000, MemoryKind::UsableRam).expect("elf"),
                 PhysicalRange::new(0x1_0020_0000, 0x0001_0000, MemoryKind::UsableRam).expect("stk"),
-                PhysicalRange::new(0x1_0005_0000, 0x0001_0000, MemoryKind::UsableRam).expect("pt"),
+                PhysicalRange::new(0x4005_0000, 0x0001_0000, MemoryKind::UsableRam).expect("pt"),
                 PhysicalRange::new(0x1_0400_0000, 0x0004_0000, MemoryKind::UsableRam).expect("hob"),
             ],
         }
@@ -1467,6 +1473,14 @@ mod tests {
             kind: SK_RAM_KIND_ACPI_RECLAIM,
         })
         .expect("acpi reclaim");
+        sess.add_ram(SkRam {
+            generation: 1,
+            off: 0,
+            len: 0x0010_0000,
+            pool: 3,
+            kind: SK_RAM_KIND_USABLE,
+        })
+        .expect("below-4g cr3 ram");
         sess.add_pci(SkPci {
             generation: 1,
             seg: 0,
@@ -1511,6 +1525,14 @@ mod tests {
             kind: SK_RAM_KIND_USABLE | SK_RAM_FLAG_ALLOW_DMA,
         })
         .expect("ram");
+        sess.add_ram(SkRam {
+            generation: 1,
+            off: 0,
+            len: 0x0010_0000,
+            pool: 3,
+            kind: SK_RAM_KIND_USABLE,
+        })
+        .expect("below-4g cr3 ram");
         sess.stage_image(
             SkImage {
                 generation: 1,

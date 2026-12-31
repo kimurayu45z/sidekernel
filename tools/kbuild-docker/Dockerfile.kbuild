@@ -1,0 +1,17 @@
+# Isolated Debian Trixie Linux Kbuild Toolchain for offline `kernel/sidekernel.ko` compile verification.
+# Builds against official Debian `linux-headers-amd64` (Linux 6.12+) inside a container so the host
+# Arch Linux kernel and packages remain 100% untouched (NEVER loads modules on the host).
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    bc \
+    bison \
+    flex \
+    kmod \
+    libelf-dev \
+    linux-headers-amd64 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
