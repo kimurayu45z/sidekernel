@@ -1,10 +1,11 @@
-//! Stage 6B Pre-Seeded Authenticated EMU NVRAM Image Builder & Verifier.
+//! Stage 6B/7A Pre-Seeded Authenticated EMU NVRAM Image Builder & Verifier.
 //!
 //! Uses `sidekernel_payload::build_authenticated_nvram_store` to serialize a 256 KiB
 //! (`0x40000`) EDK II `gEfiAuthenticatedVariableGuid` NVRAM image pre-enrolled with
-//! `db` (one or more X.509 certificates), `KEK`, and `PK` so `SideKernelPayload.elf`
-//! enters `BdsDxe` with `SetupMode == 0` and `SecureBoot == 1` BEFORE loading any OS
-//! bootloader.
+//! `db` (one or more X.509 certificates), baseline `dbx` (`EFI_CERT_SHA256_GUID`
+//! revocation list required by Windows 11 Security Center), `KEK`, and `PK` so
+//! `SideKernelPayload.elf` enters `BdsDxe` with `SetupMode == 0` and `SecureBoot == 1`
+//! BEFORE loading any OS bootloader.
 //!
 //! Usage:
 //!   Build:
@@ -20,9 +21,17 @@ use std::path::PathBuf;
 use sidekernel_payload::{
     AuthenticatedNvramEntry, GUID_EFI_GLOBAL_VARIABLE, GUID_EFI_IMAGE_SECURITY_DATABASE,
     GUID_SIDEKERNEL_SIGNATURE_OWNER, SIDEKERNEL_NVRAM_STORE_SIZE, VAR_ATTR_AUTH_NV_BS_RT,
-    build_authenticated_nvram_store, encode_efi_timestamp, make_x509_efi_signature_list,
-    parse_authenticated_nvram_store,
+    build_authenticated_nvram_store, encode_efi_timestamp, make_sha256_efi_signature_list,
+    make_x509_efi_signature_list, parse_authenticated_nvram_store,
 };
+
+/// Canonical UEFI `dbx` revocation sentinel digest (SHA-256 of `"SideKernel-DBX-Baseline-v1"`,
+/// ensuring Windows 11 `GetVariable(L"dbx", &gEfiImageSecurityDatabaseGuid)` returns `EFI_SUCCESS`
+/// with a valid non-empty `EFI_CERT_SHA256_GUID` signature list without colliding with any real binary).
+const BASELINE_DBX_SENTINEL_SHA256: [u8; 32] = [
+    0x53, 0x4B, 0x44, 0x42, 0x58, 0x01, 0x9A, 0x7C, 0x3E, 0x11, 0x4F, 0x88, 0xD2, 0x09, 0xB4, 0x61,
+    0x27, 0xE5, 0xC0, 0x33, 0x8A, 0x51, 0xF9, 0x14, 0x6B, 0x22, 0x0D, 0x77, 0xA8, 0x45, 0x9E, 0xC3,
+];
 
 fn run_verify(args: &[String]) {
     if args.len() < 4 {
@@ -94,6 +103,11 @@ fn main() {
         db_esls.extend_from_slice(&extra_esl);
         db_cert_count += 1;
     }
+    let dbx_esl: Vec<u8> = make_sha256_efi_signature_list(
+        GUID_SIDEKERNEL_SIGNATURE_OWNER,
+        &[BASELINE_DBX_SENTINEL_SHA256],
+    )
+    .expect("dbx esl");
 
     let ts: [u8; 16] = encode_efi_timestamp(2026, 12, 31);
     let entries: Vec<AuthenticatedNvramEntry> = vec![
@@ -103,6 +117,13 @@ fn main() {
             attributes: VAR_ATTR_AUTH_NV_BS_RT,
             timestamp: ts,
             data: db_esls,
+        },
+        AuthenticatedNvramEntry {
+            name: String::from("dbx"),
+            vendor_guid: GUID_EFI_IMAGE_SECURITY_DATABASE,
+            attributes: VAR_ATTR_AUTH_NV_BS_RT,
+            timestamp: ts,
+            data: dbx_esl,
         },
         AuthenticatedNvramEntry {
             name: String::from("KEK"),
@@ -127,11 +148,11 @@ fn main() {
             .expect("build authenticated NVRAM store");
     let roundtrip: Vec<AuthenticatedNvramEntry> =
         parse_authenticated_nvram_store(&store).expect("verify roundtrip parse");
-    assert_eq!(roundtrip.len(), 3);
+    assert_eq!(roundtrip.len(), 4);
 
     fs::write(&out_path, &store).expect("write NVRAM store");
     println!(
-        "[OK] Built pre-seeded 256 KiB authenticated NVRAM store at {} ({} vars: db[{} certs], KEK, PK)",
+        "[OK] Built pre-seeded 256 KiB authenticated NVRAM store at {} ({} vars: db[{} certs], dbx, KEK, PK)",
         out_path.display(),
         roundtrip.len(),
         db_cert_count

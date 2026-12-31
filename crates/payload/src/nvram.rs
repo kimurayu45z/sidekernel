@@ -29,6 +29,11 @@ pub const GUID_EFI_CERT_X509: [u8; 16] = [
     0xA1, 0x59, 0xC0, 0xA5, 0xE4, 0x94, 0xA7, 0x4A, 0x87, 0xB5, 0xAB, 0x15, 0x5C, 0x2B, 0xF0, 0x72,
 ];
 
+/// `gEfiCertSha256Guid` (`c1c41626-504c-4092-aca9-41f936934328`) for `dbx` SHA-256 revocation entries.
+pub const GUID_EFI_CERT_SHA256: [u8; 16] = [
+    0x26, 0x16, 0xC4, 0xC1, 0x4C, 0x50, 0x92, 0x40, 0xAC, 0xA9, 0x41, 0xF9, 0x36, 0x93, 0x43, 0x28,
+];
+
 /// Default SideKernel SignatureOwner GUID for pre-seeded Secure Boot ESLs.
 pub const GUID_SIDEKERNEL_SIGNATURE_OWNER: [u8; 16] = [
     0x42, 0x53, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x50,
@@ -100,6 +105,40 @@ pub fn make_x509_efi_signature_list(
     Ok(out)
 }
 
+/// Wraps one or more 32-byte SHA-256 digests in a UEFI 2.10 `EFI_SIGNATURE_LIST` (`gEfiCertSha256Guid`),
+/// used for baseline `dbx` (`EFI_IMAGE_SECURITY_DATABASE1`) revocation lists required by Windows 11.
+pub fn make_sha256_efi_signature_list(
+    owner_guid: [u8; 16],
+    digests: &[[u8; 32]],
+) -> Result<Vec<u8>, PayloadError> {
+    if digests.is_empty() {
+        return Err(PayloadError::HobError(String::from(
+            "SHA-256 EFI_SIGNATURE_LIST requires at least one digest",
+        )));
+    }
+    let sig_size: u32 = 16u32 + 32u32; // SignatureOwner (16) + SHA-256 (32) = 48 bytes
+    let entries_bytes: u32 = u32::try_from(
+        digests
+            .len()
+            .checked_mul(sig_size as usize)
+            .ok_or_else(|| PayloadError::HobError(String::from("dbx ESL size overflow")))?,
+    )
+    .map_err(|_| PayloadError::HobError(String::from("dbx ESL exceeds u32")))?;
+    let list_size: u32 = 28u32
+        .checked_add(entries_bytes)
+        .ok_or_else(|| PayloadError::HobError(String::from("dbx EFI_SIGNATURE_LIST overflow")))?;
+    let mut out: Vec<u8> = Vec::<u8>::with_capacity(list_size as usize);
+    out.extend_from_slice(&GUID_EFI_CERT_SHA256);
+    out.extend_from_slice(&list_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // SignatureHeaderSize = 0
+    out.extend_from_slice(&sig_size.to_le_bytes());
+    for digest in digests {
+        out.extend_from_slice(&owner_guid);
+        out.extend_from_slice(digest);
+    }
+    Ok(out)
+}
+
 /// Serializes an EDK II `gEfiAuthenticatedVariableGuid` NVRAM store of exact byte size `store_size`
 /// (e.g. `0x40000` = 256 KiB), initialized with `0xFF` erased flash polarity and `VAR_ADDED` records.
 pub fn build_authenticated_nvram_store(
@@ -123,11 +162,20 @@ pub fn build_authenticated_nvram_store(
     buf[22..24].copy_from_slice(&0u16.to_le_bytes());
     buf[24..28].copy_from_slice(&0u32.to_le_bytes());
 
+    let mut seen_keys: std::collections::BTreeSet<([u8; 16], String)> =
+        std::collections::BTreeSet::<([u8; 16], String)>::new();
     let mut off: usize = VARIABLE_STORE_HEADER_SIZE;
     for entry in entries {
         if entry.name.is_empty() {
             return Err(PayloadError::HobError(String::from(
                 "NVRAM variable name must not be empty",
+            )));
+        }
+        // R23-P2-01: Reject duplicate (VendorGuid, Name) records in a freshly built store.
+        if !seen_keys.insert((entry.vendor_guid, entry.name.clone())) {
+            return Err(PayloadError::HobError(format!(
+                "duplicate NVRAM variable entry '{}' for same VendorGuid",
+                entry.name
             )));
         }
         let mut name_utf16: Vec<u8> = Vec::<u8>::with_capacity((entry.name.len() + 1) * 2);
@@ -305,5 +353,25 @@ mod tests {
         let parsed: Vec<AuthenticatedNvramEntry> =
             parse_authenticated_nvram_store(&image).expect("parse nvram");
         assert_eq!(parsed, entries);
+
+        // Verify baseline dbx SHA-256 EFI_SIGNATURE_LIST encoding
+        let dbx_esl: Vec<u8> =
+            make_sha256_efi_signature_list(GUID_SIDEKERNEL_SIGNATURE_OWNER, &[[0xA5u8; 32]])
+                .expect("dbx esl");
+        assert_eq!(dbx_esl.len(), 28 + 16 + 32);
+        assert_eq!(&dbx_esl[0..16], &GUID_EFI_CERT_SHA256);
+
+        // R23-P2-01: Duplicate (VendorGuid, Name) MUST be rejected!
+        let dup_entries: Vec<AuthenticatedNvramEntry> = vec![
+            entries[0].clone(),
+            AuthenticatedNvramEntry {
+                name: String::from("db"),
+                vendor_guid: GUID_EFI_IMAGE_SECURITY_DATABASE,
+                attributes: VAR_ATTR_AUTH_NV_BS_RT,
+                timestamp: ts,
+                data: dbx_esl,
+            },
+        ];
+        assert!(build_authenticated_nvram_store(0x40000, &dup_entries).is_err());
     }
 }

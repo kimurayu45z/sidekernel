@@ -74,9 +74,9 @@ summary = "Replace ResetSystemLib and PcatRealTimeClockRuntimeDxe with SideKerne
 order = 8
 name = "0008-remove-shared-platform-io.patch"
 status = "verified"
-sha256 = "77aeb7665561ba99a130d982a7f220c1545a2d7cc06e52e9752003cf1db40041"
+sha256 = "56ff4c8ff17aff09642a20319a08db2f11a53444e8259d4d4f27fd0c44cb5364"
 targets = ["CryptoPkg/Library/OpensslLib/OpensslLib.inf", "UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
-summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 36-module closure with MmioOnlyCpuIo2Dxe, SMI-free Secure Boot (AuthVariableLib + DxeImageVerificationLib), and CRB-only Tcg2Dxe"
+summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 37-module closure with MmioOnlyCpuIo2Dxe, SmbiosDxe, SMI-free Secure Boot (AuthVariableLib + DxeImageVerificationLib), and CRB-only Tcg2Dxe"
 
 [[artifacts]]
 path = "SideKernelPayload.dsc.in"
@@ -146,7 +146,7 @@ sha256 = "3bb4fb871de7b3765a1f2bd5e6358d9f7f369d32d3fcd8265c734bd2c3d4d99d"
 [[artifacts]]
 path = "SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.c"
 kind = "edk2_source"
-sha256 = "eec8f242eb0278aaa1e9e6221b4d4d635248dc4aef1227e7abf695f5790695c6"
+sha256 = "754be2bca6fd901c5f95c2cac14b44ab672d88b10a1b9a9f91e290aadc3e55f0"
 
 [[artifacts]]
 path = "SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.inf"
@@ -281,7 +281,7 @@ sha256 = "5df6b04a070ef66ab807fa946d95dcb858d2e417006fdcbf9da73a365298f8cd"
 [[artifacts]]
 path = "patches/0008-remove-shared-platform-io.patch"
 kind = "edk2_patch"
-sha256 = "77aeb7665561ba99a130d982a7f220c1545a2d7cc06e52e9752003cf1db40041"
+sha256 = "56ff4c8ff17aff09642a20319a08db2f11a53444e8259d4d4f27fd0c44cb5364"
 
 [[artifacts]]
 path = "policy/libraries.toml"
@@ -291,4 +291,4 @@ sha256 = "8b7c98dbc7afe8339f751e3036b9a07ed86b101bf1b1683db68e1071f70a79ce"
 [[artifacts]]
 path = "policy/modules.toml"
 kind = "policy"
-sha256 = "00336ab4397543a7be6d7d490d56fe0ca68a33ff2ff1bf64fa5acc3edf7ca9bc"
+sha256 = "b3520fd5ba583c75951f9bde525d4b615b1e90c57306b9d0ed682597566a8744"

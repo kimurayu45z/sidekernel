@@ -90,6 +90,13 @@ pub struct DecodedNvramHob {
     pub store_size: u32,
 }
 
+/// Decoded Universal Payload SMBIOS 3.0 discovery GUID HOB (`92b7896c-3362-46ce-99b3-4f5e3c34eb42`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedSmbios3Hob {
+    pub revision: u8,
+    pub entry_point_phys: u64,
+}
+
 /// Decoded `SKOC` occupied-range entry communicated to Patch `0002` in the binary HOB stream (R6-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedOccupiedRange {
@@ -126,6 +133,7 @@ pub struct DecodedHobSummary {
     pub reset_hob: Option<DecodedResetHob>,
     pub tpm_hob: Option<DecodedTpmHob>,
     pub nvram_hob: Option<DecodedNvramHob>,
+    pub smbios3_hob: Option<DecodedSmbios3Hob>,
     pub occupied_ranges: Vec<DecodedOccupiedRange>,
     pub system_memory_ranges: Vec<(u64, u64)>,
     pub simulated_efi_memory_map: Vec<SimulatedEfiMemoryDescriptor>,
@@ -237,6 +245,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
     let mut reset_hob: Option<DecodedResetHob> = None;
     let mut tpm_hob: Option<DecodedTpmHob> = None;
     let mut nvram_hob: Option<DecodedNvramHob> = None;
+    let mut smbios3_hob: Option<DecodedSmbios3Hob> = None;
     let mut occupied_ranges: Option<Vec<DecodedOccupiedRange>> = None;
     let mut sys_mem_ranges: Vec<(u64, u64)> = Vec::<(u64, u64)>::new();
     let mut all_allocations: Vec<(u64, u64, u32)> = Vec::<(u64, u64, u32)>::new();
@@ -675,6 +684,25 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                         store_phys: rd_u64(payload, 16)?,
                         store_size: rd_u32(payload, 24)?,
                     });
+                } else if guid == crate::smbios::GUID_UNIVERSAL_PAYLOAD_SMBIOS3_TABLE {
+                    if smbios3_hob.is_some() {
+                        return Err(PayloadError::HobError(String::from(
+                            "duplicate UNIVERSAL_PAYLOAD_SMBIOS_TABLE (SMBIOS 3.0) GUID HOB",
+                        )));
+                    }
+                    if len != 40
+                        || payload.len() < 12
+                        || payload[0] != crate::smbios::UNIVERSAL_PAYLOAD_SMBIOS_TABLE_REVISION
+                        || rd_u16(payload, 2)? != crate::smbios::UNIVERSAL_PAYLOAD_SMBIOS_TABLE_SIZE
+                    {
+                        return Err(PayloadError::HobError(String::from(
+                            "UNIVERSAL_PAYLOAD_SMBIOS_TABLE layout mismatch (expected rev=1, len=12, outer=40)",
+                        )));
+                    }
+                    smbios3_hob = Some(DecodedSmbios3Hob {
+                        revision: payload[0],
+                        entry_point_phys: rd_u64(payload, 4)?,
+                    });
                 } else if guid == GUID_SIDEKERNEL_OCCUPIED_RANGES {
                     if occupied_ranges.is_some() {
                         return Err(PayloadError::HobError(String::from(
@@ -961,7 +989,14 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         }
     }
 
-    // Stage 6B: Validate optional SKNV pre-seeded EMU NVRAM HOB against exact EfiRuntimeServicesData allocation!
+    // Stage 6B + R23-P2-01: Validate optional SKNV pre-seeded EMU NVRAM HOB against exact
+    // EfiRuntimeServicesData allocation and non-overlap with SKCL / SKRH pages!
+    let ranges_overlap = |a_start: u64, a_len: u64, b_start: u64, b_len: u64| -> bool {
+        match (a_start.checked_add(a_len), b_start.checked_add(b_len)) {
+            (Some(a_end), Some(b_end)) => a_start < b_end && b_start < a_end,
+            _ => true,
+        }
+    };
     if let Some(nv) = nvram_hob {
         if nv.epoch == 0
             || nv.store_phys == 0
@@ -973,22 +1008,94 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                 nv.epoch, nv.store_phys, nv.store_size
             )));
         }
-        if let Some(clk) = clock_hob
-            && nv.epoch != clk.epoch
+        let nv_len: u64 = u64::from(nv.store_size);
+        if let Some(clk) = clock_hob {
+            if nv.epoch != clk.epoch {
+                return Err(PayloadError::HobError(format!(
+                    "SKNV epoch ({}) disagrees with SKCL epoch ({})",
+                    nv.epoch, clk.epoch
+                )));
+            }
+            for clk_page in [
+                clk.acpi_snapshot_phys,
+                clk.acpi_mailbox_phys,
+                clk.uefi_snapshot_phys,
+                clk.uefi_mailbox_phys,
+            ] {
+                if ranges_overlap(nv.store_phys, nv_len, clk_page, 4096) {
+                    return Err(PayloadError::HobError(format!(
+                        "SKNV NVRAM store [{:#x}..+{nv_len:#x}) overlaps SKCL clock page {clk_page:#x}",
+                        nv.store_phys
+                    )));
+                }
+            }
+        }
+        if let Some(rst) = reset_hob
+            && ranges_overlap(nv.store_phys, nv_len, rst.mailbox_phys, 4096)
         {
             return Err(PayloadError::HobError(format!(
-                "SKNV epoch ({}) disagrees with SKCL epoch ({})",
-                nv.epoch, clk.epoch
+                "SKNV NVRAM store [{:#x}..+{nv_len:#x}) overlaps SKRH reset page {:#x}",
+                nv.store_phys, rst.mailbox_phys
             )));
         }
-        if !all_allocations.contains(&(
-            nv.store_phys,
-            u64::from(nv.store_size),
-            EFI_RUNTIME_SERVICES_DATA,
-        )) {
+        if !all_allocations.contains(&(nv.store_phys, nv_len, EFI_RUNTIME_SERVICES_DATA)) {
             return Err(PayloadError::HobError(format!(
                 "SKNV NVRAM store [{:#x}..+{:#x}) missing exact MemoryAllocation HOB (EfiRuntimeServicesData)",
                 nv.store_phys, nv.store_size
+            )));
+        }
+    }
+
+    // Stage 7A: Validate optional Universal Payload SMBIOS 3.0 HOB against exact 16 KiB
+    // EfiRuntimeServicesData allocation and non-overlap with SKCL / SKRH / SKNV!
+    if let Some(smb) = smbios3_hob {
+        let smb_len: u64 = sidekernel_partition::SMBIOS_TABLE_SIZE_BYTES;
+        if smb.entry_point_phys == 0 || (smb.entry_point_phys & 0xFFF) != 0 {
+            return Err(PayloadError::HobError(format!(
+                "SMBIOS 3.0 HOB entry_point_phys ({:#x}) must be non-zero and 4 KiB aligned",
+                smb.entry_point_phys
+            )));
+        }
+        if let Some(clk) = clock_hob {
+            for clk_page in [
+                clk.acpi_snapshot_phys,
+                clk.acpi_mailbox_phys,
+                clk.uefi_snapshot_phys,
+                clk.uefi_mailbox_phys,
+            ] {
+                if ranges_overlap(smb.entry_point_phys, smb_len, clk_page, 4096) {
+                    return Err(PayloadError::HobError(format!(
+                        "SMBIOS 3.0 region {:#x} overlaps SKCL clock page {clk_page:#x}",
+                        smb.entry_point_phys
+                    )));
+                }
+            }
+        }
+        if let Some(rst) = reset_hob
+            && ranges_overlap(smb.entry_point_phys, smb_len, rst.mailbox_phys, 4096)
+        {
+            return Err(PayloadError::HobError(format!(
+                "SMBIOS 3.0 region {:#x} overlaps SKRH reset page {:#x}",
+                smb.entry_point_phys, rst.mailbox_phys
+            )));
+        }
+        if let Some(nv) = nvram_hob
+            && ranges_overlap(
+                smb.entry_point_phys,
+                smb_len,
+                nv.store_phys,
+                u64::from(nv.store_size),
+            )
+        {
+            return Err(PayloadError::HobError(format!(
+                "SMBIOS 3.0 region {:#x} overlaps SKNV NVRAM store {:#x}",
+                smb.entry_point_phys, nv.store_phys
+            )));
+        }
+        if !all_allocations.contains(&(smb.entry_point_phys, smb_len, EFI_RUNTIME_SERVICES_DATA)) {
+            return Err(PayloadError::HobError(format!(
+                "SMBIOS 3.0 region [{:#x}..+{smb_len:#x}) missing exact MemoryAllocation HOB (EfiRuntimeServicesData)",
+                smb.entry_point_phys
             )));
         }
     }
@@ -1100,6 +1207,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         reset_hob,
         tpm_hob,
         nvram_hob,
+        smbios3_hob,
         occupied_ranges: occupied_vec,
         system_memory_ranges: sys_mem_ranges,
         simulated_efi_memory_map,
@@ -1334,6 +1442,7 @@ mod tests {
                 display: None,
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
+                smbios3_table_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -2379,6 +2488,7 @@ mod tests {
             display: None,
             reset_mailbox_phys: Some(0x7F20_4000),
             nvram_store_phys: Some(0x7F24_0000),
+            smbios3_table_phys: Some(0x7F28_0000),
         });
         plan.tpm = Some(sidekernel_partition::Tpm2Interface {
             control_area_address: 0xFED4_0040,

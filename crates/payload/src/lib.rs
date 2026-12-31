@@ -5,11 +5,12 @@ pub mod decoder;
 pub mod elf;
 pub mod hob;
 pub mod nvram;
+pub mod smbios;
 
 pub use decoder::{
     DecodedClockHob, DecodedExtraDataEntry, DecodedHobSummary, DecodedNvramHob,
-    DecodedOccupiedRange, DecodedResetHob, DecodedRootBridge, DecodedSegmentInfo, DecodedTpmHob,
-    SimulatedEfiMemoryDescriptor, decode_edk2_hob_list,
+    DecodedOccupiedRange, DecodedResetHob, DecodedRootBridge, DecodedSegmentInfo,
+    DecodedSmbios3Hob, DecodedTpmHob, SimulatedEfiMemoryDescriptor, decode_edk2_hob_list,
 };
 pub use elf::{
     EFI_FIRMWARE_FILE_SYSTEM2_GUID, EFI_FIRMWARE_FILE_SYSTEM3_GUID, ElfLoadSegment,
@@ -33,8 +34,15 @@ pub use hob::{
     build_universal_payload_hobs, required_edk2_workspace_size, select_edk2_workspace,
 };
 pub use nvram::{
-    AuthenticatedNvramEntry, GUID_EFI_AUTHENTICATED_VARIABLE, GUID_EFI_CERT_X509,
-    GUID_EFI_GLOBAL_VARIABLE, GUID_EFI_IMAGE_SECURITY_DATABASE, GUID_SIDEKERNEL_SIGNATURE_OWNER,
-    VAR_ATTR_AUTH_NV_BS_RT, VAR_ATTR_NV_BS_RT, build_authenticated_nvram_store,
-    encode_efi_timestamp, make_x509_efi_signature_list, parse_authenticated_nvram_store,
+    AuthenticatedNvramEntry, GUID_EFI_AUTHENTICATED_VARIABLE, GUID_EFI_CERT_SHA256,
+    GUID_EFI_CERT_X509, GUID_EFI_GLOBAL_VARIABLE, GUID_EFI_IMAGE_SECURITY_DATABASE,
+    GUID_SIDEKERNEL_SIGNATURE_OWNER, VAR_ATTR_AUTH_NV_BS_RT, VAR_ATTR_NV_BS_RT,
+    build_authenticated_nvram_store, encode_efi_timestamp, make_sha256_efi_signature_list,
+    make_x509_efi_signature_list, parse_authenticated_nvram_store,
+};
+pub use smbios::{
+    GUID_UNIVERSAL_PAYLOAD_SMBIOS3_TABLE, SMBIOS3_ENTRY_POINT_ANCHOR, SMBIOS3_ENTRY_POINT_SIZE,
+    SMBIOS3_TABLE_OFFSET_IN_REGION, SmbiosHardwareIdentity,
+    UNIVERSAL_PAYLOAD_SMBIOS_TABLE_REVISION, UNIVERSAL_PAYLOAD_SMBIOS_TABLE_SIZE,
+    ValidatedSmbios3Summary, build_smbios3_region, validate_smbios3_region,
 };

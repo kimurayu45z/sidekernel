@@ -1196,6 +1196,24 @@ pub fn build_universal_payload_hobs(
         append_guid_hob(&mut out, GUID_SIDEKERNEL_NVRAM, &sknv_payload)?;
     }
 
+    // 8b5. Universal Payload SMBIOS 3.0 table discovery GUID HOB (`gUniversalPayloadSmbios3TableGuid`, Stage 7A).
+    //      Matches `UNIVERSAL_PAYLOAD_SMBIOS_TABLE` (12 bytes packed, Revision 1, Length 12) consumed by `SmbiosDxe`.
+    if let Some(pm) = plan.private_memory
+        && let Some(smbios_phys) = pm.smbios3_table_phys
+    {
+        let mut smbios_payload: [u8; 12] = [0u8; 12];
+        smbios_payload[0] = crate::smbios::UNIVERSAL_PAYLOAD_SMBIOS_TABLE_REVISION;
+        smbios_payload[1] = 0u8; // Reserved
+        smbios_payload[2..4]
+            .copy_from_slice(&crate::smbios::UNIVERSAL_PAYLOAD_SMBIOS_TABLE_SIZE.to_le_bytes());
+        smbios_payload[4..12].copy_from_slice(&smbios_phys.to_le_bytes());
+        append_guid_hob(
+            &mut out,
+            crate::smbios::GUID_UNIVERSAL_PAYLOAD_SMBIOS3_TABLE,
+            &smbios_payload,
+        )?;
+    }
+
     // 8c. Occupied-Range Metadata GUID HOB (`SKOC`, R6-05): communicates ALL page-rounded live
     //     occupied intervals directly in the HOB stream so Patch `0002` selects the exact same workspace!
     let mut skoc_payload: Vec<u8> = Vec::<u8>::with_capacity(16 + occupied_with_owners.len() * 24);

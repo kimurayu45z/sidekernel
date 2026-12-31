@@ -10,8 +10,10 @@
 //! the Linux host module and patched EDK II `UefiPayloadPkg` are built and audited.
 
 pub mod control_plane;
+pub mod session_runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use sidekernel_acpi::{AcpiBundle, build_acpi_bundle};
@@ -612,9 +614,10 @@ fn stage_partition_artifacts_inner(
     } else if decoded_hobs.clock_hob.is_some()
         || decoded_hobs.reset_hob.is_some()
         || decoded_hobs.nvram_hob.is_some()
+        || decoded_hobs.smbios3_hob.is_some()
     {
         return Err(CoreError::InvalidConfig(String::from(
-            "decoded HOB list contains private SKCL/SKRH/SKNV HOB without PartitionPlan::private_memory",
+            "decoded HOB list contains private SKCL/SKRH/SKNV/SMBIOS3 HOB without PartitionPlan::private_memory",
         )));
     }
     if let Some(pm) = plan.private_memory {
@@ -649,6 +652,39 @@ fn stage_partition_artifacts_inner(
                 if decoded_hobs.nvram_hob.is_some() {
                     return Err(CoreError::InvalidConfig(String::from(
                         "decoded HOB list contains unexpected SKNV NVRAM HOB",
+                    )));
+                }
+            }
+        }
+        match pm.smbios3_table_phys {
+            Some(smbios_phys) => {
+                let dec_smb = decoded_hobs.smbios3_hob.ok_or_else(|| {
+                    CoreError::InvalidConfig(String::from(
+                        "decoded HOB list missing Universal Payload SMBIOS 3.0 HOB",
+                    ))
+                })?;
+                if dec_smb.revision != sidekernel_payload::UNIVERSAL_PAYLOAD_SMBIOS_TABLE_REVISION
+                    || dec_smb.entry_point_phys != smbios_phys
+                {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "decoded SMBIOS 3.0 HOB disagrees with PartitionPlan::private_memory",
+                    )));
+                }
+                if !decoded_hobs.verify_efi_memory_coverage(
+                    smbios_phys,
+                    sidekernel_partition::SMBIOS_TABLE_SIZE_BYTES,
+                    EFI_RUNTIME_SERVICES_DATA,
+                    true,
+                ) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "SMBIOS 3.0 region {smbios_phys:#x} lacks EfiRuntimeServicesData|EFI_MEMORY_RUNTIME coverage"
+                    )));
+                }
+            }
+            None => {
+                if decoded_hobs.smbios3_hob.is_some() {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "decoded HOB list contains unexpected SMBIOS 3.0 HOB",
                     )));
                 }
             }
@@ -1034,12 +1070,42 @@ fn append_policy_split_ram(
 
 /// Experimental zero-hypervisor bare-metal physical partitioning backend.
 #[derive(Debug, Default, Clone)]
-pub struct NativeBackend;
+pub struct NativeBackend {
+    firmware_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+}
 
 impl NativeBackend {
-    /// Creates a new `NativeBackend` handle.
+    /// Creates a new `NativeBackend` handle using default system discovery paths.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Creates a `NativeBackend` configured with explicit firmware bundle and profile state directories.
+    pub fn with_paths(firmware_dir: Option<PathBuf>, state_dir: Option<PathBuf>) -> Self {
+        Self {
+            firmware_dir,
+            state_dir,
+        }
+    }
+
+    /// Discovers the audited SideKernel firmware bundle (`SideKernelPayload.elf` + `edk2.lock`).
+    pub fn firmware_bundle(&self) -> Option<sidekernel_boot::SideKernelFirmwareBundle> {
+        match &self.firmware_dir {
+            Some(dir) => sidekernel_boot::discover_sidekernel_firmware_in(dir),
+            None => sidekernel_boot::discover_sidekernel_firmware(),
+        }
+    }
+
+    /// Resolves the per-profile persistent 256 KiB NVRAM store path when `state_dir` is configured.
+    pub fn nvram_store_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<session_runtime::ProfileNvramStore>, CoreError> {
+        match &self.state_dir {
+            Some(dir) => session_runtime::ProfileNvramStore::for_profile(dir, profile_id).map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1251,6 +1317,7 @@ mod tests {
                 display: None,
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
+                smbios3_table_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1439,6 +1506,7 @@ mod tests {
                 display: None,
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
+                smbios3_table_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1617,6 +1685,7 @@ mod tests {
                     display: None,
                     reset_mailbox_phys: None,
                     nvram_store_phys: None,
+                    smbios3_table_phys: None,
                 }),
                 direct_physical_msi: true,
             },

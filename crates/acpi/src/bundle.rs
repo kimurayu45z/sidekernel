@@ -343,6 +343,7 @@ mod tests {
                 }),
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
+                smbios3_table_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -553,6 +554,7 @@ mod tests {
                 display: None,
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
+                smbios3_table_phys: None,
             }),
             direct_physical_msi: true,
         }

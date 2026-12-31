@@ -111,7 +111,7 @@ fi
 echo ""
 echo "================ [Post-Boot NVRAM Persistence Verification (Pure Rust Parser)] ================"
 cargo run --quiet -p sidekernel-payload --example build_preseeded_nvram -- \
-  --verify "${WORK_DIR}/out/post_boot_nvram.bin" db KEK PK Sk6cPersist
+  --verify "${WORK_DIR}/out/post_boot_nvram.bin" db dbx KEK PK Sk6cPersist
 
 rm -f "${RAM_FILE}"
 echo ""

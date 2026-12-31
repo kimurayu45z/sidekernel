@@ -116,8 +116,20 @@ echo "STAGE6C_TPM_PCR7=$(cat /sys/class/tpm/tpm0/pcr-sha256/7 2>/dev/null || ech
 echo "STAGE6C_TPM_PCR4=$(cat /sys/class/tpm/tpm0/pcr-sha256/4 2>/dev/null || echo MISSING)"
 SB_HEX=$(od -An -tx1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d ' \n')
 SM_HEX=$(od -An -tx1 /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d ' \n')
+DBX_LEN=$(wc -c < /sys/firmware/efi/efivars/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f 2>/dev/null || echo 0)
+SM3_HDR=$(head -c 5 /sys/firmware/dmi/tables/smbios_entry_point 2>/dev/null || echo MISSING)
+DMI_SYS_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo MISSING)
+DMI_PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo MISSING)
+DMI_BOARD=$(cat /sys/class/dmi/id/board_name 2>/dev/null || echo MISSING)
+DMI_BIOS=$(cat /sys/class/dmi/id/bios_vendor 2>/dev/null || echo MISSING)
 echo "STAGE6C_SECUREBOOT_HEX=${SB_HEX}"
 echo "STAGE6C_SETUPMODE_HEX=${SM_HEX}"
+echo "STAGE6C_DBX_BYTES=${DBX_LEN}"
+echo "STAGE6C_SMBIOS3_HDR=${SM3_HDR}"
+echo "STAGE6C_DMI_SYS_VENDOR=${DMI_SYS_VENDOR}"
+echo "STAGE6C_DMI_PRODUCT=${DMI_PRODUCT}"
+echo "STAGE6C_DMI_BOARD=${DMI_BOARD}"
+echo "STAGE6C_DMI_BIOS=${DMI_BIOS}"
 printf '\x07\x00\x00\x00SK6C' > /sys/firmware/efi/efivars/Sk6cPersist-534b3643-726f-6265-8102-030405060708 2>/dev/null && \
   echo "STAGE6C_EFIVAR_PERSIST=$(cat /sys/firmware/efi/efivars/Sk6cPersist-534b3643-726f-6265-8102-030405060708 | tr -cd 'A-Z0-9')" || \
   echo "STAGE6C_EFIVAR_PERSIST=FAIL"
@@ -460,6 +472,13 @@ assert "/dev/tpm0" in slog, "Built-in Linux tpm_crb did not expose /dev/tpm0!"
 # SecureBoot = 0700000001 (4-byte attr + 1-byte value 0x01) or 0600000001 (BS|RT + 0x01)
 assert "STAGE6C_SECUREBOOT_HEX=0600000001" in slog or "STAGE6C_SECUREBOOT_HEX=0700000001" in slog, "SecureBoot != 1 in Linux efivarfs!"
 assert "STAGE6C_SETUPMODE_HEX=0600000000" in slog or "STAGE6C_SETUPMODE_HEX=0700000000" in slog, "SetupMode != 0 in Linux efivarfs!"
+assert "STAGE6C_DBX_BYTES=80" in slog, "Baseline dbx variable missing or wrong length (expected 4B attr + 76B SHA-256 ESL = 80B)!"
+assert "STAGE6C_SMBIOS3_HDR=_SM3_" in slog, "SMBIOS 3.0 _SM3_ entry point missing in /sys/firmware/dmi/tables/smbios_entry_point!"
+assert "STAGE6C_DMI_SYS_VENDOR=SideKernel System Board" in slog, "SMBIOS 3.0 sys_vendor mismatch!"
+assert "STAGE6C_DMI_PRODUCT=Desktop Workstation" in slog, "SMBIOS 3.0 product_name mismatch!"
+assert "STAGE6C_DMI_BOARD=SK-B660-ATX" in slog, "SMBIOS 3.0 board_name mismatch!"
+assert "STAGE6C_DMI_BIOS=SideKernel Partition Firmware" in slog, "SMBIOS 3.0 bios_vendor mismatch!"
+assert "dmi: Firmware registration failed" not in slog, "Linux DMI firmware registration failed!"
 assert "STAGE6C_EFIVAR_PERSIST=SK6C" in slog, "efivarfs runtime write Sk6cPersist failed!"
 # Verify PCR 7 and PCR 4 are non-zero 64-hex-char SHA-256 digests!
 for pcr_key in ("STAGE6C_TPM_PCR7=", "STAGE6C_TPM_PCR4="):

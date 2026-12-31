@@ -75,6 +75,7 @@ SkValidateTpmHobPayload (
       (Hob->MmioBase == 0ULL) ||
       ((Hob->MmioBase & 0xFFFULL) != 0ULL) ||
       (Hob->MmioLength < SIDEKERNEL_TPM_MIN_MMIO_LENGTH) ||
+      (Hob->MmioBase > (MAX_UINT64 - (UINT64)Hob->MmioLength)) ||
       (Hob->StartMethod != SIDEKERNEL_TPM_START_METHOD_CRB))
   {
     return FALSE;

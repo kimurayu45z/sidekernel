@@ -14,6 +14,7 @@ pub use address_space::{
 pub use plan::{
     ClockMemoryLayout, DISPLAY_RING_MAX_TOTAL_BYTES, DeviceBar, DisplayRingLayout, MemorySpaceKind,
     NVRAM_STORE_SIZE_BYTES, PartitionError, PartitionPlan, PartitionPlanBuilder, PciApertureWindow,
-    PciLease, PciRootBridge, PrivateMemoryLayout, TimerPolicy, Tpm2Interface,
+    PciLease, PciRootBridge, PrivateMemoryLayout, SMBIOS_TABLE_SIZE_BYTES, TimerPolicy,
+    Tpm2Interface,
 };
 pub use topology::PartitionCpu;

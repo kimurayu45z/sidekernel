@@ -40,6 +40,7 @@ const CLOCK_UEFI_SNAP: u64 = 0x7F10_2000;
 const CLOCK_UEFI_MBOX: u64 = 0x7F10_3000;
 const RESET_MBOX_PHYS: u64 = 0x7F10_4000;
 const NVRAM_STORE_PHYS: u64 = 0x7F14_0000;
+const SMBIOS_TABLE_PHYS: u64 = 0x7F18_0000;
 const ORACLE_RESULT_BASE: u64 = 0x7F20_0000;
 const DISPLAY_RING_BASE: u64 = 0x7F30_0000;
 const PARTITION_EPOCH: u64 = 1;
@@ -314,6 +315,7 @@ fn main() {
             display: display_ring,
             reset_mailbox_phys: Some(RESET_MBOX_PHYS),
             nvram_store_phys: nvram_file.as_ref().map(|_| NVRAM_STORE_PHYS),
+            smbios3_table_phys: Some(SMBIOS_TABLE_PHYS),
         }),
         direct_physical_msi: true,
     }
@@ -425,6 +427,17 @@ fn main() {
         0u64
     };
 
+    // 7c. Partition-scoped SMBIOS 3.0 (`_SM3_`) table region (Stage 7A)
+    let smbios_identity: sidekernel_payload::SmbiosHardwareIdentity =
+        sidekernel_payload::SmbiosHardwareIdentity::default_bare_metal_fallback();
+    let smbios_blob: Vec<u8> =
+        sidekernel_payload::build_smbios3_region(SMBIOS_TABLE_PHYS, &plan, &smbios_identity)
+            .expect("build SMBIOS 3.0 region");
+    sidekernel_payload::validate_smbios3_region(SMBIOS_TABLE_PHYS, &smbios_blob)
+        .expect("validate SMBIOS 3.0 region");
+    fs::write(out_dir.join("smbios3_table.bin"), &smbios_blob).expect("write smbios3_table.bin");
+    blobs.push((SMBIOS_TABLE_PHYS, String::from("smbios3_table.bin")));
+
     // 8. Emit JSON manifest for QEMU harnesses
     let mut json: String = String::from("{\n");
     json.push_str(&format!("  \"entry_phys\": {entry_phys},\n"));
@@ -438,6 +451,7 @@ fn main() {
     json.push_str(&format!("  \"clock_uefi_mbox_phys\": {CLOCK_UEFI_MBOX},\n"));
     json.push_str(&format!("  \"reset_mailbox_phys\": {RESET_MBOX_PHYS},\n"));
     json.push_str(&format!("  \"nvram_store_phys\": {nvram_phys_json},\n"));
+    json.push_str(&format!("  \"smbios3_table_phys\": {SMBIOS_TABLE_PHYS},\n"));
     json.push_str(&format!("  \"display_ring_phys\": {DISPLAY_RING_BASE},\n"));
     json.push_str(&format!(
         "  \"oracle_result_phys\": {ORACLE_RESULT_BASE},\n"
