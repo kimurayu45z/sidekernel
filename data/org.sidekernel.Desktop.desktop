@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=SideKernel
+Comment=Two kernels. One machine. No reboot.
+Exec=sidekernel-desktop
+Icon=org.sidekernel.Desktop
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Keywords=Windows;OS;Kernel;DualBoot;
+StartupNotify=true
+DBusActivatable=false

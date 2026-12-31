@@ -1,0 +1,28 @@
+# SideKernel reviewed EDK II LibraryClass binding policy (`edk2-stable202511`).
+# Enforces zero shared-platform serial/debug/reset/timer library leakage across SEC and DXE.
+
+[policy]
+profile_id = "sidekernel-x64-et-exec-lapic-v1"
+schema_version = 1
+
+[required_bindings]
+DebugLib = "MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf"
+SerialPortLib = "MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf"
+TimerLib = "UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf"
+ResetSystemLib = "SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf"
+WorkspaceSelectionLib = "SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf"
+MtrrLib = "SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf"
+MicrocodeLib = "SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf"
+
+[forbidden]
+substrings = [
+  "BaseSerialPortLib16550",
+  "BaseDebugLibSerialPort",
+  "ResetSystemLibPcAt",
+  "AcpiTimerLib",
+  "HpetTimerLib",
+  "IoLibNoIo",
+  "BasePciCf8Lib",
+  "UefiCpuPkg/Library/MtrrLib",
+  "UefiCpuPkg/Library/MicrocodeLib",
+]

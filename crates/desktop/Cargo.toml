@@ -1,0 +1,24 @@
+[package]
+name = "sidekernel-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Native GNOME GTK4 + libadwaita desktop application for SideKernel"
+
+[[bin]]
+name = "sidekernel-desktop"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+gtk4.workspace = true
+libadwaita.workspace = true
+sidekernel-backend-mock.workspace = true
+sidekernel-core.workspace = true
+sidekernel-display.workspace = true
+sidekernel-resource.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,17 @@
+[Unit]
+Description=SideKernel OS Orchestration Daemon
+After=local-fs.target dbus.service
+
+[Service]
+Type=dbus
+BusName=org.sidekernel.Manager1
+ExecStart=/usr/bin/sidekerneld --backend native --session-bus=false
+Restart=on-failure
+RestartSec=2
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

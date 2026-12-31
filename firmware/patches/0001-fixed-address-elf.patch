@@ -1,0 +1,231 @@
+diff --git a/BaseTools/Conf/tools_def.template b/BaseTools/Conf/tools_def.template
+index 90a389b..b38078d 100755
+--- a/BaseTools/Conf/tools_def.template
++++ b/BaseTools/Conf/tools_def.template
+@@ -1844,6 +1844,51 @@ NOOPT_CLANGDWARF_X64_CC_FLAGS         = DEF(CLANGDWARF_ALL_CC_FLAGS) -m64 "-DEFI
+ NOOPT_CLANGDWARF_X64_DLINK_FLAGS      = DEF(CLANGDWARF_IA32_X64_DLINK_FLAGS) -Wl,-O0 -Wl,-melf_x86_64 -Wl,--oformat,elf64-x86-64 -Wl,-pie -mcmodel=small -Wl,--apply-dynamic-relocs
+ NOOPT_CLANGDWARF_X64_DLINK2_FLAGS     = DEF(CLANGDWARF_X64_DLINK2_FLAGS) -O0 -fuse-ld=lld
+ 
++####################################################################################
++# CLANGDWARF-NOPIE - SideKernel deterministic fixed-address X64 toolchain
++####################################################################################
++*_CLANGDWARF-NOPIE_*_*_FAMILY             = GCC
++*_CLANGDWARF-NOPIE_*_*_BUILDRULEFAMILY    = CLANGDWARF
++*_CLANGDWARF-NOPIE_*_MAKE_PATH            = ENV(CLANG_HOST_BIN)make
++*_CLANGDWARF-NOPIE_*_*_DLL                = ENV(CLANGDWARF_DLL)
++*_CLANGDWARF-NOPIE_*_ASL_PATH             = DEF(UNIX_IASL_BIN)
++*_CLANGDWARF-NOPIE_*_APP_FLAGS            =
++*_CLANGDWARF-NOPIE_*_ASL_FLAGS            = DEF(IASL_FLAGS)
++*_CLANGDWARF-NOPIE_*_ASL_OUTFLAGS         = DEF(IASL_OUTFLAGS)
++
++*_CLANGDWARF-NOPIE_X64_CC_PATH            = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_SLINK_PATH         = DEF(CLANGDWARF_X64_PREFIX)llvm-ar
++*_CLANGDWARF-NOPIE_X64_DLINK_PATH         = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_ASLDLINK_PATH      = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_ASM_PATH           = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_PP_PATH            = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_VFRPP_PATH         = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_ASLCC_PATH         = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_ASLPP_PATH         = DEF(CLANGDWARF_X64_PREFIX)clang
++*_CLANGDWARF-NOPIE_X64_RC_PATH            = DEF(CLANGDWARF_X64_PREFIX)llvm-objcopy
++
++*_CLANGDWARF-NOPIE_X64_ASLCC_FLAGS        = DEF(GCC_ASLCC_FLAGS) -m64 -fno-lto DEF(CLANGDWARF_X64_TARGET)
++*_CLANGDWARF-NOPIE_X64_ASLDLINK_FLAGS     = DEF(CLANGDWARF_IA32_X64_ASLDLINK_FLAGS) -Wl,-m,elf_x86_64 -fuse-ld=lld -no-pie
++*_CLANGDWARF-NOPIE_X64_ASM_FLAGS          = DEF(GCC5_ASM_FLAGS) -m64 DEF(CLANGDWARF_X64_TARGET)
++*_CLANGDWARF-NOPIE_X64_RC_FLAGS           = DEF(GCC_X64_RC_FLAGS)
++*_CLANGDWARF-NOPIE_X64_OBJCOPY_FLAGS      =
++*_CLANGDWARF-NOPIE_X64_NASM_FLAGS         = -f elf64
++*_CLANGDWARF-NOPIE_X64_PP_FLAGS           = DEF(GCC_PP_FLAGS) DEF(CLANGDWARF_X64_TARGET)
++*_CLANGDWARF-NOPIE_X64_ASLPP_FLAGS        = DEF(GCC_ASLPP_FLAGS) DEF(CLANGDWARF_X64_TARGET)
++*_CLANGDWARF-NOPIE_X64_VFRPP_FLAGS        = DEF(GCC_VFRPP_FLAGS) DEF(CLANGDWARF_X64_TARGET)
++
++DEBUG_CLANGDWARF-NOPIE_X64_CC_FLAGS       = DEF(CLANGDWARF_ALL_CC_FLAGS) -m64 "-DEFIAPI=__attribute__((ms_abi))" -mno-red-zone -mcmodel=small -fpie -fdirect-access-external-data -Oz -flto -ffile-prefix-map=/work/build_ws=. -ffile-prefix-map=/inputs/firmware=. DEF(CLANGDWARF_X64_TARGET) -g
++DEBUG_CLANGDWARF-NOPIE_X64_DLINK_FLAGS    = DEF(CLANGDWARF_IA32_X64_DLINK_FLAGS) -flto -Wl,-O3 -Wl,-melf_x86_64 -Wl,--oformat,elf64-x86-64 -Wl,-pie -mcmodel=small -Wl,--apply-dynamic-relocs -Wl,--build-id=none
++DEBUG_CLANGDWARF-NOPIE_X64_DLINK2_FLAGS   = DEF(CLANGDWARF_X64_DLINK2_FLAGS) -O3 -fuse-ld=lld
++
++RELEASE_CLANGDWARF-NOPIE_X64_CC_FLAGS     = DEF(CLANGDWARF_ALL_CC_FLAGS) -m64 "-DEFIAPI=__attribute__((ms_abi))" -mno-red-zone -mcmodel=small -fpie -fdirect-access-external-data -Oz -flto -ffile-prefix-map=/work/build_ws=. -ffile-prefix-map=/inputs/firmware=. DEF(CLANGDWARF_X64_TARGET)
++RELEASE_CLANGDWARF-NOPIE_X64_DLINK_FLAGS  = DEF(CLANGDWARF_IA32_X64_DLINK_FLAGS) -flto -Wl,-O3 -Wl,-melf_x86_64 -Wl,--oformat,elf64-x86-64 -Wl,-pie -mcmodel=small -Wl,--apply-dynamic-relocs -Wl,--build-id=none
++RELEASE_CLANGDWARF-NOPIE_X64_DLINK2_FLAGS = DEF(CLANGDWARF_X64_DLINK2_FLAGS) -O3 -fuse-ld=lld
++
++NOOPT_CLANGDWARF-NOPIE_X64_CC_FLAGS       = DEF(CLANGDWARF_ALL_CC_FLAGS) -m64 "-DEFIAPI=__attribute__((ms_abi))" -mno-red-zone -mcmodel=small -fpie -fdirect-access-external-data -O0 -ffile-prefix-map=/work/build_ws=. -ffile-prefix-map=/inputs/firmware=. DEF(CLANGDWARF_X64_TARGET) -g
++NOOPT_CLANGDWARF-NOPIE_X64_DLINK_FLAGS    = DEF(CLANGDWARF_IA32_X64_DLINK_FLAGS) -Wl,-O0 -Wl,-melf_x86_64 -Wl,--oformat,elf64-x86-64 -Wl,-pie -mcmodel=small -Wl,--apply-dynamic-relocs -Wl,--build-id=none
++NOOPT_CLANGDWARF-NOPIE_X64_DLINK2_FLAGS   = DEF(CLANGDWARF_X64_DLINK2_FLAGS) -O0 -fuse-ld=lld
++
+ ##################
+ # CLANGDWARF AARCH64 definitions
+ ##################
+diff --git a/BaseTools/Scripts/GccBase.lds b/BaseTools/Scripts/GccBase.lds
+index 3d2a97d..976b89e 100644
+--- a/BaseTools/Scripts/GccBase.lds
++++ b/BaseTools/Scripts/GccBase.lds
+@@ -29,27 +29,16 @@ SECTIONS {
+   .text : ALIGN(CONSTANT(COMMONPAGESIZE)) {
+     KEEP(*(.entry))
+     *(.text .text.* .stub .gnu.linkonce.t.*)
+-    *(.rodata .rodata.* .gnu.linkonce.r.*)
+     *(.got .got.*)
+-
+-    /*
+-     * The contents of AutoGen.c files are mostly constant from the POV of the
+-     * program, but most of it ends up in .data or .bss by default since few of
+-     * the variable definitions that get emitted are declared as CONST.
+-     * Unfortunately, we cannot pull it into the .text section entirely, since
+-     * patchable PCDs are also emitted here, but we can at least move all of the
+-     * emitted GUIDs here.
+-     */
+-    *:AutoGen.obj(.data.g*Guid)
+   } :text
+ 
+   /*
+-   * The alignment of the .data section should be less than or equal to the
+-   * alignment of the .text section. This ensures that the relative offset
+-   * between these sections is the same in the ELF and the PE/COFF versions of
+-   * this binary.
++   * SideKernel Patch 0001: Keep .rodata and AutoGen GUIDs out of .text so PE32+
++   * .text contains strictly executable instructions (W^X hygiene + clean objdump).
+    */
+   .data ALIGN(ALIGNOF(.text)) : ALIGN(CONSTANT(COMMONPAGESIZE)) {
++    *(.rodata .rodata.* .gnu.linkonce.r.*)
++    *:AutoGen.obj(.data.g*Guid)
+     *(.data .data.* .gnu.linkonce.d.*)
+     *(.bss .bss.*)
+     KEEP(*(.prmexportdescriptor))
+diff --git a/UefiPayloadPkg/UniversalPayloadBuild.py b/UefiPayloadPkg/UniversalPayloadBuild.py
+index 35ef1b1..3945509 100644
+--- a/UefiPayloadPkg/UniversalPayloadBuild.py
++++ b/UefiPayloadPkg/UniversalPayloadBuild.py
+@@ -123,7 +123,7 @@ def BuildUniversalPayload(Args):
+         Args.Macro.append("UNIVERSAL_PAYLOAD_FORMAT=FIT")
+         UpldEntryFile = "FitUniversalPayloadEntry"
+     else:
+-        PayloadEntryToolChain = 'CLANGDWARF'
++        PayloadEntryToolChain = ToolChain if ToolChain else 'CLANGDWARF'
+         Args.Macro.append("UNIVERSAL_PAYLOAD_FORMAT=ELF")
+         UpldEntryFile = "UniversalPayloadEntry"
+ 
+@@ -337,17 +337,124 @@ def InitArgumentParser(LoadDefault):
+     parser.add_argument("-sk", "--SkipBuild", action='store_true', help='Skip UniversalPayload build')
+     parser.add_argument("-af", "--AddFv", type=ValidateAddFv, action='append', help='Add or replace specific FV into payload, Ex: uefi_fv=XXX.fv')
+     parser.add_argument("-f", "--Fit", action='store_true', help='Build UniversalPayload file as UniversalPayload.fit', default=False)
+-    parser.add_argument('-l', "--LoadAddress", type=int, help='Specify payload load address', default =0x000800000)
++    parser.add_argument('-l', "--LoadAddress", type=Validate32BitInteger, help='Specify payload load address', default =0x40000000)
+     parser.add_argument('-c', '--DscPath', type=str, default="UefiPayloadPkg/UefiPayloadPkg.dsc", help='Path to the DSC file')
+     parser.add_argument('-ac', '--add_cc_flags', action='append', help='Add specified CC compile flags')
+     parser.add_argument('-ci','--CiBuild', action='store_true', help='Call from edk2 CI Build Process or not', default=False)
++    parser.add_argument('--package-only', action='store_true', help='Package prebuilt fixed-address ET_EXEC Universal Payload ELF without invoking build', default=False)
++    parser.add_argument('--output', type=str, default=None, help='Explicit output path for --package-only ELF image')
++    parser.add_argument('--build-dir', type=str, default=None, help='Explicit EDK II build output directory for --package-only')
+     if LoadDefault:
+         args, _ = parser.parse_known_args()
+     else:
+         args = parser.parse_args()
+     return args
+ 
++def PackageFixedAddressElf(args):
++    BuildTarget = args.Target
++    ToolChain = args.ToolChain or 'CLANGDWARF-NOPIE'
++    Arch = args.Arch
++    BuildDir = args.build_dir or os.path.join(
++        os.environ['WORKSPACE'],
++        os.path.normpath("Build/UefiPayloadPkg{}".format(Arch))
++    )
++    TcRoot = os.path.join(BuildDir, "{}_{}".format(BuildTarget, ToolChain))
++    StaticLibsList = os.path.join(
++        TcRoot,
++        os.path.normpath("{}/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry/OUTPUT/static_library_files.lst".format(Arch))
++    )
++    if not os.path.exists(StaticLibsList):
++        raise Exception("Missing static_library_files.lst at {}".format(StaticLibsList))
++
++    ClangBin = os.environ.get('CLANG_BIN', '')
++    ClangExe = os.path.join(ClangBin, 'clang') if ClangBin else 'clang'
++    OutputElf = args.output or os.path.join(BuildDir, 'UniversalPayload.elf')
++    os.makedirs(os.path.dirname(os.path.abspath(OutputElf)), exist_ok=True)
++
++    # Link a pure fixed-address ET_EXEC ELF64 (zero PT_DYNAMIC, PT_INTERP, or SHT_RELA).
++    LinkScriptPath = os.path.join(BuildDir, 'SideKernelFixedExec.lds')
++    with open(LinkScriptPath, 'w', encoding='utf-8') as lds:
++        lds.write(
++            "ENTRY(_ModuleEntryPoint)\n"
++            "PHDRS {\n"
++            "  text   PT_LOAD FLAGS(5);\n"
++            "  rodata PT_LOAD FLAGS(4);\n"
++            "  data   PT_LOAD FLAGS(6);\n"
++            "}\n"
++            "SECTIONS {\n"
++            "  . = 0x%08x;\n"
++            "  .text : ALIGN(0x1000) {\n"
++            "    *(.entry)\n"
++            "    *(.text .text.*)\n"
++            "  } :text\n"
++            "  . = ALIGN(0x1000);\n"
++            "  .rodata : ALIGN(0x1000) {\n"
++            "    *(.rodata .rodata.*)\n"
++            "    *:AutoGen.obj(.data.g*Guid)\n"
++            "  } :rodata\n"
++            "  . = ALIGN(0x1000);\n"
++            "  .data : ALIGN(0x1000) {\n"
++            "    *(.data .data.*)\n"
++            "    *(.bss .bss.* COMMON)\n"
++            "  } :data\n"
++            "  /DISCARD/ : {\n"
++            "    *(.dynamic)\n"
++            "    *(.rela .rela.*)\n"
++            "    *(.rel .rel.*)\n"
++            "    *(.relr .relr.*)\n"
++            "    *(.eh_frame*)\n"
++            "    *(.note.*)\n"
++            "    *(.comment)\n"
++            "    *(.interp)\n"
++            "    *(.dynsym)\n"
++            "    *(.dynstr)\n"
++            "    *(.hash .gnu.hash)\n"
++            "  }\n"
++            "}\n" % args.LoadAddress
++        )
++
++    LinkCmd = (
++        '"{}" -target x86_64-pc-linux-gnu -m64 -nostdlib -no-pie -fuse-ld=lld -flto '
++        '-Wl,-O3 -Wl,-melf_x86_64 -Wl,--gc-sections -Wl,--build-id=none '
++        '-Wl,-z,max-page-size=0x1000 -Wl,-z,notext '
++        '-Wl,--entry,_ModuleEntryPoint -u _ModuleEntryPoint '
++        '-Wl,--script="{}" '
++        '-Wl,--start-group,@"{}",--end-group '
++        '-o "{}"'
++    ).format(ClangExe, LinkScriptPath, StaticLibsList, OutputElf)
++    RunCommand(LinkCmd)
++
++    UpldInfoFile = os.path.join(BuildDir, 'UniversalPayloadInfo.bin')
++    upld_info_hdr = UPLD_INFO_HEADER()
++    upld_info_hdr.SpecRevision = args.SpecRevision
++    upld_info_hdr.Revision = args.Revision
++    upld_info_hdr.ProducerId = b'SIDEKERNEL'
++    upld_info_hdr.ImageId = args.ImageId.encode()[:16]
++    upld_info_hdr.Attribute |= 1 if BuildTarget == "DEBUG" else 0
++    with open(UpldInfoFile, 'wb') as fp:
++        fp.write(bytearray(upld_info_hdr))
++
++    import Tools.ElfFv as ElfFv
++    if ElfFv.ReplaceFv(OutputElf, UpldInfoFile, '.upld_info', Alignment=4) != 0:
++        raise Exception("Failed to embed .upld_info into {}".format(OutputElf))
++
++    FvPairs = [
++        ('uefi_fv', os.path.join(TcRoot, os.path.normpath('FV/DXEFV.Fv'))),
++        ('bds_fv',  os.path.join(TcRoot, os.path.normpath('FV/BDSFV.Fv'))),
++    ]
++    for sec_name, fv_path in FvPairs:
++        if not os.path.exists(fv_path):
++            raise Exception("Required FV missing: {}".format(fv_path))
++        if ElfFv.ReplaceFv(OutputElf, fv_path, '.upld.{}'.format(sec_name)) != 0:
++            raise Exception("Failed to embed .upld.{} into {}".format(sec_name, OutputElf))
++
++    print("\nSuccessfully packaged fixed-address ET_EXEC Universal Payload: {}".format(OutputElf))
++    return 0
++
++
+ def UniversalPayloadFullBuild(args):
++    if args.package_only:
++        return PackageFixedAddressElf(args)
+     MultiFvList = []
+     UniversalPayloadBinary = args.PreBuildUplBinary
+     if (args.SkipBuild == False):

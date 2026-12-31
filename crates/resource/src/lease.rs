@@ -1,0 +1,191 @@
+//! Exclusive resource lease accounting inspired by Multikernel Linux (`resources.c`, `lease.c`).
+
+use std::collections::{HashMap, HashSet};
+
+use sidekernel_core::{CoreError, HardwareInventory, ResourceAllocation};
+
+/// Active exclusive reservation held by a running OS profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLease {
+    /// Owning profile identifier.
+    pub profile_id: String,
+    /// Reserved logical CPU count.
+    pub cpu_count: u32,
+    /// Reserved host RAM in MiB.
+    pub memory_mib: u64,
+    /// Reserved PCI GPU address, if any.
+    pub gpu_pci_address: Option<String>,
+}
+
+/// Tracks exclusive CPU, memory, and GPU leases across concurrent instances.
+#[derive(Debug, Default)]
+pub struct ResourceLeaseManager {
+    leases: HashMap<String, ResourceLease>,
+    reserved_gpus: HashSet<String>,
+}
+
+impl ResourceLeaseManager {
+    /// Creates an empty lease manager.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically acquires a lease if sufficient host resources remain free.
+    pub fn acquire(
+        &mut self,
+        profile_id: &str,
+        alloc: &ResourceAllocation,
+        inventory: &HardwareInventory,
+    ) -> Result<ResourceLease, CoreError> {
+        if self.leases.contains_key(profile_id) {
+            return Err(CoreError::ResourceUnavailable(format!(
+                "profile {profile_id} already holds an active resource lease"
+            )));
+        }
+
+        let used_cpus: u32 = self
+            .leases
+            .values()
+            .map(|lease: &ResourceLease| lease.cpu_count)
+            .sum();
+        let max_guest_cpus: u32 = inventory.cpu.logical_cpus.saturating_sub(2).max(1);
+        if used_cpus.saturating_add(alloc.cpu_count) > max_guest_cpus {
+            return Err(CoreError::ResourceUnavailable(format!(
+                "requested {} CPUs exceeds safe guest budget ({} remaining)",
+                alloc.cpu_count,
+                max_guest_cpus.saturating_sub(used_cpus)
+            )));
+        }
+
+        let used_mem: u64 = self
+            .leases
+            .values()
+            .map(|lease: &ResourceLease| lease.memory_mib)
+            .sum();
+        let max_guest_mem: u64 = inventory.total_memory_mib.saturating_sub(4_096);
+        if used_mem.saturating_add(alloc.memory_mib) > max_guest_mem {
+            return Err(CoreError::ResourceUnavailable(format!(
+                "requested {} MiB exceeds safe host memory reserve",
+                alloc.memory_mib
+            )));
+        }
+
+        if let Some(gpu_addr) = &alloc.gpu_pci_address {
+            if self.reserved_gpus.contains(gpu_addr) {
+                return Err(CoreError::ResourceUnavailable(format!(
+                    "GPU {gpu_addr} is already leased by another instance"
+                )));
+            }
+            if let Some(gpu) = inventory
+                .gpus
+                .iter()
+                .find(|g: &&sidekernel_core::GpuDevice| &g.pci_address == gpu_addr)
+                && gpu.is_primary_host_gpu
+            {
+                return Err(CoreError::ResourceUnavailable(format!(
+                    "refusing to lease primary host GPU {gpu_addr}"
+                )));
+            }
+        }
+
+        let lease: ResourceLease = ResourceLease {
+            profile_id: profile_id.to_string(),
+            cpu_count: alloc.cpu_count,
+            memory_mib: alloc.memory_mib,
+            gpu_pci_address: alloc.gpu_pci_address.clone(),
+        };
+        if let Some(gpu_addr) = &lease.gpu_pci_address {
+            self.reserved_gpus.insert(gpu_addr.clone());
+        }
+        self.leases.insert(profile_id.to_string(), lease.clone());
+        Ok(lease)
+    }
+
+    /// Releases an active lease, returning its resources to the pool.
+    pub fn release(&mut self, profile_id: &str) -> Option<ResourceLease> {
+        let removed: Option<ResourceLease> = self.leases.remove(profile_id);
+        if let Some(lease) = &removed
+            && let Some(gpu_addr) = &lease.gpu_pci_address
+        {
+            self.reserved_gpus.remove(gpu_addr);
+        }
+        removed
+    }
+
+    /// Returns the number of currently active leases.
+    pub fn active_count(&self) -> usize {
+        self.leases.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sidekernel_core::{CpuTopology, GpuDevice, StorageDevice};
+
+    fn sample_inventory() -> HardwareInventory {
+        HardwareInventory {
+            cpu: CpuTopology {
+                model_name: String::from("Test CPU"),
+                logical_cpus: 16,
+                physical_cores: 8,
+                hardware_virt_supported: true,
+                iommu_enabled: true,
+            },
+            total_memory_mib: 32_768,
+            available_memory_mib: 28_000,
+            gpus: vec![
+                GpuDevice {
+                    pci_address: String::from("0000:01:00.0"),
+                    vendor_id: 0x10de,
+                    device_id: 0x2507,
+                    vendor_name: String::from("NVIDIA"),
+                    display_name: String::from("Primary"),
+                    bound_driver: Some(String::from("nvidia")),
+                    iommu_group: Some(1),
+                    is_primary_host_gpu: true,
+                    passthrough_eligible: true,
+                },
+                GpuDevice {
+                    pci_address: String::from("0000:02:00.0"),
+                    vendor_id: 0x10de,
+                    device_id: 0x2c05,
+                    vendor_name: String::from("NVIDIA"),
+                    display_name: String::from("Secondary"),
+                    bound_driver: None,
+                    iommu_group: Some(2),
+                    is_primary_host_gpu: false,
+                    passthrough_eligible: true,
+                },
+            ],
+            storage_devices: Vec::<StorageDevice>::new(),
+        }
+    }
+
+    #[test]
+    fn blocks_primary_gpu_and_double_lease() {
+        let inv: HardwareInventory = sample_inventory();
+        let mut mgr: ResourceLeaseManager = ResourceLeaseManager::new();
+
+        let primary_req: ResourceAllocation = ResourceAllocation {
+            cpu_count: 4,
+            memory_mib: 8_192,
+            gpu_pci_address: Some(String::from("0000:01:00.0")),
+            secure_boot: true,
+            tpm2_enabled: true,
+        };
+        assert!(mgr.acquire("p1", &primary_req, &inv).is_err());
+
+        let secondary_req: ResourceAllocation = ResourceAllocation {
+            cpu_count: 4,
+            memory_mib: 8_192,
+            gpu_pci_address: Some(String::from("0000:02:00.0")),
+            secure_boot: true,
+            tpm2_enabled: true,
+        };
+        assert!(mgr.acquire("p1", &secondary_req, &inv).is_ok());
+        assert!(mgr.acquire("p2", &secondary_req, &inv).is_err());
+        assert!(mgr.release("p1").is_some());
+        assert!(mgr.acquire("p2", &secondary_req, &inv).is_ok());
+    }
+}

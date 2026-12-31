@@ -1,0 +1,42 @@
+## @file
+# Partition-private UEFI Runtime Time Services DXE driver (`Patch 0007`).
+#
+# Replaces PcAtChipsetPkg/PcatRealTimeClockRuntimeDxe with zero CMOS 0x70/0x71
+# port I/O. Discovers the host-projected UEFI Runtime snapshot and mailbox pages
+# from `gSideKernelClockHobGuid` (`SKCL` v2) and converts both pointers atomically
+# on `EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE`.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = PrivateTimeRuntimeDxe
+  FILE_GUID                      = 534B544D-5281-4F4C-91C8-D5D54F8B3B12
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = PrivateTimeRuntimeDxeInitialize
+
+[Sources]
+  PrivateTimeRuntimeDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SideKernelPkg/SideKernelPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  HobLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid
+  gSideKernelClockHobGuid
+
+[Protocols]
+  gEfiRealTimeClockArchProtocolGuid
+
+[Depex]
+  TRUE

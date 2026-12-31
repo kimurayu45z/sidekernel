@@ -1,0 +1,467 @@
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index b66981a..58e7286 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -23,7 +23,7 @@
+   SUPPORTED_ARCHITECTURES             = IA32|X64|AARCH64
+   BUILD_TARGETS                       = DEBUG|RELEASE|NOOPT
+   SKUID_IDENTIFIER                    = DEFAULT
+-  BUILD_ARCH                          = Legacy
++  BUILD_ARCH                          = X64
+   OUTPUT_DIRECTORY                    = Build/UefiPayloadPkg$(BUILD_ARCH)
+   FLASH_DEFINITION                    = UefiPayloadPkg/UefiPayloadPkg.fdf
+   PCD_DYNAMIC_AS_DYNAMICEX            = TRUE
+@@ -36,9 +36,9 @@
+   DEFINE SMM_SUPPORT                  = FALSE
+   DEFINE PLATFORM_BOOT_TIMEOUT        = 3
+   DEFINE BOOT_MANAGER_ESCAPE          = FALSE
+-  DEFINE ATA_ENABLE                   = TRUE
+-  DEFINE SD_ENABLE                    = TRUE
+-  DEFINE PS2_MOUSE_ENABLE             = TRUE
++  DEFINE ATA_ENABLE                   = FALSE
++  DEFINE SD_ENABLE                    = FALSE
++  DEFINE PS2_MOUSE_ENABLE             = FALSE
+   DEFINE SD_MMC_TIMEOUT               = 1000000
+   DEFINE USE_CBMEM_FOR_CONSOLE        = FALSE
+   DEFINE BOOTSPLASH_IMAGE             = FALSE
+@@ -67,7 +67,7 @@
+   # ELF: Build UniversalPayload file as UniversalPayload.elf
+   # FIT: Build UniversalPayload file as UniversalPayload.fit
+   #
+-  DEFINE UNIVERSAL_PAYLOAD            = FALSE
++  DEFINE UNIVERSAL_PAYLOAD            = TRUE
+   DEFINE UNIVERSAL_PAYLOAD_FORMAT     = ELF
+ 
+   #
+@@ -107,7 +107,7 @@
+   DEFINE DEFAULT_TERMINAL_TYPE        = 0
+ 
+   # Enabling the serial terminal will slow down the boot menu redering!
+-  DEFINE DISABLE_SERIAL_TERMINAL      = FALSE
++  DEFINE DISABLE_SERIAL_TERMINAL      = TRUE
+ 
+   #
+   #  typedef struct {
+@@ -130,7 +130,7 @@
+   #
+   # Shell options: [BUILD_SHELL, MIN_BIN, NONE, UEFI_BIN]
+   #
+-  DEFINE SHELL_TYPE                   = BUILD_SHELL
++  DEFINE SHELL_TYPE                   = NONE
+ 
+   #
+   # EMU:      UEFI payload with EMU variable
+@@ -150,7 +150,7 @@
+   DEFINE RTC_INDEX_REGISTER = 0x70
+   DEFINE RTC_TARGET_REGISTER = 0x71
+ 
+-  DEFINE SERIAL_DRIVER_ENABLE = TRUE
++  DEFINE SERIAL_DRIVER_ENABLE = FALSE
+   DEFINE PERFORMANCE_MEASUREMENT_ENABLE  = FALSE
+ 
+   # For recent X86 CPU, 0x15 CPUID instruction will return Time Stamp Counter Frequence.
+@@ -315,17 +315,9 @@
+   # SideKernel Patch 0007: Partition-private reset and workspace selection libraries.
+   ResetSystemLib|SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf
+   WorkspaceSelectionLib|SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf
+-!if $(USE_CBMEM_FOR_CONSOLE) == TRUE
+-  SerialPortLib|UefiPayloadPkg/Library/CbSerialPortLib/CbSerialPortLib.inf
++  # SideKernel Patch 0008: Null serial & platform hook libs (zero COM/0x3F8/SIO I/O).
++  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+   PlatformHookLib|MdeModulePkg/Library/BasePlatformHookLibNull/BasePlatformHookLibNull.inf
+-!else
+-  !if $(MULTIPLE_DEBUG_PORT_SUPPORT) == TRUE
+-    SerialPortLib|UefiPayloadPkg/Library/BaseSerialPortLibHob/DxeBaseSerialPortLibHob.inf
+-  !else
+-    SerialPortLib|MdeModulePkg/Library/BaseSerialPortLib16550/BaseSerialPortLib16550.inf
+-  !endif
+-  PlatformHookLib|UefiPayloadPkg/Library/PlatformHookLib/PlatformHookLib.inf
+-!endif
+   PlatformBootManagerLib|UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+   IoApicLib|PcAtChipsetPkg/Library/BaseIoApicLib/BaseIoApicLib.inf
+ 
+@@ -351,7 +343,8 @@
+   !endif
+ !endif
+ 
+-  DebugLib|MdeModulePkg/Library/PeiDxeDebugLibReportStatusCode/PeiDxeDebugLibReportStatusCode.inf
++  # SideKernel Patch 0008: Null DebugLib across all phases (zero serial/status-code port leaks).
++  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
+ !if $(LOCKBOX_SUPPORT) == TRUE
+   LockBoxLib|MdeModulePkg/Library/SmmLockBoxLib/SmmLockBoxDxeLib.inf
+ !else
+@@ -407,9 +400,9 @@
+   #
+   # CPU
+   #
+-  MtrrLib|UefiCpuPkg/Library/MtrrLib/MtrrLib.inf
++  MtrrLib|SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf
+   LocalApicLib|UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.inf
+-  MicrocodeLib|UefiCpuPkg/Library/MicrocodeLib/MicrocodeLib.inf
++  MicrocodeLib|SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf
+   IoApicLib|PcAtChipsetPkg/Library/BaseIoApicLib/BaseIoApicLib.inf
+   # SideKernel Patch 0005: Bind TimerLib unconditionally to CPU-local BaseCpuTimerLib.
+   TimerLib|UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf
+@@ -470,10 +463,8 @@
+   HobLib|UefiPayloadPkg/Library/PayloadEntryHobLib/HobLib.inf
+   PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
+   DxeHobListLib|UefiPayloadPkg/Library/DxeHobListLibNull/DxeHobListLibNull.inf
+-  DebugLib|MdePkg/Library/BaseDebugLibSerialPort/BaseDebugLibSerialPort.inf
+-!if $(MULTIPLE_DEBUG_PORT_SUPPORT) == TRUE
+-  SerialPortLib|UefiPayloadPkg/Library/BaseSerialPortLibHob/BaseSerialPortLibHob.inf
+-!endif
++  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
++  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+ 
+ [LibraryClasses.common.DXE_CORE]
+   DxeHobListLib|UefiPayloadPkg/Library/DxeHobListLibNull/DxeHobListLibNull.inf
+@@ -555,7 +546,8 @@
+   SmmServicesTableLib|MdePkg/Library/SmmServicesTableLib/SmmServicesTableLib.inf
+   SmmMemLib|MdePkg/Library/SmmMemLib/SmmMemLib.inf
+   MmServicesTableLib|MdePkg/Library/MmServicesTableLib/MmServicesTableLib.inf
+-  DebugLib|MdeModulePkg/Library/PeiDxeDebugLibReportStatusCode/PeiDxeDebugLibReportStatusCode.inf
++  # SideKernel Patch 0008: Null DebugLib across all phases (zero serial/status-code port leaks).
++  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
+   SmmCpuPlatformHookLib|UefiCpuPkg/Library/SmmCpuPlatformHookLibNull/SmmCpuPlatformHookLibNull.inf
+   SmmCpuFeaturesLib|UefiCpuPkg/Library/SmmCpuFeaturesLib/SmmCpuFeaturesLib.inf
+   CpuExceptionHandlerLib|UefiCpuPkg/Library/CpuExceptionHandlerLib/SmmCpuExceptionHandlerLib.inf
+@@ -603,7 +595,9 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdVpdBaseAddress|0x0
+   gEfiMdeModulePkgTokenSpaceGuid.PcdStatusCodeUseMemory|FALSE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdUse1GPageTable|TRUE
++  gUefiPayloadPkgTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x04000000
+   gUefiPayloadPkgTokenSpaceGuid.PcdHandOffFdtEnable|$(HAND_OFF_FDT_ENABLE)
++  gUefiCpuPkgTokenSpaceGuid.PcdFirstTimeWakeUpAPsBySipi|FALSE
+   # SideKernel Patch 0005: Explicit non-zero FSB & CPU crystal clock frequencies (P1-20).
+   gEfiMdePkgTokenSpaceGuid.PcdFSBClock|24000000
+   gUefiCpuPkgTokenSpaceGuid.PcdCpuCoreCrystalClockFrequency|24000000
+@@ -785,18 +779,14 @@
+   gEfiMdePkgTokenSpaceGuid.PcdDefaultTerminalType|$(DEFAULT_TERMINAL_TYPE)
+   gEfiMdeModulePkgTokenSpaceGuid.PcdAriSupport|TRUE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdMrIovSupport|FALSE
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdSrIovSupport|TRUE
++  gEfiMdeModulePkgTokenSpaceGuid.PcdSrIovSupport|FALSE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdPcieResizableBarSupport|FALSE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdSrIovSystemPageSize|0x1
+   gUefiCpuPkgTokenSpaceGuid.PcdCpuApInitTimeOutInMicroSeconds|50000
+   gUefiCpuPkgTokenSpaceGuid.PcdCpuApLoopMode|1
+   gUefiCpuPkgTokenSpaceGuid.PcdCpuMicrocodePatchAddress|0x0
+   gUefiCpuPkgTokenSpaceGuid.PcdCpuMicrocodePatchRegionSize|0x0
+-!if ($(TARGET) == DEBUG || $(USE_CBMEM_FOR_CONSOLE) == TRUE)
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdStatusCodeUseSerial|TRUE
+-!else
+   gEfiMdeModulePkgTokenSpaceGuid.PcdStatusCodeUseSerial|FALSE
+-!endif
+   gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvStoreReserved|0
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableBase|0
+@@ -837,9 +827,6 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdPciDisableBusEnumeration|TRUE
+ 
+ [PcdsDynamicExDefault.IA32, PcdsDynamicExDefault.X64]
+-  gPcAtChipsetPkgTokenSpaceGuid.PcdRtcIndexRegister|$(RTC_INDEX_REGISTER)
+-  gPcAtChipsetPkgTokenSpaceGuid.PcdRtcTargetRegister|$(RTC_TARGET_REGISTER)
+-
+   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate|$(UART_DEFAULT_BAUD_RATE)
+   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultDataBits|$(UART_DEFAULT_DATA_BITS)
+   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultParity|$(UART_DEFAULT_PARITY)
+@@ -969,59 +956,20 @@
+   SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+ !endif
+ 
++  MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+   MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-!if $(BOOTSPLASH_IMAGE)
+-  MdeModulePkg/Logo/LogoDxe.inf
+-!endif
+-  MdeModulePkg/Application/UiApp/UiApp.inf {
+-    <LibraryClasses>
+-      NULL|MdeModulePkg/Library/DeviceManagerUiLib/DeviceManagerUiLib.inf
+-      NULL|MdeModulePkg/Library/BootManagerUiLib/BootManagerUiLib.inf
+-      NULL|MdeModulePkg/Library/BootMaintenanceManagerUiLib/BootMaintenanceManagerUiLib.inf
+-  }
+-  MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+-!if $(CAPSULE_SUPPORT) == TRUE
+-  # Build FmpDxe meant for the inclusion into an update capsule as an embedded driver.
+-  FmpDevicePkg/FmpDxe/FmpDxe.inf {
+-    <Defines>
+-      # FmpDxe interprets its FILE_GUID as firmware GUID.  This allows including
+-      # multiple FmpDxe instances along each other targeting different
+-      # components.
+-      FILE_GUID = $(CAPSULE_MAIN_FW_GUID)
+-    <PcdsFixedAtBuild>
+-      gFmpDevicePkgTokenSpaceGuid.PcdFmpDeviceImageIdName|L"System Firmware"
+-      # Public certificate used for validation of UEFI capsules
+-      #
+-      # See BaseTools/Source/Python/Pkcs7Sign/Readme.md for more details on such
+-      # PCDs and include files.
+-      !include BaseTools/Source/Python/Pkcs7Sign/TestRoot.cer.gFmpDevicePkgTokenSpaceGuid.PcdFmpDevicePkcs7CertBufferXdr.inc
+-    <LibraryClasses>
+-!if $(BOOTLOADER) == "COREBOOT"
+-      FmpDeviceLib|UefiPayloadPkg/Library/FmpDeviceSmmLib/FmpDeviceSmmLib.inf
+-!else
+-      # TODO: provide platform-specific implementation of firmware flashing
+-      FmpDeviceLib|FmpDevicePkg/Library/FmpDeviceLibNull/FmpDeviceLibNull.inf
+-!endif
+-  }
+-  MdeModulePkg/Universal/EsrtDxe/EsrtDxe.inf
+-!endif
+-
+ 
+   MdeModulePkg/Universal/Metronome/Metronome.inf
+   MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+-  MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+   MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+ !if $(DISABLE_RESET_SYSTEM) == FALSE
+   MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+ !endif
+   # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
+   SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
+-!if $(EMU_VARIABLE_ENABLE) == TRUE
+-  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+-!endif
+   #
+-  # Following are the DXE drivers
++  # Following are the DXE drivers (strict SideKernel reviewed module closure)
+   #
+   MdeModulePkg/Universal/PCD/Dxe/Pcd.inf {
+     <LibraryClasses>
+@@ -1029,35 +977,12 @@
+   }
+ 
+   MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+-  MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
+-  UefiCpuPkg/CpuIo2Dxe/CpuIo2Dxe.inf
+-  MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+-!if $(MEMORY_TEST) == "GENERIC"
+-  MdeModulePkg/Universal/MemoryTest/GenericMemoryTestDxe/GenericMemoryTestDxe.inf
+-!elseif $(MEMORY_TEST) == "NULL"
+-  MdeModulePkg/Universal/MemoryTest/NullMemoryTestDxe/NullMemoryTestDxe.inf
+-!endif
+-  MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+-  MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+-  MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+-  MdeModulePkg/Universal/PlatformDriOverrideDxe/PlatformDriOverrideDxe.inf
+-  MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+-
+   UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+ 
+-  #
+-  # SMBIOS Support
+-  #
+-  MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+-
+   #
+   # ACPI Support
+   #
+   MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+-!if $(BOOTSPLASH_IMAGE)
+-  MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
+-  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
+-!endif
+ 
+   #
+   # PCI Support
+@@ -1069,52 +994,23 @@
+   }
+ 
+   #
+-  # SCSI/ATA/IDE/DISK Support
++  # Storage Support (NVMe + DiskIo + Partition + FAT)
+   #
+   MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+   FatPkg/EnhancedFatDxe/Fat.inf
+-!if $(ATA_ENABLE) == TRUE
+-  MdeModulePkg/Bus/Pci/SataControllerDxe/SataControllerDxe.inf
+-  MdeModulePkg/Bus/Ata/AtaBusDxe/AtaBusDxe.inf
+-!endif
+-  MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AtaAtapiPassThru.inf
+-  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+-  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
+ !if $(NVME_ENABLE) == TRUE
+   MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf
+ !endif
+ 
+-!if $(RAM_DISK_ENABLE) == TRUE
+-  MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
+-!endif
+-  #
+-  # SD/eMMC Support
+-  #
+-!if $(SD_ENABLE) == TRUE
+-  MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
+-  MdeModulePkg/Bus/Sd/EmmcDxe/EmmcDxe.inf
+-  MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+-!endif
+-
+-  #
+-  # Support for loading Option ROMs from PCI-Express devices
+-  #
+-!if $(LOAD_OPTION_ROMS) == TRUE
+-  UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
+-!endif
+-
+   #
+-  # Usb Support
++  # USB Support (xHCI + Bus + Keyboard + MassStorage only; legacy UHCI/EHCI excluded)
+   #
+-  MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
+-  MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+   MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
+   MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+   MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+   MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-  MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
+ 
+   #
+   # ISA Support
+@@ -1201,6 +1097,8 @@
+ 
+ [Components.X64]
+   UefiCpuPkg/CpuDxe/CpuDxe.inf
++  # SideKernel Patch 0008 (R17-P0-01): MMIO-only CpuIo2Dxe (zero x86 in/out).
++  SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.inf
+ 
+   # SideKernel Patch 0005: LocalApicTimerDxe only (HpetTimerDxe excluded).
+   OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf {
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index 1edb1f9..a6722db 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -30,8 +30,16 @@ ErasePolarity = 1
+ BlockSize     = $(FD_BLOCK_SIZE)
+ NumBlocks     = $(NUM_BLOCKS)
+ 
++!if $(UNIVERSAL_PAYLOAD) == TRUE
++0x00000000|0x00600000
++FV = PLDFV
++
++0x00600000|0x00100000
++FV = BDSFV
++!else
+ 0x00000000|$(FD_SIZE)
+ FV = PLDFV
++!endif
+ 
+ ################################################################################
+ [FV.PLDFV]
+@@ -113,8 +121,6 @@ READ_LOCK_CAP      = TRUE
+ READ_LOCK_STATUS   = TRUE
+ 
+ INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-INF RuleOverride = UI MdeModulePkg/Application/UiApp/UiApp.inf
+-INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+ !endif
+ 
+ [FV.DXEFV]
+@@ -139,23 +145,22 @@ READ_LOCK_CAP      = TRUE
+ READ_LOCK_STATUS   = TRUE
+ 
+ APRIORI DXE {
+-  INF  MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+   INF  MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+   INF  MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+-  INF  MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
+   INF  UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+ }
+ 
+ #
+-# DXE Phase modules
++# DXE Phase modules (strict SideKernel reviewed closure)
+ #
+ INF MdeModulePkg/Core/Dxe/DxeMain.inf
+ INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+ INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+-INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
+ 
+ !if "X64" IN "$(ARCH)"
+   INF UefiCpuPkg/CpuDxe/CpuDxe.inf
++  # SideKernel Patch 0008 (R17-P0-01): MMIO-only CpuIo2Dxe (zero x86 in/out).
++  INF SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.inf
+   INF MdeModulePkg/Universal/Metronome/Metronome.inf
+   # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
+   INF SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
+@@ -191,9 +196,9 @@ INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntime
+ !endif
+ 
+ INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+-INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+ INF MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
+ INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
++INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+ 
+ !if $(DISABLE_RESET_SYSTEM) == FALSE
+ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+@@ -238,25 +243,8 @@ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+   !endif
+ !endif
+ 
+-INF UefiCpuPkg/CpuIo2Dxe/CpuIo2Dxe.inf
+-INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+-!if $(MEMORY_TEST) == "GENERIC"
+-INF  MdeModulePkg/Universal/MemoryTest/GenericMemoryTestDxe/GenericMemoryTestDxe.inf
+-!elseif $(MEMORY_TEST) == "NULL"
+-INF  MdeModulePkg/Universal/MemoryTest/NullMemoryTestDxe/NullMemoryTestDxe.inf
+-!endif
+-INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+-INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+-INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+-INF MdeModulePkg/Universal/PlatformDriOverrideDxe/PlatformDriOverrideDxe.inf
+-INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+ INF UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+ 
+-INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+-!if $(BOOTSPLASH_IMAGE)
+-INF MdeModulePkg/Logo/LogoDxe.inf
+-!endif
+-
+ #
+ # PCI Support
+ #
+@@ -299,41 +287,19 @@ INF UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
+ #
+ INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+ INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+-INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+-!if $(ATA_ENABLE) == TRUE
+-INF MdeModulePkg/Bus/Pci/SataControllerDxe/SataControllerDxe.inf
+-INF MdeModulePkg/Bus/Ata/AtaBusDxe/AtaBusDxe.inf
+-!endif
+-INF MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AtaAtapiPassThru.inf
+-INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+-INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
+ !if $(NVME_ENABLE) == TRUE
+ INF MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf
+ !endif
+-!if $(RAM_DISK_ENABLE) == TRUE
+-INF MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
+-!endif
++INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ INF FatPkg/EnhancedFatDxe/Fat.inf
+ 
+ #
+-# SD/eMMC Support
+-#
+-!if $(SD_ENABLE) == TRUE
+-INF MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
+-INF MdeModulePkg/Bus/Sd/EmmcDxe/EmmcDxe.inf
+-INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+-!endif
+-
+-#
+-# Usb Support
++# Usb Support (xHCI + Bus + Keyboard + MassStorage only)
+ #
+-INF MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
+-INF MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+ INF MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
+ INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+ INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+ INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-INF MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
+ 
+ #
+ # ACPI Support

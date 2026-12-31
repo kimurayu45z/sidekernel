@@ -1,0 +1,73 @@
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index db4875e..657a3b6 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -162,7 +162,8 @@
+   # HPET:  UEFI Payload will use HPET timer
+   # LAPIC: UEFI Payload will use local APIC timer
+   #
+-  DEFINE TIMER_SUPPORT      = HPET
++  # SideKernel Patch 0005: Always use per-core Local APIC timer (never shared HPET/PM timer).
++  DEFINE TIMER_SUPPORT      = LAPIC
+ 
+   DEFINE MULTIPLE_DEBUG_PORT_SUPPORT = FALSE
+ 
+@@ -408,11 +409,8 @@
+   LocalApicLib|UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.inf
+   MicrocodeLib|UefiCpuPkg/Library/MicrocodeLib/MicrocodeLib.inf
+   IoApicLib|PcAtChipsetPkg/Library/BaseIoApicLib/BaseIoApicLib.inf
+-!if $(CPU_TIMER_LIB_ENABLE) == TRUE && $(UNIVERSAL_PAYLOAD) == TRUE
++  # SideKernel Patch 0005: Bind TimerLib unconditionally to CPU-local BaseCpuTimerLib.
+   TimerLib|UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf
+-!else
+-  TimerLib|UefiPayloadPkg/Library/AcpiTimerLib/AcpiTimerLib.inf
+-!endif
+   CpuExceptionHandlerLib|UefiCpuPkg/Library/CpuExceptionHandlerLib/DxeCpuExceptionHandlerLib.inf
+   CpuPageTableLib|UefiCpuPkg/Library/CpuPageTableLib/CpuPageTableLib.inf
+ 
+@@ -604,6 +602,9 @@
+   gEfiMdeModulePkgTokenSpaceGuid.PcdStatusCodeUseMemory|FALSE
+   gEfiMdeModulePkgTokenSpaceGuid.PcdUse1GPageTable|TRUE
+   gUefiPayloadPkgTokenSpaceGuid.PcdHandOffFdtEnable|$(HAND_OFF_FDT_ENABLE)
++  # SideKernel Patch 0005: Explicit non-zero FSB & CPU crystal clock frequencies (P1-20).
++  gEfiMdePkgTokenSpaceGuid.PcdFSBClock|24000000
++  gUefiCpuPkgTokenSpaceGuid.PcdCpuCoreCrystalClockFrequency|24000000
+ 
+   gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0x21, 0xaa, 0x2c, 0x46, 0x14, 0x76, 0x03, 0x45, 0x83, 0x6e, 0x8a, 0xb6, 0xf4, 0x66, 0x23, 0x31 }
+   gUefiPayloadPkgTokenSpaceGuid.PcdPcdDriverFile|{ 0x57, 0x72, 0xcf, 0x80, 0xab, 0x87, 0xf9, 0x47, 0xa3, 0xfe, 0xD5, 0x0B, 0x76, 0xd8, 0x95, 0x41 }
+@@ -1198,16 +1199,11 @@
+ [Components.X64]
+   UefiCpuPkg/CpuDxe/CpuDxe.inf
+ 
+-!if $(TIMER_SUPPORT) == "HPET"
+-  PcAtChipsetPkg/HpetTimerDxe/HpetTimerDxe.inf
+-!elseif $(TIMER_SUPPORT) == "LAPIC"
++  # SideKernel Patch 0005: LocalApicTimerDxe only (HpetTimerDxe excluded).
+   OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf {
+     <LibraryClasses>
+       NestedInterruptTplLib|OvmfPkg/Library/NestedInterruptTplLib/NestedInterruptTplLib.inf
+   }
+-!else
+-  !error "Invalid TIMER_SUPPORT"
+-!endif
+ 
+ [Components.AARCH64]
+   ArmPkg/Drivers/ArmPciCpuIo2Dxe/ArmPciCpuIo2Dxe.inf
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index 28afae7..a56e14f 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -165,11 +165,8 @@ INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntime
+     !endif
+   !endif
+ 
+-  !if $(TIMER_SUPPORT) == "HPET"
+-    INF PcAtChipsetPkg/HpetTimerDxe/HpetTimerDxe.inf
+-  !elseif $(TIMER_SUPPORT) == "LAPIC"
+-    INF OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf
+-  !endif
++  # SideKernel Patch 0005: LocalApicTimerDxe only (HpetTimerDxe excluded).
++  INF OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf
+ !elseif "AARCH64" IN "$(ARCH)"
+   INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+   INF ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf

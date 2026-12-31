@@ -1,0 +1,190 @@
+diff --git a/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.c b/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.c
+index 9c3f484..a1f3646 100644
+--- a/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.c
++++ b/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.c
+@@ -5,6 +5,7 @@
+ 
+ **/
+ #include <Guid/MemoryTypeInformation.h>
++#include <Library/WorkspaceSelectionLib.h>
+ #include "UefiPayloadEntry.h"
+ 
+ #define MEMORY_ATTRIBUTE_MASK  (EFI_RESOURCE_ATTRIBUTE_PRESENT             |        \
+@@ -313,8 +314,6 @@ BuildHobs (
+   EFI_PHYSICAL_ADDRESS          FreeMemoryTop;
+   EFI_PHYSICAL_ADDRESS          MemoryBottom;
+   EFI_PHYSICAL_ADDRESS          MemoryTop;
+-  EFI_HOB_RESOURCE_DESCRIPTOR   *PhitResourceHob;
+-  EFI_HOB_RESOURCE_DESCRIPTOR   *ResourceHob;
+   UNIVERSAL_PAYLOAD_EXTRA_DATA  *ExtraData;
+   UINT8                         *GuidHob;
+   EFI_HOB_FIRMWARE_VOLUME       *FvHob;
+@@ -322,6 +321,10 @@ BuildHobs (
+   ACPI_BOARD_INFO               *AcpiBoardInfo;
+   EFI_HOB_HANDOFF_INFO_TABLE    *HobInfo;
+   UINT8                         Idx;
++  EFI_PEI_HOB_POINTERS          ScanHob;
++  UINTN                         IncomingHobLen;
++  SK_PHYS_RANGE                 SelectedWs;
++  int                           WsStatus;
+ 
+   Hob.Raw           = (UINT8 *)BootloaderParameter;
+   MinimalNeededSize = FixedPcdGet32 (PcdSystemMemoryUefiRegionSize);
+@@ -333,54 +336,40 @@ BuildHobs (
+   ASSERT ((UINTN)Hob.HandoffInformationTable->EfiMemoryBottom == Hob.HandoffInformationTable->EfiMemoryBottom);
+ 
+   //
+-  // Try to find Resource Descriptor HOB that contains Hob range EfiMemoryBottom..EfiMemoryTop
++  // SideKernel Patch 0002: Deterministically select a collision-free below-4G DXE workspace
++  // respecting `gSideKernelOccupiedRangesHobGuid` (`SKOC`) before creating the new HOB pool.
+   //
+-  PhitResourceHob = FindResourceDescriptorByRange (Hob.Raw, Hob.HandoffInformationTable->EfiMemoryBottom, Hob.HandoffInformationTable->EfiMemoryTop);
+-  if (PhitResourceHob == NULL) {
+-    //
+-    // Boot loader's Phit Hob is not in an available Resource Descriptor, find another Resource Descriptor for new Phit Hob
+-    //
+-    ResourceHob = FindAnotherHighestBelow4GResourceDescriptor (Hob.Raw, MinimalNeededSize, NULL);
+-    if (ResourceHob == NULL) {
+-      return EFI_NOT_FOUND;
++  ScanHob.Raw = Hob.Raw;
++  while (!END_OF_HOB_LIST (ScanHob)) {
++    if (ScanHob.Header->HobLength < sizeof (EFI_HOB_GENERIC_HEADER)) {
++      return EFI_COMPROMISED_DATA;
+     }
+ 
+-    MemoryBottom     = ResourceHob->PhysicalStart + ResourceHob->ResourceLength - MinimalNeededSize;
+-    FreeMemoryBottom = MemoryBottom;
+-    FreeMemoryTop    = ResourceHob->PhysicalStart + ResourceHob->ResourceLength;
+-    MemoryTop        = FreeMemoryTop;
+-  } else if (PhitResourceHob->PhysicalStart + PhitResourceHob->ResourceLength - Hob.HandoffInformationTable->EfiMemoryTop >= MinimalNeededSize) {
+-    //
+-    // New availiable Memory range in new hob is right above memory top in old hob.
+-    //
+-    MemoryBottom     = Hob.HandoffInformationTable->EfiFreeMemoryTop;
+-    FreeMemoryBottom = Hob.HandoffInformationTable->EfiMemoryTop;
+-    FreeMemoryTop    = FreeMemoryBottom + MinimalNeededSize;
+-    MemoryTop        = FreeMemoryTop;
+-  } else if (Hob.HandoffInformationTable->EfiMemoryBottom - PhitResourceHob->PhysicalStart >= MinimalNeededSize) {
+-    //
+-    // New availiable Memory range in new hob is right below memory bottom in old hob.
+-    //
+-    MemoryBottom     = Hob.HandoffInformationTable->EfiMemoryBottom - MinimalNeededSize;
+-    FreeMemoryBottom = MemoryBottom;
+-    FreeMemoryTop    = Hob.HandoffInformationTable->EfiMemoryBottom;
+-    MemoryTop        = Hob.HandoffInformationTable->EfiMemoryTop;
+-  } else {
+-    //
+-    // In the Resource Descriptor HOB contains boot loader Hob, there is no enough free memory size for payload hob
+-    // Find another Resource Descriptor Hob
+-    //
+-    ResourceHob = FindAnotherHighestBelow4GResourceDescriptor (Hob.Raw, MinimalNeededSize, PhitResourceHob);
+-    if (ResourceHob == NULL) {
+-      return EFI_NOT_FOUND;
+-    }
++    ScanHob.Raw = GET_NEXT_HOB (ScanHob);
++  }
+ 
+-    MemoryBottom     = ResourceHob->PhysicalStart + ResourceHob->ResourceLength - MinimalNeededSize;
+-    FreeMemoryBottom = MemoryBottom;
+-    FreeMemoryTop    = ResourceHob->PhysicalStart + ResourceHob->ResourceLength;
+-    MemoryTop        = FreeMemoryTop;
++  IncomingHobLen = (UINTN)(ScanHob.Raw - Hob.Raw) + sizeof (EFI_HOB_GENERIC_HEADER);
++  WsStatus       = SkSelectWorkspaceFromHobBytes (
++                     (const SK_WS_U8 *)Hob.Raw,
++                     IncomingHobLen,
++                     (SK_WS_U64)MinimalNeededSize,
++                     (SK_WS_U64)BASE_4GB,
++                     &SelectedWs
++                     );
++  //
++  // SideKernel Patch 0002 (R17-P0-02): Fail closed on ANY workspace selection error
++  // (including missing SKOC HOB). Never fall back to unscoped upstream placement.
++  //
++  if (WsStatus != SK_WS_OK) {
++    CpuDeadLoop ();
++    return EFI_COMPROMISED_DATA;
+   }
+ 
++  MemoryBottom     = SelectedWs.Base;
++  FreeMemoryBottom = SelectedWs.Base;
++  FreeMemoryTop    = SelectedWs.Base + SelectedWs.Length;
++  MemoryTop        = FreeMemoryTop;
++
+   HobInfo           = HobConstructor ((VOID *)(UINTN)MemoryBottom, (VOID *)(UINTN)MemoryTop, (VOID *)(UINTN)FreeMemoryBottom, (VOID *)(UINTN)FreeMemoryTop);
+   HobInfo->BootMode = Hob.HandoffInformationTable->BootMode;
+   //
+@@ -407,10 +396,16 @@ BuildHobs (
+   // Get DXE FV location
+   //
+   GuidHob = GetFirstGuidHob (&gUniversalPayloadExtraDataGuid);
+-  ASSERT (GuidHob != NULL);
++  if (GuidHob == NULL) {
++    CpuDeadLoop ();
++    return EFI_COMPROMISED_DATA;
++  }
++
+   ExtraData = (UNIVERSAL_PAYLOAD_EXTRA_DATA *)GET_GUID_HOB_DATA (GuidHob);
+-  DEBUG ((DEBUG_INFO, "Multiple Fv Count=%d\n", ExtraData->Count));
+-  ASSERT (AsciiStrCmp (ExtraData->Entry[0].Identifier, "uefi_fv") == 0);
++  if ((ExtraData == NULL) || (ExtraData->Count == 0) || (AsciiStrCmp (ExtraData->Entry[0].Identifier, "uefi_fv") != 0)) {
++    CpuDeadLoop ();
++    return EFI_COMPROMISED_DATA;
++  }
+ 
+   *DxeFv = (EFI_FIRMWARE_VOLUME_HEADER *)(UINTN)ExtraData->Entry[0].Base;
+   ASSERT ((*DxeFv)->FvLength == ExtraData->Entry[0].Size);
+@@ -487,9 +482,12 @@ _ModuleEntryPoint (
+   // Initialize floating point operating environment to be compliant with UEFI spec.
+   InitializeFloatingPointUnits ();
+ 
+-  // Build HOB based on information from Bootloader
++  // Build HOB based on information from Bootloader (explicit fail-closed under BaseDebugLibNull).
+   Status = BuildHobs (BootloaderParameter, &DxeFv);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status) || (DxeFv == NULL)) {
++    CpuDeadLoop ();
++    return Status;
++  }
+ 
+   //
+   // Create Memory Type Information HOB
+@@ -504,7 +502,10 @@ _ModuleEntryPoint (
+ 
+   FixUpPcdDatabase (DxeFv);
+   Status = UniversalLoadDxeCore (DxeFv, &DxeCoreEntryPoint);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    CpuDeadLoop ();
++    return Status;
++  }
+ 
+   Hob.HandoffInformationTable = (EFI_HOB_HANDOFF_INFO_TABLE *)GetFirstHob (EFI_HOB_TYPE_HANDOFF);
+   HandOffToDxeCore (DxeCoreEntryPoint, Hob);
+diff --git a/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf b/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf
+index 8f6f059..2b48618 100644
+--- a/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf
++++ b/UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf
+@@ -40,6 +40,7 @@
+   MdeModulePkg/MdeModulePkg.dec
+   UefiCpuPkg/UefiCpuPkg.dec
+   UefiPayloadPkg/UefiPayloadPkg.dec
++  SideKernelPkg/SideKernelPkg.dec
+ [LibraryClasses]
+   BaseMemoryLib
+   DebugLib
+@@ -52,6 +53,7 @@
+   HobPrintLib
+   StackCheckLib
+   UefiCpuBaseArchSupportLib
++  WorkspaceSelectionLib
+ 
+ [Guids]
+   gEfiMemoryTypeInformationGuid
+@@ -68,6 +70,7 @@
+   gUniversalPayloadAcpiTableGuid
+   gUniversalPayloadPciRootBridgeInfoGuid
+   gUniversalPayloadSmbios3TableGuid
++  gSideKernelOccupiedRangesHobGuid
+ [FeaturePcd.IA32]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdDxeIplSwitchToLongMode      ## CONSUMES
+ [FeaturePcd.X64]

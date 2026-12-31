@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/protocol",
+    "crates/resource",
+    "crates/partition",
+    "crates/acpi",
+    "crates/clock",
+    "crates/payload",
+    "crates/native-uapi",
+    "crates/native-replay",
+    "crates/firmware-audit",
+    "crates/boot",
+    "crates/display",
+    "crates/audio",
+    "crates/backend-mock",
+    "crates/backend-native",
+    "crates/daemon",
+    "crates/desktop",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+
+[workspace.dependencies]
+async-trait = "0.1"
+clap = { version = "4.6", features = ["derive"] }
+gtk4 = { version = "0.11", features = ["v4_16"] }
+libadwaita = { version = "0.9", features = ["v1_6"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["full"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.30", features = ["v4", "serde"] }
+zbus = { version = "6.11", default-features = false, features = ["tokio", "service"] }
+
+sidekernel-core = { path = "crates/core" }
+sidekernel-protocol = { path = "crates/protocol" }
+sidekernel-resource = { path = "crates/resource" }
+sidekernel-partition = { path = "crates/partition" }
+sidekernel-acpi = { path = "crates/acpi" }
+sidekernel-clock = { path = "crates/clock" }
+sidekernel-payload = { path = "crates/payload" }
+sidekernel-firmware-audit = { path = "crates/firmware-audit" }
+sidekernel-native-uapi = { path = "crates/native-uapi" }
+sidekernel-boot = { path = "crates/boot" }
+sidekernel-display = { path = "crates/display" }
+sidekernel-audio = { path = "crates/audio" }
+sidekernel-backend-mock = { path = "crates/backend-mock" }
+sidekernel-backend-native = { path = "crates/backend-native" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

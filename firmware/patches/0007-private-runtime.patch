@@ -1,0 +1,39 @@
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index 657a3b6..b66981a 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -312,7 +312,9 @@
+   BootLogoLib|MdeModulePkg/Library/BootLogoLib/BootLogoLib.inf
+   CustomizedDisplayLib|MdeModulePkg/Library/CustomizedDisplayLib/CustomizedDisplayLib.inf
+   FrameBufferBltLib|MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.inf
+-  ResetSystemLib|UefiPayloadPkg/Library/ResetSystemLib/ResetSystemLib.inf
++  # SideKernel Patch 0007: Partition-private reset and workspace selection libraries.
++  ResetSystemLib|SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf
++  WorkspaceSelectionLib|SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf
+ !if $(USE_CBMEM_FOR_CONSOLE) == TRUE
+   SerialPortLib|UefiPayloadPkg/Library/CbSerialPortLib/CbSerialPortLib.inf
+   PlatformHookLib|MdeModulePkg/Library/BasePlatformHookLibNull/BasePlatformHookLibNull.inf
+@@ -1013,7 +1015,8 @@
+ !if $(DISABLE_RESET_SYSTEM) == FALSE
+   MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+ !endif
+-  PcAtChipsetPkg/PcatRealTimeClockRuntimeDxe/PcatRealTimeClockRuntimeDxe.inf
++  # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
++  SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
+ !if $(EMU_VARIABLE_ENABLE) == TRUE
+   MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+ !endif
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index a56e14f..1edb1f9 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -157,7 +157,8 @@ INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntime
+ !if "X64" IN "$(ARCH)"
+   INF UefiCpuPkg/CpuDxe/CpuDxe.inf
+   INF MdeModulePkg/Universal/Metronome/Metronome.inf
+-  INF PcAtChipsetPkg/PcatRealTimeClockRuntimeDxe/PcatRealTimeClockRuntimeDxe.inf
++  # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
++  INF SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
+ 
+   !if $(CRYPTO_PROTOCOL_SUPPORT) == TRUE
+     !if $(CRYPTO_DRIVER_EXTERNAL_SUPPORT) == FALSE

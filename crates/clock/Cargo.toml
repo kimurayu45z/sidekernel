@@ -1,0 +1,12 @@
+[package]
+name = "sidekernel-clock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Partition-private progressing clock authority synchronizing ACPI TAD0 (ACPI000E) and UEFI PrivateTimeRuntimeDxe"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

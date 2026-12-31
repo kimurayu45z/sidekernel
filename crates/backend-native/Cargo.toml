@@ -1,0 +1,23 @@
+[package]
+name = "sidekernel-backend-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-hypervisor bare-metal physical resource partitioning backend"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+sidekernel-acpi.workspace = true
+sidekernel-boot.workspace = true
+sidekernel-core.workspace = true
+sidekernel-firmware-audit.workspace = true
+sidekernel-native-uapi.workspace = true
+sidekernel-partition.workspace = true
+sidekernel-payload.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+sidekernel-resource.workspace = true

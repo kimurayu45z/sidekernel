@@ -1,0 +1,14 @@
+[package]
+name = "sidekernel-firmware-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Offline static safety auditor for SideKernel patched EDK II UefiPayloadPkg sources, DSC/PCD reports, and x86_64 disassembly"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

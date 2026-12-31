@@ -1,0 +1,27 @@
+## @file
+#  SideKernel Null MicrocodeLib implementation.
+#
+#  CPU microcode loading is owned exclusively by the host Linux kernel and
+#  platform BIOS. Secondary partitions MUST NEVER execute WRMSR to
+#  IA32_BIOS_UPDT_TRIG (0x79) or IA32_BIOS_SIGN_ID (0x8B).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010006
+  BASE_NAME                      = MicrocodeLibNull
+  FILE_GUID                      = 7A1E64C2-58B3-4F09-9D41-3C8F20E6B154
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = MicrocodeLib
+
+[Sources]
+  MicrocodeLibNull.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  UefiCpuPkg/UefiCpuPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib

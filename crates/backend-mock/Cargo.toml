@@ -1,0 +1,16 @@
+[package]
+name = "sidekernel-backend-mock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Deterministic mock ExecutionBackend for Phase 1 UI development and automated testing"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+sidekernel-core.workspace = true
+sidekernel-display.workspace = true
+tokio.workspace = true
+tracing.workspace = true

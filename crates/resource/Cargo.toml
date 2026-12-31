@@ -1,0 +1,14 @@
+[package]
+name = "sidekernel-resource"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Read-only host hardware discovery, offline topology snapshot parsing, and exclusive resource leasing"
+
+[lints]
+workspace = true
+
+[dependencies]
+sidekernel-core.workspace = true
+sidekernel-partition.workspace = true
+thiserror.workspace = true

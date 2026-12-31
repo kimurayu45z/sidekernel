@@ -1,0 +1,47 @@
+# SideKernel audited EDK II UefiPayloadPkg DSC profile fragment (edk2-stable202511).
+# Verified offline by crates/firmware-audit.
+
+[Defines]
+  DEFINE UNIVERSAL_PAYLOAD           = TRUE
+  DEFINE UNIVERSAL_PAYLOAD_FORMAT    = ELF
+  DEFINE TIMER_SUPPORT               = LAPIC
+  DEFINE CPU_TIMER_LIB_ENABLE        = TRUE
+  DEFINE PCIE_BASE_SUPPORT           = TRUE
+  DEFINE VARIABLE_SUPPORT            = EMU
+  DEFINE SMM_SUPPORT                 = FALSE
+  DEFINE CAPSULE_SUPPORT             = FALSE
+  DEFINE LOAD_OPTION_ROMS            = FALSE
+  DEFINE NETWORK_DRIVER_ENABLE       = FALSE
+  DEFINE SERIAL_DRIVER_ENABLE        = FALSE
+  DEFINE DISABLE_SERIAL_TERMINAL     = TRUE
+  DEFINE PS2_KEYBOARD_ENABLE         = FALSE
+  DEFINE PS2_MOUSE_ENABLE            = FALSE
+  DEFINE SIO_BUS_ENABLE              = FALSE
+  DEFINE MULTIPLE_DEBUG_PORT_SUPPORT = FALSE
+
+[LibraryClasses]
+  # Replace SEC and DXE debug/serial bindings with Null implementations (zero COM/0x3F8 I/O).
+  DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
+  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+  TimerLib|UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf
+  ResetSystemLib|SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf
+  WorkspaceSelectionLib|SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf
+  MtrrLib|SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf
+  MicrocodeLib|SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf
+
+[PcdsFixedAtBuild]
+  gUefiPayloadPkgTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x04000000
+  gUefiPayloadPkgTokenSpaceGuid.PcdHandOffFdtEnable|FALSE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdPciDisableBusEnumeration|TRUE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdPcieResizableBarSupport|FALSE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSrIovSupport|FALSE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdStatusCodeUseSerial|FALSE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiS3Enable|FALSE
+  gEfiMdeModulePkgTokenSpaceGuid.PcdUse1GPageTable|TRUE
+  gUefiCpuPkgTokenSpaceGuid.PcdFirstTimeWakeUpAPsBySipi|FALSE
+  gUefiCpuPkgTokenSpaceGuid.PcdCpuMicrocodePatchAddress|0
+  gUefiCpuPkgTokenSpaceGuid.PcdCpuMicrocodePatchRegionSize|0
+  # P1-20: Explicit nonzero board/CPU timer frequencies (never default to 0 on unsupported CPUID!).
+  gEfiMdePkgTokenSpaceGuid.PcdFSBClock|24000000
+  gUefiCpuPkgTokenSpaceGuid.PcdCpuCoreCrystalClockFrequency|24000000

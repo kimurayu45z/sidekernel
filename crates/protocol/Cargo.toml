@@ -1,0 +1,13 @@
+[package]
+name = "sidekernel-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared IPC and D-Bus protocol definitions between sidekernel-desktop, sidekernelctl, and sidekerneld"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+sidekernel-core.workspace = true

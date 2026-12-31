@@ -1,0 +1,13 @@
+[package]
+name = "sidekernel-partition"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.90"
+description = "Immutable, validated bare-metal PartitionPlan single source of truth for SideKernel"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

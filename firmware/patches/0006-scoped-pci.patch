@@ -1,0 +1,201 @@
+diff --git a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
+index c6cc32d..fce66a8 100644
+--- a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
++++ b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
+@@ -37,8 +37,13 @@ PciSegmentLibGetEcamAddress (
+   IN UINTN                   Count
+   )
+ {
++  // SideKernel Patch 0006: Match BOTH SegmentNumber AND exact [StartBusNumber..EndBusNumber]
++  // interval so disjoint bus intervals on the same segment never access unowned host buses.
+   while (Count != 0) {
+-    if (SegmentInfo->SegmentNumber == ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Segment) {
++    if ((SegmentInfo->SegmentNumber == ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Segment) &&
++        (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus >= SegmentInfo->StartBusNumber) &&
++        (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus <= SegmentInfo->EndBusNumber))
++    {
+       break;
+     }
+ 
+diff --git a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
+index 866ca70..b428cdb 100644
+--- a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
++++ b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
+@@ -55,10 +55,13 @@ BlDxeEntryPoint (
+   GuidHob = GetFirstGuidHob (&gUefiAcpiBoardInfoGuid);
+   if (GuidHob != NULL) {
+     AcpiBoardInfo = (ACPI_BOARD_INFO *)GET_GUID_HOB_DATA (GuidHob);
+-    Status        = PcdSet64S (PcdPciExpressBaseAddress, AcpiBoardInfo->PcieBaseAddress);
+-    ASSERT_EFI_ERROR (Status);
+-    Status = PcdSet64S (PcdPciExpressBaseSize, AcpiBoardInfo->PcieBaseSize);
+-    ASSERT_EFI_ERROR (Status);
++    // SideKernel Patch 0006: Only program legacy single-base ECAM PCDs when explicitly populated.
++    if ((AcpiBoardInfo->PcieBaseAddress != 0) && (AcpiBoardInfo->PcieBaseSize != 0)) {
++      Status = PcdSet64S (PcdPciExpressBaseAddress, AcpiBoardInfo->PcieBaseAddress);
++      ASSERT_EFI_ERROR (Status);
++      Status = PcdSet64S (PcdPciExpressBaseSize, AcpiBoardInfo->PcieBaseSize);
++      ASSERT_EFI_ERROR (Status);
++    }
+   }
+ 
+   Status = BlArchAdditionalOps (ImageHandle, SystemTable);
+diff --git a/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c b/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c
+index 5727475..32ee657 100644
+--- a/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c
++++ b/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c
+@@ -215,7 +215,10 @@ PciHostBridgeGetRootBridges (
+     }
+   }
+ 
+-  return ScanForRootBridges (Count);
++  // SideKernel Patch 0006: Fail closed if Universal Payload PCI Root Bridge HOB is absent
++  // (never fall back to ScanForRootBridges across host-owned PCI buses).
++  *Count = 0;
++  return NULL;
+ }
+ 
+ /**
+diff --git a/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c b/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c
+index fb76853..c0960f8 100644
+--- a/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c
++++ b/UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c
+@@ -549,7 +549,8 @@ RetrieveRootBridgeInfoFromHob (
+   }
+ 
+   if (PciRootBridgeInfo->Count == 0) {
+-    PcdSetBoolS (PcdPciDisableBusEnumeration, FALSE);
++    *NumberOfRootBridges = 0;
++    PcdSetBoolS (PcdPciDisableBusEnumeration, TRUE);
+     return NULL;
+   }
+ 
+@@ -584,15 +585,8 @@ RetrieveRootBridgeInfoFromHob (
+ 
+   *NumberOfRootBridges = PciRootBridgeInfo->Count;
+ 
+-  //
+-  // Now, this library only supports RootBridge that ResourceAssigned is True
+-  //
+-  if (PciRootBridgeInfo->ResourceAssigned) {
+-    PcdSetBoolS (PcdPciDisableBusEnumeration, TRUE);
+-  } else {
+-    DEBUG ((DEBUG_INFO, "There is root bridge whose ResourceAssigned is FALSE\n"));
+-    PcdSetBoolS (PcdPciDisableBusEnumeration, FALSE);
+-  }
++  // SideKernel Patch 0006: Never allow guest PCI bus re-enumeration over host hierarchy.
++  PcdSetBoolS (PcdPciDisableBusEnumeration, TRUE);
+ 
+   return PciRootBridges;
+ }
+diff --git a/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c b/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c
+index 1ee7852..02f705f 100644
+--- a/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c
++++ b/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c
+@@ -68,43 +68,18 @@ RetrieveMultiSegmentInfoFromHob (
+   ZeroMem (pPciSegments, PciRootBridgeInfo->Count * sizeof (PCI_SEGMENT_INFO));
+ 
+   //
+-  // RBs may share the same Segment number, but mPciSegments should not have duplicate segment data.
+-  // 1. if RB Segment is same with existing one, update StartBus and EndBus of existing one
+-  // 2. if RB Segment is different from all existing ones, add it to the existing Segments data buffer.
+-  // pPciSegments is local temporary data buffer that will be freed later (size depends on numbers of RB)
+-  // mPciSegments is global data that will be updated with the pPciSegments for caller to utilize. (size depends on numbers of different PciSegments)
++  // SideKernel Patch 0006: Preserve EVERY root bridge's exact disjoint [StartBusNumber..EndBusNumber]
++  // interval without widening/merging across unowned host buses on the same PCI segment!
+   //
+-  NumberOfExistingSegments       = 1;
+-  pPciSegments[0].BaseAddress    = UplSegmentInfo->SegmentInfo[0].BaseAddress;
+-  pPciSegments[0].SegmentNumber  = (UINT16)(PciRootBridgeInfo->RootBridge[0].Segment);
+-  pPciSegments[0].StartBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[0].Bus.Base;
+-  pPciSegments[0].EndBusNumber   = (UINT8)PciRootBridgeInfo->RootBridge[0].Bus.Limit;
+-  for (IndexForRb = 1; IndexForRb < PciRootBridgeInfo->Count; IndexForRb++) {
+-    for (IndexForExistingSegments = 0; IndexForExistingSegments < NumberOfExistingSegments; IndexForExistingSegments++) {
+-      if (pPciSegments[IndexForExistingSegments].SegmentNumber == PciRootBridgeInfo->RootBridge[IndexForRb].Segment) {
+-        if (pPciSegments[IndexForExistingSegments].StartBusNumber > PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Base) {
+-          pPciSegments[IndexForExistingSegments].StartBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Base;
+-        }
+-
+-        if (pPciSegments[IndexForExistingSegments].EndBusNumber < PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Limit) {
+-          pPciSegments[IndexForExistingSegments].EndBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Limit;
+-        }
+-
+-        break;  // breaking after a match found
+-      }
+-    }
+-
+-    if (IndexForExistingSegments >= NumberOfExistingSegments) {
+-      //
+-      // No match found, add it to segments data buffer
+-      //
+-      pPciSegments[NumberOfExistingSegments].BaseAddress    = UplSegmentInfo->SegmentInfo[IndexForRb].BaseAddress;
+-      pPciSegments[NumberOfExistingSegments].SegmentNumber  = (UINT16)(PciRootBridgeInfo->RootBridge[IndexForRb].Segment);
+-      pPciSegments[NumberOfExistingSegments].StartBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Base;
+-      pPciSegments[NumberOfExistingSegments].EndBusNumber   = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Limit;
+-      NumberOfExistingSegments++;
+-    }
++  NumberOfExistingSegments = 0;
++  for (IndexForRb = 0; IndexForRb < PciRootBridgeInfo->Count; IndexForRb++) {
++    pPciSegments[NumberOfExistingSegments].BaseAddress    = UplSegmentInfo->SegmentInfo[IndexForRb].BaseAddress;
++    pPciSegments[NumberOfExistingSegments].SegmentNumber  = (UINT16)(PciRootBridgeInfo->RootBridge[IndexForRb].Segment);
++    pPciSegments[NumberOfExistingSegments].StartBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Base;
++    pPciSegments[NumberOfExistingSegments].EndBusNumber   = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Limit;
++    NumberOfExistingSegments++;
+   }
++  (VOID)IndexForExistingSegments;
+ 
+   //
+   // Prepare data for returning to caller
+@@ -137,24 +112,9 @@ RetrieveSegmentInfoFromHob (
+   OUT UINTN  *NumberOfRootBridges
+   )
+ {
+-  EFI_HOB_GUID_TYPE  *GuidHob;
+-  ACPI_BOARD_INFO    *AcpiBoardInfo;
+-
+-  *NumberOfRootBridges = 1;
+-  // old model relies on gUefiAcpiBoardInfoGuid and hardcoded values for single segment only.
+-  // This is only for backward compatibility, new platforms should adopt new model even in single segment cases.
+-  //
+-  mPciSegments = (PCI_SEGMENT_INFO *)AllocatePool (sizeof (PCI_SEGMENT_INFO));
+-  ASSERT (mPciSegments != NULL);
+-  GuidHob = GetFirstGuidHob (&gUefiAcpiBoardInfoGuid);
+-  ASSERT (GuidHob != NULL);
+-  if (GuidHob != NULL) {
+-    AcpiBoardInfo                = (ACPI_BOARD_INFO *)GET_GUID_HOB_DATA (GuidHob);
+-    mPciSegments->SegmentNumber  = 0;
+-    mPciSegments->BaseAddress    = AcpiBoardInfo->PcieBaseAddress;
+-    mPciSegments->StartBusNumber = 0;
+-    mPciSegments->EndBusNumber   = 0xFF;
+-  }
++  // SideKernel Patch 0006: Fail closed instead of exposing buses 0..0xFF via single-base fallback.
++  *NumberOfRootBridges = 0;
++  mPciSegments         = NULL;
+ }
+ 
+ /**
+diff --git a/UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c b/UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c
+index b50f460..4d4485f 100644
+--- a/UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c
++++ b/UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c
+@@ -108,9 +108,18 @@ Done:
+   AcpiBoardInfo->PmGpeEnBase     = Fadt->Gpe0Blk + Fadt->Gpe0BlkLen / 2;
+ 
+   if (MmCfgHdr != NULL) {
+-    MmCfgBase                      = (EFI_ACPI_MEMORY_MAPPED_ENHANCED_CONFIGURATION_SPACE_BASE_ADDRESS_ALLOCATION_STRUCTURE *)((UINT8 *)MmCfgHdr + sizeof (*MmCfgHdr));
+-    AcpiBoardInfo->PcieBaseAddress = MmCfgBase->BaseAddress;
+-    AcpiBoardInfo->PcieBaseSize    = (MmCfgBase->EndBusNumber + 1 - MmCfgBase->StartBusNumber) * 4096 * 32 * 8;
++    UINTN  MmCfgEntryCount;
++
++    MmCfgEntryCount = (MmCfgHdr->Header.Length - sizeof (*MmCfgHdr)) / sizeof (*MmCfgBase);
++    if (MmCfgEntryCount == 1) {
++      MmCfgBase                      = (EFI_ACPI_MEMORY_MAPPED_ENHANCED_CONFIGURATION_SPACE_BASE_ADDRESS_ALLOCATION_STRUCTURE *)((UINT8 *)MmCfgHdr + sizeof (*MmCfgHdr));
++      AcpiBoardInfo->PcieBaseAddress = MmCfgBase->BaseAddress;
++      AcpiBoardInfo->PcieBaseSize    = (MmCfgBase->EndBusNumber + 1 - MmCfgBase->StartBusNumber) * 4096 * 32 * 8;
++    } else {
++      // SideKernel Patch 0006: Multi-entry MCFG uses UPL_PCI_SEGMENT_INFO_HOB per-interval ECAM.
++      AcpiBoardInfo->PcieBaseAddress = 0;
++      AcpiBoardInfo->PcieBaseSize    = 0;
++    }
+   } else {
+     AcpiBoardInfo->PcieBaseAddress = 0;
+     AcpiBoardInfo->PcieBaseSize    = 0;

@@ -1,0 +1,14 @@
+[package]
+name = "sidekernel-display"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Display frame transport, DMA-BUF descriptors, and mock framebuffer rendering"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+sidekernel-core.workspace = true
+sidekernel-partition.workspace = true

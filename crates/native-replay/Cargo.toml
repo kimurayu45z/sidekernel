@@ -1,0 +1,13 @@
+[package]
+name = "sidekernel-native-replay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Deterministic Rust-vs-C differential replay harness for SideKernel UAPI state machine parity"
+
+[lints]
+workspace = true
+
+[dependencies]
+sidekernel-native-uapi.workspace = true
+sidekernel-partition.workspace = true

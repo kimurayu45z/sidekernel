@@ -1,0 +1,18 @@
+## @file
+# Deterministic 3-step occupied-range-aware Universal Payload workspace selector (`Patch 0002`).
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = WorkspaceSelectionLib
+  FILE_GUID                      = 534B5753-5281-4F4C-91C8-D5D54F8B3B10
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 0.1
+  LIBRARY_CLASS                  = WorkspaceSelectionLib
+
+[Sources]
+  WorkspaceSelectionLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SideKernelPkg/SideKernelPkg.dec

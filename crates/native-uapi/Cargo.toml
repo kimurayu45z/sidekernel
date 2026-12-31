@@ -1,0 +1,13 @@
+[package]
+name = "sidekernel-native-uapi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Linux host kernel module UAPI ABI structs, park-slot state machine, and deterministic kernel lease simulator"
+
+[lints]
+workspace = true
+
+[dependencies]
+sidekernel-partition.workspace = true
+thiserror.workspace = true

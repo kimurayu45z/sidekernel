@@ -1,0 +1,56 @@
+/* Minimal custom CSS — libadwaita handles theming, light/dark, and accent colors. */
+
+.status-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.35);
+}
+
+.status-dot.running {
+    background-color: @success_color;
+}
+
+.status-dot.starting {
+    background-color: @accent_color;
+}
+
+.status-dot.failed {
+    background-color: @error_color;
+}
+
+.guest-viewport {
+    background-color: #0e1117;
+}
+
+.fullscreen-chrome {
+    background-color: alpha(@headerbar_bg_color, 0.92);
+    border-bottom: 1px solid alpha(@borders, 0.6);
+}
+
+.hw-pill {
+    padding: 4px 12px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.08);
+    font-size: 0.88em;
+}
+
+.os-card {
+    padding: 18px;
+    border-radius: 14px;
+    transition: box-shadow 140ms ease;
+}
+
+.os-card.running {
+    box-shadow: inset 0 0 0 1.5px alpha(@accent_color, 0.55);
+}
+
+.keycap {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background-color: alpha(currentColor, 0.07);
+    border: 1px solid alpha(currentColor, 0.14);
+    border-bottom-width: 2px;
+    font-family: monospace;
+    font-size: 0.86em;
+}

@@ -1,0 +1,13 @@
+[package]
+name = "sidekernel-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PipeWire host audio routing abstractions for SideKernel"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+sidekernel-core.workspace = true

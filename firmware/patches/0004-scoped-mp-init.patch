@@ -1,0 +1,870 @@
+diff --git a/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c b/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c
+index 7fa997c..c8b6bad 100644
+--- a/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c
++++ b/UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c
+@@ -242,23 +242,8 @@ SetLocalApicBaseAddress (
+   IN UINTN  BaseAddress
+   )
+ {
+-  MSR_IA32_APIC_BASE_REGISTER  ApicBaseMsr;
+-
+-  ASSERT ((BaseAddress & (SIZE_4KB - 1)) == 0);
+-
+-  if (!LocalApicBaseAddressMsrSupported ()) {
+-    //
+-    // Ignore set request of the CPU does not support APIC Base Address MSR
+-    //
+-    return;
+-  }
+-
+-  ApicBaseMsr.Uint64 = LocalApicReadMsrReg64 (MSR_IA32_APIC_BASE);
+-
+-  ApicBaseMsr.Bits.ApicBase   = (UINT32)(BaseAddress >> 12);
+-  ApicBaseMsr.Bits.ApicBaseHi = (UINT32)(RShiftU64 ((UINT64)BaseAddress, 32));
+-
+-  LocalApicWriteMsrReg64 (MSR_IA32_APIC_BASE, ApicBaseMsr.Uint64);
++  // SideKernel Patch 0004: Relocating LAPIC base via IA32_APIC_BASE (0x1B) is forbidden.
++  (VOID)BaseAddress;
+ }
+ 
+ /**
+@@ -323,31 +308,42 @@ WriteLocalApicReg (
+   IN UINT32  Value
+   )
+ {
+-  UINT32  MsrIndex;
+-
+   ASSERT ((MmioOffset & 0xf) == 0);
+ 
+   if (GetApicMode () == LOCAL_APIC_MODE_XAPIC) {
+     MmioWrite32 (GetLocalApicBaseAddress () + MmioOffset, Value);
+   } else {
+     //
+-    // DFR is not supported in x2APIC mode.
+-    //
+-    ASSERT (MmioOffset != XAPIC_ICR_DFR_OFFSET);
+-    //
+-    // Note that in x2APIC mode, ICR is a 64-bit MSR that needs special treatment. It
+-    // is not supported in this function for simplicity.
+-    //
+-    ASSERT (MmioOffset != XAPIC_ICR_HIGH_OFFSET);
+-    ASSERT (MmioOffset != XAPIC_ICR_LOW_OFFSET);
+-
+-    MsrIndex =  (UINT32)(MmioOffset >> 4) + X2APIC_MSR_BASE_ADDRESS;
+-    //
+-    // The serializing semantics of WRMSR are relaxed when writing to the APIC registers.
+-    // Use memory fence here to force the serializing semantics to be consisent with xAPIC mode.
++    // SideKernel Patch 0004: Dispatch ONLY partition-safe core-local x2APIC MSRs
++    // with compile-time constant ECX operands for provable static binary audit.
+     //
+     MemoryFence ();
+-    LocalApicWriteMsrReg32 (MsrIndex, Value);
++    switch (MmioOffset) {
++      case XAPIC_EOI_OFFSET:
++        __asm__ __volatile__ ("movl $0x80b, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      case XAPIC_SPURIOUS_VECTOR_OFFSET:
++        __asm__ __volatile__ ("movl $0x80f, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      case XAPIC_LVT_TIMER_OFFSET:
++        __asm__ __volatile__ ("movl $0x832, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      case XAPIC_LVT_LINT0_OFFSET:
++        __asm__ __volatile__ ("movl $0x835, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      case XAPIC_LVT_LINT1_OFFSET:
++        __asm__ __volatile__ ("movl $0x836, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      case XAPIC_TIMER_INIT_COUNT_OFFSET:
++        __asm__ __volatile__ ("movl $0x838, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      case XAPIC_TIMER_DIVIDE_CONFIGURATION_OFFSET:
++        __asm__ __volatile__ ("movl $0x83e, %%ecx\n\twrmsr" : : "a" (Value), "d" (0u) : "ecx", "memory");
++        break;
++      default:
++        CpuDeadLoop ();
++        break;
++    }
+   }
+ }
+ 
+@@ -365,12 +361,14 @@ SendIpi (
+   IN UINT32  ApicId
+   )
+ {
+-  UINT64              MsrValue;
+   LOCAL_APIC_ICR_LOW  IcrLowReg;
+   UINTN               LocalApciBaseAddress;
+   UINT32              IcrHigh;
+   BOOLEAN             InterruptState;
+ 
++  // SideKernel Patch 0004: Force NO_SHORTHAND (bits 19:18 = 0b00) at hardware boundary.
++  IcrLow &= ~0x000C0000u;
++
+   //
+   // Legacy APIC or X2APIC?
+   //
+@@ -421,8 +419,14 @@ SendIpi (
+     // For x2APIC, A single MSR write to the Interrupt Command Register is required for dispatching an
+     // interrupt in x2APIC mode.
+     //
+-    MsrValue = LShiftU64 ((UINT64)ApicId, 32) | IcrLow;
+-    AsmWriteMsr64 (X2APIC_MSR_ICR_ADDRESS, MsrValue);
++    __asm__ __volatile__ (
++      "movl $0x830, %%ecx\n\t"
++      "andl $0xfff3ffff, %%eax\n\t"
++      "wrmsr"
++      : "+a" (IcrLow)
++      : "d" (ApicId)
++      : "ecx", "cc", "memory"
++    );
+   }
+ }
+ 
+@@ -482,49 +486,8 @@ SetApicMode (
+   IN UINTN  ApicMode
+   )
+ {
+-  UINTN                        CurrentMode;
+-  MSR_IA32_APIC_BASE_REGISTER  ApicBaseMsr;
+-
+-  if (!LocalApicBaseAddressMsrSupported ()) {
+-    //
+-    // Ignore set request if the CPU does not support APIC Base Address MSR
+-    //
+-    return;
+-  }
+-
+-  CurrentMode = GetApicMode ();
+-  if (CurrentMode == LOCAL_APIC_MODE_XAPIC) {
+-    switch (ApicMode) {
+-      case LOCAL_APIC_MODE_XAPIC:
+-        break;
+-      case LOCAL_APIC_MODE_X2APIC:
+-        ApicBaseMsr.Uint64    = LocalApicReadMsrReg64 (MSR_IA32_APIC_BASE);
+-        ApicBaseMsr.Bits.EXTD = 1;
+-        LocalApicWriteMsrReg64 (MSR_IA32_APIC_BASE, ApicBaseMsr.Uint64);
+-        break;
+-      default:
+-        ASSERT (FALSE);
+-    }
+-  } else {
+-    switch (ApicMode) {
+-      case LOCAL_APIC_MODE_XAPIC:
+-        //
+-        //  Transition from x2APIC mode to xAPIC mode is a two-step process:
+-        //    x2APIC -> Local APIC disabled -> xAPIC
+-        //
+-        ApicBaseMsr.Uint64    = AsmReadMsr64 (MSR_IA32_APIC_BASE);
+-        ApicBaseMsr.Bits.EXTD = 0;
+-        ApicBaseMsr.Bits.EN   = 0;
+-        AsmWriteMsr64 (MSR_IA32_APIC_BASE, ApicBaseMsr.Uint64);
+-        ApicBaseMsr.Bits.EN = 1;
+-        AsmWriteMsr64 (MSR_IA32_APIC_BASE, ApicBaseMsr.Uint64);
+-        break;
+-      case LOCAL_APIC_MODE_X2APIC:
+-        break;
+-      default:
+-        ASSERT (FALSE);
+-    }
+-  }
++  // SideKernel Patch 0004: Host platform owns APIC mode; never write IA32_APIC_BASE (0x1B).
++  (VOID)ApicMode;
+ }
+ 
+ /**
+@@ -644,14 +607,9 @@ SendFixedIpiAllExcludingSelf (
+   IN UINT8  Vector
+   )
+ {
+-  LOCAL_APIC_ICR_LOW  IcrLow;
+-
+-  IcrLow.Uint32                    = 0;
+-  IcrLow.Bits.DeliveryMode         = LOCAL_APIC_DELIVERY_MODE_FIXED;
+-  IcrLow.Bits.Level                = 1;
+-  IcrLow.Bits.DestinationShorthand = LOCAL_APIC_DESTINATION_SHORTHAND_ALL_EXCLUDING_SELF;
+-  IcrLow.Bits.Vector               = Vector;
+-  SendIpi (IcrLow.Uint32, 0);
++  // SideKernel Patch 0004: Broadcast IPIs are forbidden in physically partitioned systems.
++  (VOID)Vector;
++  ASSERT (FALSE);
+ }
+ 
+ /**
+@@ -686,13 +644,8 @@ SendSmiIpiAllExcludingSelf (
+   VOID
+   )
+ {
+-  LOCAL_APIC_ICR_LOW  IcrLow;
+-
+-  IcrLow.Uint32                    = 0;
+-  IcrLow.Bits.DeliveryMode         = LOCAL_APIC_DELIVERY_MODE_SMI;
+-  IcrLow.Bits.Level                = 1;
+-  IcrLow.Bits.DestinationShorthand = LOCAL_APIC_DESTINATION_SHORTHAND_ALL_EXCLUDING_SELF;
+-  SendIpi (IcrLow.Uint32, 0);
++  // SideKernel Patch 0004: Broadcast SMI IPIs are forbidden in physically partitioned systems.
++  ASSERT (FALSE);
+ }
+ 
+ /**
+@@ -727,13 +680,8 @@ SendInitIpiAllExcludingSelf (
+   VOID
+   )
+ {
+-  LOCAL_APIC_ICR_LOW  IcrLow;
+-
+-  IcrLow.Uint32                    = 0;
+-  IcrLow.Bits.DeliveryMode         = LOCAL_APIC_DELIVERY_MODE_INIT;
+-  IcrLow.Bits.Level                = 1;
+-  IcrLow.Bits.DestinationShorthand = LOCAL_APIC_DESTINATION_SHORTHAND_ALL_EXCLUDING_SELF;
+-  SendIpi (IcrLow.Uint32, 0);
++  // SideKernel Patch 0004: Broadcast INIT IPIs are forbidden in physically partitioned systems.
++  ASSERT (FALSE);
+ }
+ 
+ /**
+@@ -750,17 +698,9 @@ SendStartupIpiAllExcludingSelf (
+   IN UINT32  StartupRoutine
+   )
+ {
+-  LOCAL_APIC_ICR_LOW  IcrLow;
+-
+-  ASSERT (StartupRoutine < 0x100000);
+-  ASSERT ((StartupRoutine & 0xfff) == 0);
+-
+-  IcrLow.Uint32                    = 0;
+-  IcrLow.Bits.Vector               = (StartupRoutine >> 12);
+-  IcrLow.Bits.DeliveryMode         = LOCAL_APIC_DELIVERY_MODE_STARTUP;
+-  IcrLow.Bits.Level                = 1;
+-  IcrLow.Bits.DestinationShorthand = LOCAL_APIC_DESTINATION_SHORTHAND_ALL_EXCLUDING_SELF;
+-  SendIpi (IcrLow.Uint32, 0);
++  // SideKernel Patch 0004: Broadcast SIPI is forbidden in physically partitioned systems.
++  (VOID)StartupRoutine;
++  ASSERT (FALSE);
+ }
+ 
+ /**
+@@ -817,13 +757,9 @@ SendInitSipiSipiAllExcludingSelf (
+   IN UINT32  StartupRoutine
+   )
+ {
+-  SendInitIpiAllExcludingSelf ();
+-  MicroSecondDelay (PcdGet32 (PcdCpuInitIpiDelayInMicroSeconds));
+-  SendStartupIpiAllExcludingSelf (StartupRoutine);
+-  if (!StandardSignatureIsAuthenticAMD ()) {
+-    MicroSecondDelay (200);
+-    SendStartupIpiAllExcludingSelf (StartupRoutine);
+-  }
++  // SideKernel Patch 0004: Broadcast INIT-SIPI-SIPI is forbidden; use MADT-scoped SendInitSipiSipi.
++  (VOID)StartupRoutine;
++  ASSERT (FALSE);
+ }
+ 
+ /**
+diff --git a/UefiCpuPkg/Library/MpInitLib/MpLib.c b/UefiCpuPkg/Library/MpInitLib/MpLib.c
+index 426d998..dd780c4 100644
+--- a/UefiCpuPkg/Library/MpInitLib/MpLib.c
++++ b/UefiCpuPkg/Library/MpInitLib/MpLib.c
+@@ -9,10 +9,112 @@
+ **/
+ 
+ #include "MpLib.h"
++#include <IndustryStandard/Acpi.h>
++#include <UniversalPayload/AcpiTable.h>
+ #include <Library/CcExitLib.h>
+ #include <Register/Amd/SevSnpMsr.h>
+ #include <Register/Amd/Ghcb.h>
+ 
++STATIC CONST EFI_GUID  mSideKernelUplAcpiTableGuid = {
++  0x9f9a9506, 0x5597, 0x4515, { 0xba, 0xb6, 0x8b, 0xcd, 0xe7, 0x84, 0xba, 0x87 }
++};
++
++/**
++  SideKernel Patch 0004: Send directed INIT-SIPI-SIPI strictly to enabled partition APs listed
++  in the partition's ACPI MADT (excluding BSP), eliminating broadcast AP discovery.
++**/
++STATIC
++VOID
++SideKernelWakePartitionApsFromMadt (
++  IN UINT32  StartupRoutine
++  )
++{
++  EFI_HOB_GUID_TYPE                                        *GuidHob;
++  UNIVERSAL_PAYLOAD_ACPI_TABLE                             *AcpiHob;
++  EFI_ACPI_6_3_ROOT_SYSTEM_DESCRIPTION_POINTER             *Rsdp;
++  EFI_ACPI_DESCRIPTION_HEADER                              *Xsdt;
++  UINT64                                                   *Entries;
++  UINTN                                                    EntryCount;
++  UINTN                                                    Idx;
++  EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER      *Madt;
++  UINT8                                                    *Ptr;
++  UINT8                                                    *End;
++  UINT32                                                   BspApicId;
++
++  GuidHob = GetFirstGuidHob (&mSideKernelUplAcpiTableGuid);
++  if (GuidHob == NULL) {
++    return;
++  }
++
++  AcpiHob = (UNIVERSAL_PAYLOAD_ACPI_TABLE *)GET_GUID_HOB_DATA (GuidHob);
++  Rsdp    = (EFI_ACPI_6_3_ROOT_SYSTEM_DESCRIPTION_POINTER *)(UINTN)AcpiHob->Rsdp;
++  if ((Rsdp == NULL) || (Rsdp->XsdtAddress == 0)) {
++    return;
++  }
++
++  Xsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Rsdp->XsdtAddress;
++  if (Xsdt->Length < sizeof (EFI_ACPI_DESCRIPTION_HEADER)) {
++    return;
++  }
++
++  Madt       = NULL;
++  Entries    = (UINT64 *)(Xsdt + 1);
++  EntryCount = (Xsdt->Length - sizeof (EFI_ACPI_DESCRIPTION_HEADER)) / sizeof (UINT64);
++  for (Idx = 0; Idx < EntryCount; Idx++) {
++    EFI_ACPI_DESCRIPTION_HEADER  *Tbl;
++
++    Tbl = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)ReadUnaligned64 (&Entries[Idx]);
++    if ((Tbl != NULL) && (Tbl->Signature == EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE)) {
++      Madt = (EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER *)Tbl;
++      break;
++    }
++  }
++
++  if ((Madt == NULL) || (Madt->Header.Length <= sizeof (EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER))) {
++    return;
++  }
++
++  BspApicId = GetApicId ();
++  Ptr       = (UINT8 *)(Madt + 1);
++  End       = (UINT8 *)Madt + Madt->Header.Length;
++  while (Ptr + 2 <= End) {
++    UINT8  SubType;
++    UINT8  SubLen;
++
++    SubType = Ptr[0];
++    SubLen  = Ptr[1];
++    if ((SubLen < 2) || (Ptr + SubLen > End)) {
++      break;
++    }
++
++    if ((SubType == EFI_ACPI_6_3_PROCESSOR_LOCAL_APIC) &&
++        (SubLen >= sizeof (EFI_ACPI_6_3_PROCESSOR_LOCAL_APIC_STRUCTURE)))
++    {
++      EFI_ACPI_6_3_PROCESSOR_LOCAL_APIC_STRUCTURE  *Lapic;
++
++      Lapic = (EFI_ACPI_6_3_PROCESSOR_LOCAL_APIC_STRUCTURE *)Ptr;
++      if (((Lapic->Flags & EFI_ACPI_6_3_LOCAL_APIC_ENABLED) != 0) &&
++          ((UINT32)Lapic->ApicId != BspApicId))
++      {
++        SendInitSipiSipi ((UINT32)Lapic->ApicId, StartupRoutine);
++      }
++    } else if ((SubType == EFI_ACPI_6_3_PROCESSOR_LOCAL_X2APIC) &&
++               (SubLen >= sizeof (EFI_ACPI_6_3_PROCESSOR_LOCAL_X2APIC_STRUCTURE)))
++    {
++      EFI_ACPI_6_3_PROCESSOR_LOCAL_X2APIC_STRUCTURE  *X2Apic;
++
++      X2Apic = (EFI_ACPI_6_3_PROCESSOR_LOCAL_X2APIC_STRUCTURE *)Ptr;
++      if (((X2Apic->Flags & EFI_ACPI_6_3_LOCAL_APIC_ENABLED) != 0) &&
++          (X2Apic->X2ApicId != BspApicId))
++      {
++        SendInitSipiSipi (X2Apic->X2ApicId, StartupRoutine);
++      }
++    }
++
++    Ptr += SubLen;
++  }
++}
++
+ EFI_GUID  mCpuInitMpLibHobGuid = CPU_INIT_MP_LIB_HOB_GUID;
+ EFI_GUID  mMpHandOffGuid       = MP_HANDOFF_GUID;
+ EFI_GUID  mMpHandOffConfigGuid = MP_HANDOFF_CONFIG_GUID;
+@@ -1319,14 +1421,19 @@ WakeUpAP (
+       //
+       if (CanUseSevSnpCreateAP (CpuMpData)) {
+         SevSnpCreateAP (CpuMpData, -1);
++      } else if (CpuMpData->InitFlag == ApInitConfig) {
++        // SideKernel Patch 0004: Enumerate APs strictly via partition MADT (zero broadcast SIPI).
++        SideKernelWakePartitionApsFromMadt ((UINT32)ExchangeInfo->BufferStart);
+       } else {
+-        if ((CpuMpData->InitFlag == ApInitConfig) && FixedPcdGetBool (PcdFirstTimeWakeUpAPsBySipi)) {
+-          //
+-          // SIPI can be used for the first time wake up after reset to reduce boot time.
+-          //
+-          SendStartupIpiAllExcludingSelf ((UINT32)ExchangeInfo->BufferStart);
+-        } else {
+-          SendInitSipiSipiAllExcludingSelf ((UINT32)ExchangeInfo->BufferStart);
++        // Wake each known partition AP individually with directed INIT-SIPI-SIPI.
++        CpuInfoInHob = (CPU_INFO_IN_HOB *)(UINTN)CpuMpData->CpuInfoInHob;
++        for (Index = 0; Index < CpuMpData->CpuCount; Index++) {
++          if (Index != CpuMpData->BspNumber) {
++            SendInitSipiSipi (
++              CpuInfoInHob[Index].ApicId,
++              (UINT32)ExchangeInfo->BufferStart
++              );
++          }
+         }
+       }
+     }
+@@ -2635,6 +2742,19 @@ SwitchBSPWorker (
+   IN UINTN    ProcessorNumber,
+   IN BOOLEAN  EnableOldBSP
+   )
++{
++  // SideKernel Patch 0004: Never mutate IA32_APIC_BASE.BSP (MSR 0x1B).
++  (VOID)ProcessorNumber;
++  (VOID)EnableOldBSP;
++  return EFI_UNSUPPORTED;
++}
++
++#if 0
++EFI_STATUS
++SwitchBSPWorkerDisabled (
++  IN UINTN    ProcessorNumber,
++  IN BOOLEAN  EnableOldBSP
++  )
+ {
+   CPU_MP_DATA                  *CpuMpData;
+   UINTN                        CallerNumber;
+@@ -2779,6 +2899,7 @@ SwitchBSPWorker (
+ 
+   return EFI_SUCCESS;
+ }
++#endif
+ 
+ /**
+   Worker function to let the caller enable or disable an AP from this point onward.
+diff --git a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm b/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm
+index 64358e5..3dc8aef 100644
+--- a/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm
++++ b/UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm
+@@ -1,253 +1,14 @@
+-;------------------------------------------------------------------------------ ;
+-; Copyright (c) 2021, AMD Inc. All rights reserved.<BR>
++; SideKernel Patch 0004: Bare-metal AmdSev.nasm preserving SwitchToRealProc
++; while removing AMD SEV-ES GHCB (0xC0010130) / VMGEXIT paths.
+ ; SPDX-License-Identifier: BSD-2-Clause-Patent
+-;
+-; Module Name:
+-;
+-;   AmdSev.nasm
+-;
+-; Abstract:
+-;
+-;   This provides helper used by the MpFunc.nasm. If AMD SEV-ES is active
+-;   then helpers perform the additional setups (such as GHCB).
+-;
+-;-------------------------------------------------------------------------------
+ 
+-%define SIZE_4KB    0x1000
+-
+-;
+-; This function will ensure that CpuNumber and ApicId are in sync when using
+-; the ApicIds retrieved via the GHCB APIC ID List NAE event to start the APs
+-; when the InitFlag is ApInitConfig. If this is not done, the CpuNumber to
+-; ApicId relationship may not hold, which would result in the ApicId to VSMA
+-; relationship getting out of sync after the first AP boot.
+-;
+ SevSnpGetInitCpuNumber:
+-    ;
+-    ; If not starting the AP with a specific ApicId, leave EBX (CpuNumber) as is
+-    ;
+-    lea        edi, [esi + MP_CPU_EXCHANGE_INFO_FIELD (SevSnpKnownInitApicId)]
+-    cmp        byte [edi], 1        ; SevSnpKnownInitApicId
+-    jne        SevSnpGetCpuNumberDone
+-
+-    ;
+-    ; Use existing code to retrieve the ApicId. SevEsGetApicId will return to
+-    ; the SevSnpGetInitApicId label if SevSnpKnownInitApicId is set.
+-    ;
+-    jmp        SevEsGetApicId
+-
+-SevSnpGetInitApicId:
+-    ;
+-    ; EDX holds the ApicId, get processor number for this AP
+-    ;
+-    xor        ebx, ebx
+-    lea        eax, [esi + MP_CPU_EXCHANGE_INFO_FIELD (CpuInfo)]
+-    mov        rdi, [eax]
+-
+-SevSnpGetNextProcNumber:
+-    cmp        dword [rdi + CPU_INFO_IN_HOB.InitialApicId], edx         ; APIC ID match?
+-    jz         SevSnpGetCpuNumberDone
+-    add        rdi, CPU_INFO_IN_HOB_size
+-    inc        ebx
+-    jmp        SevSnpGetNextProcNumber
+-
+-SevSnpGetCpuNumberDone:
+-    ;
+-    ; If SevSnpKnownInitApicId is set, EBX now holds the CpuNumber for this
+-    ; ApicId, which matches how it was started in SevSnpCreateAP(). Otherwise,
+-    ; EBX is unchanged and holds the CpuNumber based on the startup order.
+-    ;
+     OneTimeCallRet    SevSnpGetInitCpuNumber
+ 
+-RegisterGhcbGpa:
+-    ;
+-    ; Register GHCB GPA when SEV-SNP is enabled
+-    ;
+-    lea        edi, [esi + MP_CPU_EXCHANGE_INFO_FIELD (SevSnpIsEnabled)]
+-    cmp        byte [edi], 1        ; SevSnpIsEnabled
+-    jne        RegisterGhcbGpaDone
+-
+-    ; Save the rdi and rsi to used for later comparison
+-    push       rdi
+-    push       rsi
+-    mov        edi, eax
+-    mov        esi, edx
+-    or         eax, 18              ; Ghcb registration request
+-    wrmsr
+-    rep vmmcall
+-    rdmsr
+-    mov        r12, rax
+-    and        r12, 0fffh
+-    cmp        r12, 19              ; Ghcb registration response
+-    jne        GhcbGpaRegisterFailure
+-
+-    ; Verify that GPA is not changed
+-    and        eax, 0fffff000h
+-    cmp        edi, eax
+-    jne        GhcbGpaRegisterFailure
+-    cmp        esi, edx
+-    jne        GhcbGpaRegisterFailure
+-    pop        rsi
+-    pop        rdi
+-    jmp        RegisterGhcbGpaDone
+-
+-    ;
+-    ; Request the guest termination
+-    ;
+-GhcbGpaRegisterFailure:
+-    xor        edx, edx
+-    mov        eax, 256             ; GHCB terminate
+-    wrmsr
+-    rep vmmcall
+-
+-    ; We should not return from the above terminate request, but if we do
+-    ; then enter into the hlt loop.
+-DoHltLoop:
+-    cli
+-    hlt
+-    jmp        DoHltLoop
+-
+-RegisterGhcbGpaDone:
+-    OneTimeCallRet    RegisterGhcbGpa
+-
+-;
+-; The function checks whether SEV-ES is enabled, if enabled
+-; then setup the GHCB page.
+-;
+ SevEsSetupGhcb:
+-    lea        edi, [esi + MP_CPU_EXCHANGE_INFO_FIELD (SevEsIsEnabled)]
+-    cmp        byte [edi], 1        ; SevEsIsEnabled
+-    jne        SevEsSetupGhcbExit
+-
+-    ;
+-    ; program GHCB
+-    ;   Each page after the GHCB is a per-CPU page, so the calculation programs
+-    ;   a GHCB to be every 8KB.
+-    ;
+-    mov        eax, SIZE_4KB
+-    shl        eax, 1                            ; EAX = SIZE_4K * 2
+-    mov        ecx, ebx
+-    mul        ecx                               ; EAX = SIZE_4K * 2 * CpuNumber
+-    mov        edi, esi
+-    add        edi, MP_CPU_EXCHANGE_INFO_FIELD (GhcbBase)
+-    add        rax, qword [edi]
+-    mov        rdx, rax
+-    shr        rdx, 32
+-    mov        rcx, 0xc0010130
+-
+-    OneTimeCall RegisterGhcbGpa
+-
+-    wrmsr
+-
+-SevEsSetupGhcbExit:
+     OneTimeCallRet    SevEsSetupGhcb
+ 
+-;
+-; The function checks whether SEV-ES is enabled, if enabled, use
+-; the GHCB
+-;
+ SevEsGetApicId:
+-    lea        edi, [esi + MP_CPU_EXCHANGE_INFO_FIELD (SevEsIsEnabled)]
+-    cmp        byte [edi], 1        ; SevEsIsEnabled
+-    jne        SevEsGetApicIdExit
+-
+-    ;
+-    ; Since we don't have a stack yet, we can't take a #VC
+-    ; exception. Use the GHCB protocol to perform the CPUID
+-    ; calls.
+-    ;
+-    mov        rcx, 0xc0010130
+-    rdmsr
+-    shl        rdx, 32
+-    or         rax, rdx
+-    mov        rdi, rax             ; RDI now holds the original GHCB GPA
+-
+-    ;
+-    ; For SEV-SNP, the recommended handling for getting the x2APIC ID
+-    ; would be to use the SNP CPUID table to fetch CPUID.00H:EAX and
+-    ; CPUID:0BH:EBX[15:0] instead of the GHCB MSR protocol vmgexits
+-    ; below.
+-    ;
+-    ; To avoid the unecessary ugliness to accomplish that here, the BSP
+-    ; has performed these checks in advance (where #VC handler handles
+-    ; the CPUID table lookups automatically) and cached them in a flag
+-    ; so those checks can be skipped here.
+-    ;
+-    mov        eax, [esi + MP_CPU_EXCHANGE_INFO_FIELD (SevSnpIsEnabled)]
+-    cmp        al, 1
+-    jne        CheckExtTopoAvail
+-
+-    ;
+-    ; Even with SEV-SNP, the actual x2APIC ID in CPUID.0BH:EDX
+-    ; fetched from the hypervisor the same way SEV-ES does it.
+-    ;
+-    mov        eax, [esi + MP_CPU_EXCHANGE_INFO_FIELD (ExtTopoAvail)]
+-    cmp        al, 1
+-    je         GetApicIdSevEs
+-    ; The 8-bit APIC ID fallback is also the same as with SEV-ES
+-    jmp        NoX2ApicSevEs
+-
+-CheckExtTopoAvail:
+-    mov        rdx, 0               ; CPUID function 0
+-    mov        rax, 0               ; RAX register requested
+-    or         rax, 4
+-    wrmsr
+-    rep vmmcall
+-    rdmsr
+-    cmp        edx, 0bh
+-    jb         NoX2ApicSevEs        ; CPUID level below CPUID_EXTENDED_TOPOLOGY
+-
+-    mov        rdx, 0bh             ; CPUID function 0x0b
+-    mov        rax, 040000000h      ; RBX register requested
+-    or         rax, 4
+-    wrmsr
+-    rep vmmcall
+-    rdmsr
+-    test       edx, 0ffffh
+-    jz         NoX2ApicSevEs        ; CPUID.0BH:EBX[15:0] is zero
+-
+-GetApicIdSevEs:
+-    mov        rdx, 0bh             ; CPUID function 0x0b
+-    mov        rax, 0c0000000h      ; RDX register requested
+-    or         rax, 4
+-    wrmsr
+-    rep vmmcall
+-    rdmsr
+-
+-    ; Processor is x2APIC capable; 32-bit x2APIC ID is now in EDX
+-    jmp        RestoreGhcb
+-
+-NoX2ApicSevEs:
+-    ; Processor is not x2APIC capable, so get 8-bit APIC ID
+-    mov        rdx, 1               ; CPUID function 1
+-    mov        rax, 040000000h      ; RBX register requested
+-    or         rax, 4
+-    wrmsr
+-    rep vmmcall
+-    rdmsr
+-    shr        edx, 24
+-
+-RestoreGhcb:
+-    mov        rbx, rdx             ; Save x2APIC/APIC ID
+-
+-    mov        rdx, rdi             ; RDI holds the saved GHCB GPA
+-    shr        rdx, 32
+-    mov        eax, edi
+-    wrmsr
+-
+-    mov        rdx, rbx
+-
+-    ;
+-    ; x2APIC ID or APIC ID is in EDX. If SevSnpKnownInitApicId is set, then
+-    ; return to SevSnpGetInitApicId, otherwise return to GetProcessorNumber.
+-    ;
+-    lea        edi, [esi + MP_CPU_EXCHANGE_INFO_FIELD (SevSnpKnownInitApicId)]
+-    cmp        byte [edi], 1        ; SevSnpKnownInitApicId
+-    je         SevSnpGetInitApicId
+-
+-    jmp        GetProcessorNumber
+-
+-SevEsGetApicIdExit:
+     OneTimeCallRet    SevEsGetApicId
+ 
+ 
+@@ -398,172 +159,10 @@ PM16Mode:
+ 
+ SwitchToRealProcEnd:
+ 
+-;-------------------------------------------------------------------------------------
+-;  AsmRelocateApLoopAmdSev (MwaitSupport, ApTargetCState, PmCodeSegment, TopOfApStack, CountTofinish, Pm16CodeSegment, SevEsAPJumpTable, WakeupBuffer);
+-;-------------------------------------------------------------------------------------
+-
+-AsmRelocateApLoopAmdSevStart:
+-BITS 64
+-    cmp        qword [rsp + 56], 0  ; SevEsAPJumpTable
+-    je         NoSevEsAmdSev
+-
+-    ;
+-    ; Perform some SEV-ES related setup before leaving 64-bit mode
+-    ;
+-    push       rcx
+-    push       rdx
+-
+-    ;
+-    ; Get the RDX reset value using CPUID
+-    ;
+-    mov        rax, 1
+-    cpuid
+-    mov        rsi, rax          ; Save off the reset value for RDX
+-
+-    ;
+-    ; Prepare the GHCB for the AP_HLT_LOOP VMGEXIT call
+-    ;   - Must be done while in 64-bit long mode so that writes to
+-    ;     the GHCB memory will be unencrypted.
+-    ;   - No NAE events can be generated once this is set otherwise
+-    ;     the AP_RESET_HOLD SW_EXITCODE will be overwritten.
+-    ;
+-    mov        rcx, 0xc0010130
+-    rdmsr                        ; Retrieve current GHCB address
+-    shl        rdx, 32
+-    or         rdx, rax
+-
+-    mov        rdi, rdx
+-    xor        rax, rax
+-    mov        rcx, 0x800
+-    shr        rcx, 3
+-    rep stosq                    ; Clear the GHCB
+-
+-    mov        rax, 0x80000004   ; VMGEXIT AP_RESET_HOLD
+-    mov        [rdx + 0x390], rax
+-    mov        rax, 114          ; Set SwExitCode valid bit
+-    bts        [rdx + 0x3f0], rax
+-    inc        rax               ; Set SwExitInfo1 valid bit
+-    bts        [rdx + 0x3f0], rax
+-    inc        rax               ; Set SwExitInfo2 valid bit
+-    bts        [rdx + 0x3f0], rax
+-
+-    pop        rdx
+-    pop        rcx
+-
+-NoSevEsAmdSev:
+-    cli                          ; Disable interrupt before switching to 32-bit mode
+-    mov        rax, [rsp + 40]   ; CountTofinish
+-    lock dec   dword [rax]       ; (*CountTofinish)--
+-
+-    mov        r10, [rsp + 48]   ; Pm16CodeSegment
+-    mov        rax, [rsp + 56]   ; SevEsAPJumpTable
+-    mov        rbx, [rsp + 64]   ; WakeupBuffer
+-    mov        rsp, r9           ; TopOfApStack
+-
+-    push       rax               ; Save SevEsAPJumpTable
+-    push       rbx               ; Save WakeupBuffer
+-    push       r10               ; Save Pm16CodeSegment
+-    push       rcx               ; Save MwaitSupport
+-    push       rdx               ; Save ApTargetCState
+-
+-    lea        rax, [PmEntryAmdSev]    ; rax <- The start address of transition code
+-
+-    push       r8
+-    push       rax
+-
+-    ;
+-    ; Clear R8 - R15, for reset, before going into 32-bit mode
+-    ;
+-    xor        r8, r8
+-    xor        r9, r9
+-    xor        r10, r10
+-    xor        r11, r11
+-    xor        r12, r12
+-    xor        r13, r13
+-    xor        r14, r14
+-    xor        r15, r15
+-
+-    ;
+-    ; Far return into 32-bit mode
+-    ;
+-o64 retf
+-
+-BITS 32
+-PmEntryAmdSev:
+-    mov        eax, cr0
+-    btr        eax, 31           ; Clear CR0.PG
+-    mov        cr0, eax          ; Disable paging and caches
+-
+-    mov        ecx, 0xc0000080
+-    rdmsr
+-    and        ah, ~ 1           ; Clear LME
+-    wrmsr
+-    mov        eax, cr4
+-    and        al, ~ (1 << 5)    ; Clear PAE
+-    mov        cr4, eax
+-
+-    pop        edx
+-    add        esp, 4
+-    pop        ecx,
+-    add        esp, 4
+ 
+-MwaitCheckAmdSev:
+-    cmp        cl, 1              ; Check mwait-monitor support
+-    jnz        HltLoopAmdSev
+-    mov        ebx, edx           ; Save C-State to ebx
+-MwaitLoopAmdSev:
+-    cli
+-    mov        eax, esp           ; Set Monitor Address
+-    xor        ecx, ecx           ; ecx = 0
+-    xor        edx, edx           ; edx = 0
+-    monitor
+-    mov        eax, ebx           ; Mwait Cx, Target C-State per eax[7:4]
+-    shl        eax, 4
+-    mwait
+-    jmp        MwaitLoopAmdSev
+-
+-HltLoopAmdSev:
+-    pop        edx                ; PM16CodeSegment
+-    add        esp, 4
+-    pop        ebx                ; WakeupBuffer
+-    add        esp, 4
+-    pop        eax                ; SevEsAPJumpTable
+-    add        esp, 4
+-    cmp        eax, 0             ; Check for SEV-ES
+-    je         DoHltAmdSev
+-
+-    cli
+-    ;
+-    ; SEV-ES is enabled, use VMGEXIT (GHCB information already
+-    ; set by caller)
+-    ;
+ BITS 64
+-    rep        vmmcall
+-BITS 32
+-
+-    ;
+-    ; Back from VMGEXIT AP_HLT_LOOP
+-    ;   Push the FLAGS/CS/IP values to use
+-    ;
+-    push       word 0x0002        ; EFLAGS
+-    xor        ecx, ecx
+-    mov        cx, [eax + 2]      ; CS
+-    push       cx
+-    mov        cx, [eax]          ; IP
+-    push       cx
+-    push       word 0x0000        ; For alignment, will be discarded
+-
+-    push       edx
+-    push       ebx
+-
+-    mov        edx, esi           ; Restore RDX reset value
+-
+-    retf
+-
+-DoHltAmdSev:
++AsmRelocateApLoopAmdSevStart:
+     cli
+     hlt
+-    jmp        DoHltAmdSev
+-
+-BITS 64
++    jmp        AsmRelocateApLoopAmdSevStart
+ AsmRelocateApLoopAmdSevEnd:

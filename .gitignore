@@ -1,0 +1,12 @@
+/target
+Cargo.lock
+kernel/tests/test_state
+*.o
+*.ko
+*.mod
+*.mod.c
+Module.symvers
+modules.order
+*.swp
+*.swo
+.DS_Store

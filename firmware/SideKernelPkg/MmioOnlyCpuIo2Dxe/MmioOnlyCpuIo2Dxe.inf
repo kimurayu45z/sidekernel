@@ -1,0 +1,37 @@
+## @file
+#  SideKernel MMIO-only EFI_CPU_IO2_PROTOCOL DXE driver.
+#
+#  Provides gEfiCpuIo2ProtocolGuid (required by PciHostBridgeDxe) with full
+#  volatile MMIO Mem.{Read,Write} support while unconditionally rejecting all
+#  legacy x86 port I/O requests (Io.{Read,Write} -> EFI_UNSUPPORTED) and
+#  emitting zero x86 in/out instructions.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010006
+  BASE_NAME                      = MmioOnlyCpuIo2Dxe
+  FILE_GUID                      = 6C3A9E42-1F8B-4A74-9B50-8D2E41F7C309
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = MmioOnlyCpuIo2Initialize
+
+[Sources]
+  MmioOnlyCpuIo2Dxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiCpuIo2ProtocolGuid         ## PRODUCES
+
+[Depex]
+  TRUE

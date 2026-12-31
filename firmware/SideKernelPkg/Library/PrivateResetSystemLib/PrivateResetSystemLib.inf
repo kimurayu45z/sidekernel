@@ -1,0 +1,25 @@
+## @file
+# Partition-private ResetSystemLib replacing PcAtChipsetPkg ResetSystemLib (`Patch 0007`).
+#
+# Never touches motherboard 0xCF9, i8042 0x64, or host ACPI FADT reset registers.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = PrivateResetSystemLib
+  FILE_GUID                      = 534B5253-5281-4F4C-91C8-D5D54F8B3B11
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 0.1
+  LIBRARY_CLASS                  = ResetSystemLib
+
+[Sources]
+  PrivateResetSystemLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SideKernelPkg/SideKernelPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  CpuLib

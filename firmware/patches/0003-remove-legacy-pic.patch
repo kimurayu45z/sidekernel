@@ -1,0 +1,16 @@
+diff --git a/UefiPayloadPkg/UefiPayloadEntry/X64/DxeLoadFunc.c b/UefiPayloadPkg/UefiPayloadEntry/X64/DxeLoadFunc.c
+index 6672740..542d909 100644
+--- a/UefiPayloadPkg/UefiPayloadEntry/X64/DxeLoadFunc.c
++++ b/UefiPayloadPkg/UefiPayloadEntry/X64/DxeLoadFunc.c
+@@ -47,10 +47,8 @@ HandOffToDxeCore (
+   InitializeFloatingPointUnits ();
+ 
+   //
+-  // Mask off all legacy 8259 interrupt sources
++  // SideKernel Patch 0003: Never touch host-owned legacy 8259 PIC ports (0x21 / 0xA1).
+   //
+-  IoWrite8 (LEGACY_8259_MASK_REGISTER_MASTER, 0xFF);
+-  IoWrite8 (LEGACY_8259_MASK_REGISTER_SLAVE, 0xFF);
+ 
+   //
+   // Allocate 128KB for the Stack

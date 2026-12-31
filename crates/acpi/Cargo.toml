@@ -1,0 +1,16 @@
+[package]
+name = "sidekernel-acpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ACPI 6.4 partitioned binary table serializer and DSDT AML encoder for bare-metal SideKernel"
+
+[lints]
+workspace = true
+
+[dependencies]
+sidekernel-partition.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sidekernel-clock.workspace = true

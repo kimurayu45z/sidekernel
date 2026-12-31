@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#241f31"/>
+      <stop offset="100%" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="paneLeft" x1="20" y1="26" x2="62" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#deddda" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="paneRight" x1="66" y1="26" x2="108" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99c1f1"/>
+      <stop offset="100%" stop-color="#3584e4"/>
+    </linearGradient>
+  </defs>
+  <!-- GNOME HIG rounded squircle base -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)"/>
+  <!-- Subtle inner border -->
+  <rect x="13" y="13" width="102" height="102" rx="23" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="2"/>
+  <!-- Left kernel pane (Host Linux) -->
+  <rect x="24" y="28" width="36" height="72" rx="10" fill="url(#paneLeft)"/>
+  <!-- Right kernel pane (Second OS) -->
+  <rect x="68" y="28" width="36" height="72" rx="10" fill="url(#paneRight)"/>
+  <!-- Hardware partition bridge accent -->
+  <rect x="54" y="56" width="20" height="16" rx="6" fill="#241f31"/>
+  <circle cx="64" cy="64" r="4" fill="#62a0ea"/>
+</svg>

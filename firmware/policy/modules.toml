@@ -1,0 +1,60 @@
+# SideKernel reviewed SEC/DXE/UEFI module closure policy (`edk2-stable202511`).
+# Every module resolved into the final Universal Payload FV MUST appear in `modules.allowed`
+# and MUST NOT match any entry in `modules.forbidden`.
+
+[policy]
+profile_id = "sidekernel-x64-et-exec-lapic-v1"
+schema_version = 1
+
+[modules]
+allowed = [
+  "UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf",
+  "MdeModulePkg/Core/Dxe/DxeMain.inf",
+  "MdeModulePkg/Universal/PCD/Dxe/Pcd.inf",
+  "MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf",
+  "MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf",
+  "MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf",
+  "UefiCpuPkg/CpuDxe/CpuDxe.inf",
+  "SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.inf",
+  "OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf",
+  "SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf",
+  "MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf",
+  "MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf",
+  "MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf",
+  "MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf",
+  "MdeModulePkg/Universal/Metronome/Metronome.inf",
+  "MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf",
+  "MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
+  "MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf",
+  "MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf",
+  "MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf",
+  "MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf",
+  "MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf",
+  "MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf",
+  "MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf",
+  "MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf",
+  "MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf",
+  "MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf",
+  "MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf",
+  "FatPkg/EnhancedFatDxe/Fat.inf",
+  "MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf",
+  "MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf",
+  "MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf",
+  "UefiPayloadPkg/GraphicsOutputDxe/GraphicsOutputDxe.inf",
+  "UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf",
+]
+
+forbidden = [
+  "HpetTimerDxe",
+  "PcatRealTimeClockRuntimeDxe",
+  "UefiCpuPkg/CpuIo2Dxe",
+  "SerialDxe",
+  "SioBusDxe",
+  "Ps2KeyboardDxe",
+  "Ps2MouseDxe",
+  "ResetSystemLibPcAt",
+  "AcpiTimerLib",
+  "IsaBusDxe",
+  "Legacy8259",
+  "PcRtc",
+]

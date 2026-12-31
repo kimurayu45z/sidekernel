@@ -1,0 +1,15 @@
+[package]
+name = "sidekernel-payload"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "x64 ELF Universal Payload validator and PI HOB list binary generator for bare-metal EDK II"
+
+[lints]
+workspace = true
+
+[dependencies]
+sidekernel-acpi.workspace = true
+sidekernel-firmware-audit.workspace = true
+sidekernel-partition.workspace = true
+thiserror.workspace = true

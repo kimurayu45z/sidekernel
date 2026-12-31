@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1.7
+# Reproducible offline builder image for SideKernel EDK II Universal Payload (M7.3c).
+#
+# - Uses Debian Trixie (Clang/LLD/LLVM 19 + acpica-tools/iasl + NASM + Python 3).
+# - Run the actual EDK II compilation with `--network=none` and ZERO private keys mounted.
+# - Ed25519 attestation signing happens strictly outside the container on the host/signing station.
+
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LC_ALL=C.UTF-8 \
+    LANG=C.UTF-8 \
+    TZ=UTC \
+    SOURCE_DATE_EPOCH=1764547200 \
+    PYTHONHASHSEED=0 \
+    CLANG_BIN=/usr/lib/llvm-19/bin/
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      clang-19 \
+      lld-19 \
+      llvm-19 \
+      nasm \
+      acpica-tools \
+      uuid-dev \
+      python3 \
+      binutils-multiarch \
+      git \
+      tar \
+      ca-certificates \
+      openssl && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 -s /bin/bash builder
+USER builder
+WORKDIR /work

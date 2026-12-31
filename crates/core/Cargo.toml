@@ -1,0 +1,17 @@
+[package]
+name = "sidekernel-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Backend-agnostic domain models, configuration, and execution traits for SideKernel"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true

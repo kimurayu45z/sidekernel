@@ -1,0 +1,28 @@
+## @file
+# SideKernel canonical EDK II overlay package (`edk2-stable202511`).
+#
+# Provides partition-private discovery HOB GUIDs, ABI v2 clock headers,
+# allocation-aware Universal Payload workspace selection, partition-private
+# reset, and partition-private UEFI runtime time services with zero shared
+# motherboard I/O.
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x0001001B
+  PACKAGE_NAME                   = SideKernelPkg
+  PACKAGE_GUID                   = 534B504B-5281-4F4C-91C8-D5D54F8B3B01
+  PACKAGE_VERSION                = 0.1
+
+[Includes]
+  Include
+
+[LibraryClasses]
+  ##  @libraryclass  Deterministic 3-step occupied-range-aware workspace selection.
+  WorkspaceSelectionLib|Include/Library/WorkspaceSelectionLib.h
+
+[Guids]
+  ## Private clock discovery GUID HOB (`SKCL`, 48-byte payload / 72-byte outer HOB).
+  gSideKernelClockHobGuid          = { 0x50434B53, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x21 } }
+
+  ## Occupied physical range metadata GUID HOB (`SKOC`, version 1, 24-byte entries).
+  gSideKernelOccupiedRangesHobGuid = { 0x434F4B53, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x22 } }

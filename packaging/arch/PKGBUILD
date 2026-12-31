@@ -1,0 +1,37 @@
+# Maintainer: SideKernel Contributors
+pkgname=sidekernel-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Two kernels. One machine. No reboot."
+arch=('x86_64')
+url="https://github.com/kimurayu45z/sidekernel"
+license=('Apache-2.0' 'MIT')
+depends=('gtk4' 'libadwaita' 'polkit' 'pipewire')
+makedepends=('rust' 'cargo' 'pkgconf')
+optdepends=(
+  'edk2-ovmf: Reference EDK II UEFI toolchain assets'
+)
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --workspace
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/sidekernel-desktop "$pkgdir/usr/bin/sidekernel-desktop"
+  install -Dm755 target/release/sidekerneld "$pkgdir/usr/bin/sidekerneld"
+  install -Dm755 target/release/sidekernelctl "$pkgdir/usr/bin/sidekernelctl"
+  install -Dm644 data/org.sidekernel.Desktop.desktop \
+    "$pkgdir/usr/share/applications/org.sidekernel.Desktop.desktop"
+  install -Dm644 data/icons/hicolor/scalable/apps/org.sidekernel.Desktop.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.sidekernel.Desktop.svg"
+  install -Dm644 data/schemas/org.sidekernel.Desktop.gschema.xml \
+    "$pkgdir/usr/share/glib-2.0/schemas/org.sidekernel.Desktop.gschema.xml"
+  install -Dm644 packaging/systemd/sidekerneld.service \
+    "$pkgdir/usr/lib/systemd/system/sidekerneld.service"
+  install -Dm644 packaging/polkit/org.sidekernel.policy \
+    "$pkgdir/usr/share/polkit-1/actions/org.sidekernel.policy"
+}

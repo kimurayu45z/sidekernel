@@ -1,0 +1,244 @@
+# SideKernel pinned EDK II Universal Payload manifest (offline audit source of truth).
+# Verification NEVER mutates this file; lock updates are explicit developer actions.
+
+schema_version = 2
+
+[upstream]
+repo = "https://github.com/tianocore/edk2.git"
+tag = "edk2-stable202511"
+commit = "46548b1adac82211d8d11da12dd914f41e7aa775"
+profile_id = "sidekernel-x64-et-exec-lapic-v1"
+toolchain = "CLANGDWARF-NOPIE"
+
+[attestation]
+status = "pending_builder_provisioning"
+algorithm = "ed25519"
+
+[[patches]]
+order = 1
+name = "0001-fixed-address-elf.patch"
+status = "verified"
+sha256 = "c7086ed01359358fd68b050c919ff4536a3da8c3c85ec1e0f9139efc7c84688f"
+targets = ["BaseTools/Conf/tools_def.template", "BaseTools/Scripts/GccBase.lds", "UefiPayloadPkg/UniversalPayloadBuild.py"]
+summary = "Emit fixed-address ET_EXEC x64 ELF (default 0x40000000, W^X separated .text/.rodata/.data) with zero runtime relocations and record uefi_fv + bds_fv"
+
+[[patches]]
+order = 2
+name = "0002-hob-workspace.patch"
+status = "verified"
+sha256 = "1ea32c76d36574eba9671bcf33a902e1dc3850e1adefb4a786fa00a0bdf5726f"
+targets = ["UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.c", "UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf"]
+summary = "Fail-closed SKOC occupied-range HOB consumption via SideKernelPkg/WorkspaceSelectionLib and explicit CpuDeadLoop guards"
+
+[[patches]]
+order = 3
+name = "0003-remove-legacy-pic.patch"
+status = "verified"
+sha256 = "be43c1eac9f0035053451b3b6a6c6c8670fb1b1f77b8a4e1cd20c29a3b70f579"
+targets = ["UefiPayloadPkg/UefiPayloadEntry/X64/DxeLoadFunc.c"]
+summary = "Remove IoWrite8(0x21, 0xFF) and IoWrite8(0xA1, 0xFF) legacy 8259 PIC masking writes"
+
+[[patches]]
+order = 4
+name = "0004-scoped-mp-init.patch"
+status = "verified"
+sha256 = "6af8ae0edd769fa77e9598c13dd9fe231f1934f48f37a77a0b956a34e73ad670"
+targets = ["UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c", "UefiCpuPkg/Library/MpInitLib/MpLib.c", "UefiCpuPkg/Library/MpInitLib/X64/AmdSev.nasm"]
+summary = "Eliminate broadcast INIT-SIPI-SIPI, IA32_APIC_BASE (0x1B) writes, and SEV-ES GHCB/VMGEXIT; enforce constant-ECX x2APIC writes and NO_SHORTHAND ICR mask"
+
+[[patches]]
+order = 5
+name = "0005-local-timers.patch"
+status = "verified"
+sha256 = "69453996dd353f6e88ab49a513ed8035964883b09757054f105f64b691104072"
+targets = ["UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
+summary = "Select LocalApicTimerDxe and CPU-based timer libraries; exclude HPET, PM timer, PIT, and legacy RTC"
+
+[[patches]]
+order = 6
+name = "0006-scoped-pci.patch"
+status = "verified"
+sha256 = "61f7ce308a44c8768f5ec3fc0df240d0ffb37f7b5de2dfb86ccde651e3b101ba"
+targets = ["MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c", "UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c", "UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c", "UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c", "UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c", "UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c"]
+summary = "Remove fallback scanning, preserve disjoint bus intervals per segment, prevent single-base ECAM widening"
+
+[[patches]]
+order = 7
+name = "0007-private-runtime.patch"
+status = "verified"
+sha256 = "5df6b04a070ef66ab807fa946d95dcb858d2e417006fdcbf9da73a365298f8cd"
+targets = ["UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
+summary = "Replace ResetSystemLib and PcatRealTimeClockRuntimeDxe with SideKernelPkg private reset, clock, and emulated NV variables"
+
+[[patches]]
+order = 8
+name = "0008-remove-shared-platform-io.patch"
+status = "verified"
+sha256 = "ce9fd3d0594796cde6f61d95233343c46d767e697f02078e058f81a51dd1d7c6"
+targets = ["UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
+summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 34-module runtime-complete closure with MmioOnlyCpuIo2Dxe, HiiDatabaseDxe, EnglishDxe, and BDSFV in FD"
+
+[[artifacts]]
+path = "SideKernelPayload.dsc.in"
+kind = "dsc_template"
+sha256 = "65e59a664982163e8af00cb1302a41e15ea77b6358f42e0b54102dd8a54b8a90"
+
+[[artifacts]]
+path = "SideKernelPkg/Include/Guid/SideKernelClock.h"
+kind = "edk2_header"
+sha256 = "56d6d90727e6b85d2a78d8a0d7103d2a72be5f1a71dbbb45265b7cec140312f1"
+
+[[artifacts]]
+path = "SideKernelPkg/Include/IndustryStandard/SideKernelClockAbi.h"
+kind = "edk2_header"
+sha256 = "e0e89a3c1368ebf6a2017e0bed8196b2b77625446971d8539840f1028b473a9c"
+
+[[artifacts]]
+path = "SideKernelPkg/Include/IndustryStandard/SideKernelResetAbi.h"
+kind = "edk2_header"
+sha256 = "8a5277203d658bd836fa2e8e5e11a49334d8da1a334aeb01d02f82ac8144d772"
+
+[[artifacts]]
+path = "SideKernelPkg/Include/Library/WorkspaceSelectionLib.h"
+kind = "edk2_header"
+sha256 = "8bc5cdf2e1087b548c3764c7bcd4c5dccad49acb07b808be09c95aca9f85268b"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.c"
+kind = "edk2_source"
+sha256 = "fe6297da612bce9d6714910ac0d724f2d856887756f7c6cbbbd309118c009b67"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf"
+kind = "edk2_module_inf"
+sha256 = "37d0ddcf92d13514077411fe36040ec644b82fb01d8b5aee99d262fe2fa2a364"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.c"
+kind = "edk2_source"
+sha256 = "c25b8b55487fd39ed39996c11dc7f70808dc306575510543424c26f145e7cea6"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf"
+kind = "edk2_module_inf"
+sha256 = "6740e450fc366c847f26d7beeba3f4c960fcacaa8faa0ad1b31e0b9bff51a5f2"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.c"
+kind = "edk2_source"
+sha256 = "d684411798a8546485ce897d4f492c60b56ca6a4cc3d754caff025fbbebfb981"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf"
+kind = "edk2_module_inf"
+sha256 = "f94256f7c3eab06a975122904cb50176a28acb2def80074d5d6847e03aa6deee"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.c"
+kind = "edk2_source"
+sha256 = "7b7f0be7cd532c1fb9c24505857099e5fc243fba88f920610751eea43ed7efde"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf"
+kind = "edk2_module_inf"
+sha256 = "49e074e0db0c29eca0c63249e4a601ab644b9fb4b4b239bdd3f40168f84a1c2e"
+
+[[artifacts]]
+path = "SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.c"
+kind = "edk2_source"
+sha256 = "07feae0a41897de2a23ff2ce450f74943e5b9203cbcf58f6848e86d759e96192"
+
+[[artifacts]]
+path = "SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.inf"
+kind = "edk2_module_inf"
+sha256 = "114877c548e77e3ff29f9cbf6ec3630def334779a64637aae61bc8d4b0d048b0"
+
+[[artifacts]]
+path = "SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.c"
+kind = "edk2_source"
+sha256 = "5f7042bbcd6515f4aadd3076e1019a9559a6d6b457bbedc7feaf3a8754754b32"
+
+[[artifacts]]
+path = "SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf"
+kind = "edk2_module_inf"
+sha256 = "aafdfda2e9d75cc819e742c432b64fec7c4ffdf54a4fee7cbb6011573922a96c"
+
+[[artifacts]]
+path = "SideKernelPkg/SideKernelPkg.dec"
+kind = "edk2_package_dec"
+sha256 = "9bf2cfef35cf8d7402546e0e8b4bab9498cfc083af3755d88ac6abe50b4a118f"
+
+[[artifacts]]
+path = "SideKernelPkg/Test/Makefile"
+kind = "unit_test"
+sha256 = "2c526e83d4ed7dda315ef043d43dacca965f03f16fb7322deb7d7bdfd392ec78"
+
+[[artifacts]]
+path = "SideKernelPkg/Test/test_abi.c"
+kind = "edk2_source"
+sha256 = "c44cc62e1105781f63b7264f35d14a0bd4ee10b6eae948c56e32d7d4479a98c1"
+
+[[artifacts]]
+path = "SideKernelPkg/Test/test_clock_runtime.c"
+kind = "edk2_source"
+sha256 = "5bb97080f640a869b7abab9abe183115ee696f56b83f275a333d26be274868a0"
+
+[[artifacts]]
+path = "SideKernelPkg/Test/test_reset_lib.c"
+kind = "edk2_source"
+sha256 = "9eb5429c10bc268cf61233ac453a92a1a8526db70088b29aefca553f9f27a092"
+
+[[artifacts]]
+path = "SideKernelPkg/Test/test_workspace_parity.c"
+kind = "edk2_source"
+sha256 = "bf74b50b66e3708619fadf48af01b03150cd4dd234dea234d7b09d36e1b2c715"
+
+[[artifacts]]
+path = "patches/0001-fixed-address-elf.patch"
+kind = "edk2_patch"
+sha256 = "c7086ed01359358fd68b050c919ff4536a3da8c3c85ec1e0f9139efc7c84688f"
+
+[[artifacts]]
+path = "patches/0002-hob-workspace.patch"
+kind = "edk2_patch"
+sha256 = "1ea32c76d36574eba9671bcf33a902e1dc3850e1adefb4a786fa00a0bdf5726f"
+
+[[artifacts]]
+path = "patches/0003-remove-legacy-pic.patch"
+kind = "edk2_patch"
+sha256 = "be43c1eac9f0035053451b3b6a6c6c8670fb1b1f77b8a4e1cd20c29a3b70f579"
+
+[[artifacts]]
+path = "patches/0004-scoped-mp-init.patch"
+kind = "edk2_patch"
+sha256 = "6af8ae0edd769fa77e9598c13dd9fe231f1934f48f37a77a0b956a34e73ad670"
+
+[[artifacts]]
+path = "patches/0005-local-timers.patch"
+kind = "edk2_patch"
+sha256 = "69453996dd353f6e88ab49a513ed8035964883b09757054f105f64b691104072"
+
+[[artifacts]]
+path = "patches/0006-scoped-pci.patch"
+kind = "edk2_patch"
+sha256 = "61f7ce308a44c8768f5ec3fc0df240d0ffb37f7b5de2dfb86ccde651e3b101ba"
+
+[[artifacts]]
+path = "patches/0007-private-runtime.patch"
+kind = "edk2_patch"
+sha256 = "5df6b04a070ef66ab807fa946d95dcb858d2e417006fdcbf9da73a365298f8cd"
+
+[[artifacts]]
+path = "patches/0008-remove-shared-platform-io.patch"
+kind = "edk2_patch"
+sha256 = "ce9fd3d0594796cde6f61d95233343c46d767e697f02078e058f81a51dd1d7c6"
+
+[[artifacts]]
+path = "policy/libraries.toml"
+kind = "policy"
+sha256 = "7af4db869100086beef872cb0c5c20b20090cae71f1da82febf8efa8aa513314"
+
+[[artifacts]]
+path = "policy/modules.toml"
+kind = "policy"
+sha256 = "28d64a22d5dc840974ca2cefb309480dfa85626124eae66291c5d68569fdd125"

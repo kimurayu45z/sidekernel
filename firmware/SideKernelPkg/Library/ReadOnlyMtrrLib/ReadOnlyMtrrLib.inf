@@ -1,0 +1,31 @@
+## @file
+#  SideKernel Read-Only / No-Write MtrrLib implementation.
+#
+#  In a zero-hypervisor partitioned system, CPU MTRRs (0x200..0x2FF) are
+#  architecturally required to remain identical across all logical processors
+#  (Intel SDM Vol. 3A 12.11.8). Mutating MTRRs from a secondary partition while
+#  the host Linux kernel runs causes cache-coherency hazards and machine checks.
+#  This library reports IsMtrrSupported() == FALSE and performs zero WRMSR or
+#  WBINVD operations, allowing CpuDxe to manage memory attributes strictly via
+#  partition-private page tables and PAT.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010006
+  BASE_NAME                      = ReadOnlyMtrrLib
+  FILE_GUID                      = 4D7B21A8-93E5-4C1D-8B62-0A5E91C47F12
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = MtrrLib
+
+[Sources]
+  ReadOnlyMtrrLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  UefiCpuPkg/UefiCpuPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
