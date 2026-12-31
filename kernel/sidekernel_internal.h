@@ -15,35 +15,9 @@
 #include <linux/pci.h>
 #include <linux/types.h>
 
+#include <linux/sidekernel_stage.h>
+
 #include "sidekernel_state.h"
-
-/*
- * Binary header placed at offset 0 of the sealed read-only memfd / file passed via `SK_STAGE`.
- * Followed immediately by `blob_count` records of `struct sk_stage_blob_desc` and raw bytes.
- */
-#define SK_STAGE_FILE_MAGIC   0x4754534BU /* "KSTG" */
-#define SK_STAGE_FILE_VERSION 1U
-#define SK_MAX_STAGE_BLOBS    32U
-#define SK_MAX_STAGE_BLOB_LEN (256ULL * 1024ULL * 1024ULL)
-
-struct sk_stage_blob_desc {
-	__u64 phys_addr;
-	__u64 file_offset;
-	__u64 byte_len;
-	__u32 flags;
-	__u32 reserved;
-};
-
-#define SK_STAGE_BLOB_FLAG_ZERO_FILL (1U << 0)
-
-struct sk_stage_file_header {
-	__u32 magic;
-	__u32 version;
-	__u32 blob_count;
-	__u32 reserved;
-	struct sk_staged_manifest manifest;
-	struct sk_stage_blob_desc blobs[SK_MAX_STAGE_BLOBS];
-};
 
 /*
  * Parameter block written at offset `SK_TRAMP_PARAMS_OFF` inside the leased `< 0xA0000`

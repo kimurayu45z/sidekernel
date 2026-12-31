@@ -260,13 +260,21 @@ static int sk_read_validated_stage_header(
 	if (hdr->magic != SK_STAGE_FILE_MAGIC ||
 	    hdr->version != SK_STAGE_FILE_VERSION ||
 	    hdr->reserved != 0 ||
-	    hdr->blob_count > SK_MAX_STAGE_BLOBS)
+	    hdr->blob_count > SK_MAX_STAGE_BLOBS ||
+	    hdr->manifest.reserved != 0 ||
+	    hdr->manifest.range_count > SK_STAGE_MAX_RANGES)
 		return -EINVAL;
+
+	for (i = 0; i < hdr->manifest.range_count; i++) {
+		if (hdr->manifest.ranges[i].reserved != 0)
+			return -EINVAL;
+	}
 
 	for (i = 0; i < hdr->blob_count; i++) {
 		const struct sk_stage_blob_desc *b = &hdr->blobs[i];
 
 		if (b->reserved != 0 ||
+		    (b->flags & ~SK_STAGE_BLOB_FLAGS_KNOWN) != 0 ||
 		    b->byte_len == 0 ||
 		    b->byte_len > SK_MAX_STAGE_BLOB_LEN ||
 		    !sk_range_in_session_ram(s, b->phys_addr, b->byte_len))
@@ -280,6 +288,27 @@ static int sk_read_validated_stage_header(
 		}
 	}
 	return 0;
+}
+
+static void sk_copy_stage_manifest_wire(
+	struct sk_staged_manifest *dst,
+	const struct sk_stage_manifest_wire *src)
+{
+	u32 i;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->bsp_linux_cpu = src->bsp_linux_cpu;
+	dst->bsp_apic_id = src->bsp_apic_id;
+	dst->entry_phys = src->entry_phys;
+	dst->stack_top_phys = src->stack_top_phys;
+	dst->cr3_phys = src->cr3_phys;
+	dst->hob_phys = src->hob_phys;
+	dst->range_count = src->range_count;
+	for (i = 0; i < src->range_count && i < SK_MAX_STAGED_RANGES; i++) {
+		dst->ranges[i].base = src->ranges[i].base;
+		dst->ranges[i].len = src->ranges[i].len;
+		dst->ranges[i].kind = src->ranges[i].kind;
+	}
 }
 
 /*
@@ -315,7 +344,7 @@ int sk_hw_mem_begin_stage(
 		return rc;
 	}
 
-	*manifest_out = hdr->manifest;
+	sk_copy_stage_manifest_wire(manifest_out, &hdr->manifest);
 	hw->pending_stage_filp = filp;
 	hw->pending_stage_hdr = hdr;
 	return 0;

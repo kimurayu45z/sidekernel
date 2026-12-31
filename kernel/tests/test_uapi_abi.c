@@ -6,6 +6,7 @@
  */
 #include <stddef.h>
 #include <linux/sidekernel.h>
+#include <linux/sidekernel_stage.h>
 #include "../sidekernel_slot.h"
 
 #define A(e) _Static_assert((e), #e)
@@ -60,6 +61,43 @@ A(SK_PARK    == 0x4008d905U);
 A(SK_START   == 0x4010d906U);
 A(SK_STOP    == 0x4008d907U);
 A(SK_RELEASE == 0x4008d908U);
+
+/* KSTG v1 staging file UAPI parity (-m64, -m32, and crates/native-uapi/src/stage_file.rs) */
+A(sizeof(struct sk_stage_range_wire) == 24);
+A(_Alignof(struct sk_stage_range_wire) == 8);
+O(stage_range_wire, base, 0);
+O(stage_range_wire, len, 8);
+O(stage_range_wire, kind, 16);
+O(stage_range_wire, reserved, 20);
+
+A(sizeof(struct sk_stage_manifest_wire) == 816);
+A(_Alignof(struct sk_stage_manifest_wire) == 8);
+O(stage_manifest_wire, bsp_linux_cpu, 0);
+O(stage_manifest_wire, bsp_apic_id, 4);
+O(stage_manifest_wire, entry_phys, 8);
+O(stage_manifest_wire, stack_top_phys, 16);
+O(stage_manifest_wire, cr3_phys, 24);
+O(stage_manifest_wire, hob_phys, 32);
+O(stage_manifest_wire, range_count, 40);
+O(stage_manifest_wire, reserved, 44);
+O(stage_manifest_wire, ranges, 48);
+
+A(sizeof(struct sk_stage_blob_desc) == 32);
+A(_Alignof(struct sk_stage_blob_desc) == 8);
+O(stage_blob_desc, phys_addr, 0);
+O(stage_blob_desc, file_offset, 8);
+O(stage_blob_desc, byte_len, 16);
+O(stage_blob_desc, flags, 24);
+O(stage_blob_desc, reserved, 28);
+
+A(sizeof(struct sk_stage_file_header) == 1856);
+A(_Alignof(struct sk_stage_file_header) == 8);
+O(stage_file_header, magic, 0);
+O(stage_file_header, version, 4);
+O(stage_file_header, blob_count, 8);
+O(stage_file_header, reserved, 12);
+O(stage_file_header, manifest, 16);
+O(stage_file_header, blobs, 832);
 
 int main(void)
 {

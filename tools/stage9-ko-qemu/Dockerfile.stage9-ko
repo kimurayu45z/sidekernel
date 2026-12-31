@@ -1,0 +1,16 @@
+# Isolated Stage 9 QEMU Linux 6.12 Kernel-Module Verification Image.
+# Extends `sidekernel-kbuild:trixie` with the exact matching Debian `linux-image-amd64` kernel,
+# `qemu-system-x86`, and `busybox-static` so `kernel/sidekernel.ko` can be compiled, loaded,
+# and tested live inside a disposable `--network=none` QEMU TCG VM with ZERO host kernel risk.
+FROM sidekernel-kbuild:trixie
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    busybox-static \
+    cpio \
+    gzip \
+    linux-image-amd64 \
+    qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

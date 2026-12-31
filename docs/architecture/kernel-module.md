@@ -13,8 +13,9 @@ All state-machine transition rules, generation counters (`-ESTALE` replay protec
 | File | Responsibility |
 | --- | --- |
 | `kernel/include/uapi/linux/sidekernel.h` | Stable UAPI contract (`SK_MAGIC = 0xD9`, `SK_STATE`..`SK_RELEASE`), byte-identical to `crates/native-uapi/src/abi.rs`. |
+| `kernel/include/uapi/linux/sidekernel_stage.h` | Stable `"KSTG"` v1 staging file UAPI wire header (1856 bytes, `-m64`/`-m32`/Rust `stage_file.rs` byte parity). |
 | `kernel/sidekernel_state.h` / `sidekernel_state.c` | Pure-C two-phase commit state machine (`sk_prepare_transition` -> hardware effect -> `sk_complete_transition`). |
-| `kernel/sidekernel_internal.h` | Kernel-private session structures, `SK_STAGE` binary manifest header (`"KSTG"` v1), and 3-mode SIPI trampoline parameter ABI. |
+| `kernel/sidekernel_internal.h` | Kernel-private session structures and 4-mode SIPI trampoline parameter ABI. |
 | `kernel/sidekernel_main.c` | `/dev/sidekernel` `miscdevice`, `CAP_SYS_ADMIN` guard, global single-session cross-FD lock (`atomic_t`), per-fd mutex, read-only VMXE/APIC preflight canceling cleanly, and allocation-free fail-safe `release()` with module pinning on quarantine. |
 | `kernel/sidekernel_mem.c` | `ram_pools` duplicate/overlap parser, `region_intersects` host-RAM guard (`< 1 MiB` `do_mark_busy()` safe), single-`fget` read-only two-phase `SK_STAGE`, and WB zero-fill + `clflush_cache_range` + `mb` helper. |
 | `kernel/sidekernel_cpu.c` | Host CPU APIC discovery, non-preemptible `CR4.VMXE == 0` preflight, `remove_cpu()` / `add_cpu()` isolation, post-offline directed physical `INIT-SIPI-SIPI` dispatch, unconditional halt-before-return handshake (`x2APIC` + `xAPIC`), and CPU quarantine on timeout. |
@@ -60,14 +61,29 @@ Real Arch Linux hosts cannot hot-unplug `memory0` (`[0..128 MiB)`), yet unmodifi
 - **Control-Plane `SKCK` Cadence (`CONTROL_PLANE_POLL_INTERVAL_MS = 1`)**:
   - `sidekerneld` polls the `SKCK` UEFI/ACPI clock mailboxes at `<= 1 ms` independent of `SKRS`, preventing Windows 11 `bootx64.efi::BlTimeInitialize` `0xc0000185` timeouts.
 
-## 4. Safe Offline Verification & Future Bare-Metal Bring-Up Checklist
+## 4. Safe Offline Verification & Stage 9 Live Ring-0 QEMU Linux 6.12 Proof
 
 To verify `kernel/sidekernel.ko` with **zero host impact** (never loading modules on the development workstation):
 
 ```bash
-make -C kernel/tests test          # 54/54 userspace ASan+UBSan + 32/64-bit ABI parity
-bash tools/kbuild-docker/build-ko.sh  # Offline Debian Linux 6.12 Kbuild (-Wall -Werror + modinfo + nm)
+make -C kernel/tests test              # 54/54 userspace ASan+UBSan + 32/64-bit UAPI & KSTG ABI parity
+bash tools/kbuild-docker/build-ko.sh   # Offline Debian Linux 6.12 Kbuild (-Wall -Werror + modinfo + nm)
+bash tools/stage9-ko-qemu/run-stage9.sh # Live Ring-0 insmod + VT-d + remove_cpu/SK_START/add_cpu in disposable QEMU VM
 ```
+
+### Stage 9 Empirical Ring-0 Proof (`tools/stage9-ko-qemu/`)
+
+Inside a disposable `--network=none` Debian Linux `6.12.123+deb13-amd64` QEMU Q35 TCG VM with Intel VT-d (`intel_iommu=on iommu=pt intremap=off`), PCIe `edu` endpoint (`0000:01:00.0`, IOMMU group 3), and `memmap=256K$0x00010000 memmap=8M$0x00800000 memmap=64M$0x40000000`:
+
+1. **`dry_run=1` (7/7 PASS)**: Verified `/dev/sidekernel` mode `0600`, `SK_STATE`, cross-FD `-EBUSY` (`R26-P0-05`), writable `O_RDWR` `memfd` rejection `-EACCES` (`R26-P1-01`), `cr3_phys >= 4 GiB` rejection `-EINVAL` (`R26-P0-03`), full `CONFIGURING -> PARKED -> RUNNING -> STOPPED -> RELEASED (gen=2)` lifecycle using a Rust-encoded sealed `O_RDONLY` `"KSTG"` v1 image (`crates/native-uapi/src/stage_file.rs`), and abrupt `close(fd)` while `SK_STATE_RUNNING` automatic stop/release (`R26-P0-01`).
+2. **`dry_run=0` Live Hardware Isolation (7/7 PASS)**:
+   - Verified `R27-P2-01` / `R26-P1-03` missing `< 640 KiB` SIPI lease cancels `SK_PARK` cleanly in `SK_STATE_CONFIGURING` without false quarantine.
+   - Verified `R26-P0-02` `< 1 MiB` `memmap=256K$0x00010000` succeeds past Linux `e820.c::do_mark_busy()`, `request_mem_region` claims `"sidekernel"` in `/proc/iomem`, and leasing live host `"System RAM"` fails with `-EBUSY`.
+   - Verified `R26-P1-02` `SK_ADD_PCI` binds `0000:01:00.0` to `sidekernel-pci` (`.driver_managed_dma = true`), and `SK_PARK` claims DMA ownership (`iommu_group_claim_dma_owner`), allocates a VT-d paging domain, maps 64 MiB 1:1, and offlines physical CPUs 1 and 2 (`online: 0`).
+   - Verified **live concurrent 64-bit bare-metal execution**: `SK_START` dispatched CPU 1 through `sidekernel_trampoline.S` (`0x00010000`) into 64-bit long mode using the Rust-staged 4-level 1 GiB identity page table (`0x40050000`), writing `magic="OKS9"` and `MSR_IA32_APICBASE=0x00000000fee00800` (`EN=1, EXTD=0` xAPIC) at `0x40300100` **concurrently while Linux 6.12 Host CPU 0 stayed alive and undisturbed**.
+   - Verified `SK_STOP` fenced VT-d DMA to 0 pages, executed FLR on `0000:01:00.0`, halted and acknowledged CPUs 1 and 2 via SIPI return trampoline, and re-onlined both cores (`online: 0-2`); `SK_RELEASE` unbound `sidekernel-pci` and released `/proc/iomem`; `rmmod sidekernel` unloaded cleanly with `STAGE9_DMESG_FAULTS=0`.
+
+### Future Bare-Metal Bring-Up Checklist
 
 Before ever loading `sidekernel.ko` on a dedicated test machine:
 1. Verify BIOS VT-d / AMD-Vi is enabled and boot Linux with `intel_iommu=on iommu=pt intremap=off` (direct physical xAPIC MSI mode) plus `memmap=256K$0x00010000 memmap=8M$0x00800000` and the main high-RAM `memmap=` reservation.

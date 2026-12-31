@@ -4,6 +4,7 @@
 pub mod abi;
 pub mod lifecycle;
 pub mod mock_kernel;
+pub mod stage_file;
 
 pub use abi::{
     SK_ADD_CPU, SK_ADD_PCI, SK_ADD_RAM, SK_MAGIC, SK_PARK, SK_RAM_FLAG_ALLOW_DMA,
@@ -16,4 +17,10 @@ pub use mock_kernel::{
     FaultPoint, ResetCompletionState, ResetMailboxRecord, ResetNotificationTracker, SK_MAX_CPUS,
     SK_MAX_GROUP_MEMBERS, SK_MAX_PCI_GROUPS, SK_MAX_PCI_LEASES, SK_MAX_RAM_LEASES,
     SK_MAX_RAM_POOLS, SK_MAX_STAGED_RANGES, SimulatedKernelSession, StagedDispatchImage,
+};
+pub use stage_file::{
+    DecodedKstgFile, KstgBlob, SK_MAX_STAGE_BLOB_LEN, SK_MAX_STAGE_BLOBS, SK_STAGE_BLOB_DESC_SIZE,
+    SK_STAGE_BLOB_FLAG_ZERO_FILL, SK_STAGE_BLOB_FLAGS_KNOWN, SK_STAGE_FILE_HEADER_SIZE,
+    SK_STAGE_FILE_MAGIC, SK_STAGE_FILE_VERSION, SK_STAGE_MANIFEST_WIRE_SIZE,
+    SK_STAGE_RANGE_WIRE_SIZE, decode_kstg_file, encode_kstg_file,
 };

@@ -77,17 +77,37 @@ static void sk_cpu_local_probe_fn(void *info)
 	arg->status = 0;
 }
 
+static bool sk_find_low_sipi_page(const struct sk_session *s, phys_addr_t *phys_out)
+{
+	u32 i;
+
+	for (i = 0; i < s->ram_count; i++) {
+		if (s->leased_ram[i].kind == SK_RAM_KIND_LOW_CONVENTIONAL &&
+		    s->leased_ram[i].base >= 0x1000ULL &&
+		    s->leased_ram[i].base + PAGE_SIZE <= 0xA0000ULL) {
+			*phys_out = (phys_addr_t)s->leased_ram[i].base;
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
- * R26-P1-03: Pure read-only preflight pass verifying `CR4.VMXE == 0` and snapshotting
- * `MSR_IA32_APICBASE` on every leased CPU BEFORE mutating IOMMU or calling `remove_cpu()`.
+ * R26-P1-03 / R27-P2-01: Pure read-only preflight pass verifying `< 0xA0000` SIPI page
+ * lease presence, `CR4.VMXE == 0`, and snapshotting `MSR_IA32_APICBASE` on every leased CPU
+ * BEFORE mutating IOMMU or calling `remove_cpu()`.
  * Failure here cancels the transition cleanly without falsely quarantining online host CPUs.
  */
 int sk_hw_cpu_preflight_all(struct sk_hw_session *hw)
 {
+	phys_addr_t sipi_phys = 0;
 	u32 i;
 
 	if (hw->dry_run)
 		return 0;
+
+	if (!sk_find_low_sipi_page(&hw->sm, &sipi_phys))
+		return -EINVAL;
 
 	for (i = 0; i < hw->cpu_state_count; i++) {
 		struct sk_hw_cpu_state *st = &hw->cpu_states[i];
@@ -175,21 +195,6 @@ static int sk_send_directed_init_sipi(u32 target_apic_id, u8 sipi_vector)
 		iounmap(lapic);
 	}
 	return 0;
-}
-
-static bool sk_find_low_sipi_page(const struct sk_session *s, phys_addr_t *phys_out)
-{
-	u32 i;
-
-	for (i = 0; i < s->ram_count; i++) {
-		if (s->leased_ram[i].kind == SK_RAM_KIND_LOW_CONVENTIONAL &&
-		    s->leased_ram[i].base >= 0x1000ULL &&
-		    s->leased_ram[i].base + PAGE_SIZE <= 0xA0000ULL) {
-			*phys_out = (phys_addr_t)s->leased_ram[i].base;
-			return true;
-		}
-	}
-	return false;
 }
 
 static int sk_run_trampoline_on_cpu(
