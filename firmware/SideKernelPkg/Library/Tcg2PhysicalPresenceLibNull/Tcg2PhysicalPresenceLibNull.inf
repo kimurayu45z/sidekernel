@@ -1,0 +1,21 @@
+## @file
+#  Fail-closed non-interactive Tcg2PhysicalPresenceLib for SideKernelPkg.
+#
+#  SideKernel executes unattended without legacy BIOS setup menus or interactive
+#  TPM physical-presence console prompts.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tcg2PhysicalPresenceLibNull
+  FILE_GUID                      = 534B5050-5281-4F4C-91C8-D5D54F8B3B31
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = Tcg2PhysicalPresenceLib|DXE_DRIVER DXE_RUNTIME_DRIVER UEFI_APPLICATION UEFI_DRIVER
+
+[Sources]
+  Tcg2PhysicalPresenceLibNull.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SecurityPkg/SecurityPkg.dec

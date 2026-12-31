@@ -58,8 +58,8 @@ summary = "Select LocalApicTimerDxe and CPU-based timer libraries; exclude HPET,
 order = 6
 name = "0006-scoped-pci.patch"
 status = "verified"
-sha256 = "4e7b99883866f71cb6e474f87cf9d41f8ed7795f86db8a15be1f89b0aee63b25"
-targets = ["MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c", "UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c", "UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c", "UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c", "UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c", "UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c"]
+sha256 = "6149b61ac0db7d9cef0dfc3d9510501503f5a7e3f0c470b95117eefe73a74eb8"
+targets = ["MdePkg/Library/PciSegmentLibSegmentInfo/BasePciSegmentLib.c", "MdePkg/Library/PciSegmentLibSegmentInfo/DxeRuntimePciSegmentLib.c", "MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c", "MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.h", "UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c", "UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c", "UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c", "UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c", "UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c"]
 summary = "Remove fallback scanning, preserve disjoint bus intervals per segment, prevent single-base ECAM widening"
 
 [[patches]]
@@ -74,9 +74,9 @@ summary = "Replace ResetSystemLib and PcatRealTimeClockRuntimeDxe with SideKerne
 order = 8
 name = "0008-remove-shared-platform-io.patch"
 status = "verified"
-sha256 = "77d42d6dadc006a94283e29c546650accf3e1760154607927c6d6bf4481bc51c"
-targets = ["UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
-summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 35-module runtime-complete closure with MmioOnlyCpuIo2Dxe, CapsuleRuntimeDxe, HiiDatabaseDxe, EnglishDxe, and BDSFV in FD"
+sha256 = "baafa0659d80d19a5ba1dfefbb25030909f49c6ad5086236140bffaa50419670"
+targets = ["CryptoPkg/Library/OpensslLib/OpensslLib.inf", "UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
+summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 36-module closure with MmioOnlyCpuIo2Dxe, SMI-free Secure Boot (AuthVariableLib + DxeImageVerificationLib), and CRB-only Tcg2Dxe"
 
 [[artifacts]]
 path = "SideKernelPayload.dsc.in"
@@ -132,6 +132,26 @@ sha256 = "d684411798a8546485ce897d4f492c60b56ca6a4cc3d754caff025fbbebfb981"
 path = "SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf"
 kind = "edk2_module_inf"
 sha256 = "f94256f7c3eab06a975122904cb50176a28acb2def80074d5d6847e03aa6deee"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/Tcg2PhysicalPresenceLibNull/Tcg2PhysicalPresenceLibNull.c"
+kind = "edk2_source"
+sha256 = "d64330f85e5998442053b364d4a9e50dc1efd821cd68ea69197a5704bb5e4dbc"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/Tcg2PhysicalPresenceLibNull/Tcg2PhysicalPresenceLibNull.inf"
+kind = "edk2_module_inf"
+sha256 = "3b61bba502ca7741e24143609a27f609581e786642f3c189a67ce2ae1a46ca28"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/Tpm2StartupLib/Tpm2StartupLib.c"
+kind = "edk2_source"
+sha256 = "aefa61e89620830e8c2d8179b19f1f6081fa4363a30e231657ad40244e1b32b8"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/Tpm2StartupLib/Tpm2StartupLib.inf"
+kind = "edk2_module_inf"
+sha256 = "13593e89908cc5b8163fa16b004b511180f43e93260a19c35bb8c7641ee44832"
 
 [[artifacts]]
 path = "SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.c"
@@ -221,7 +241,7 @@ sha256 = "f2c6426fc979a82af8ddc96f961ffd585402434859e957c716e622b3ebe2e723"
 [[artifacts]]
 path = "patches/0006-scoped-pci.patch"
 kind = "edk2_patch"
-sha256 = "4e7b99883866f71cb6e474f87cf9d41f8ed7795f86db8a15be1f89b0aee63b25"
+sha256 = "6149b61ac0db7d9cef0dfc3d9510501503f5a7e3f0c470b95117eefe73a74eb8"
 
 [[artifacts]]
 path = "patches/0007-private-runtime.patch"
@@ -231,7 +251,7 @@ sha256 = "5df6b04a070ef66ab807fa946d95dcb858d2e417006fdcbf9da73a365298f8cd"
 [[artifacts]]
 path = "patches/0008-remove-shared-platform-io.patch"
 kind = "edk2_patch"
-sha256 = "77d42d6dadc006a94283e29c546650accf3e1760154607927c6d6bf4481bc51c"
+sha256 = "baafa0659d80d19a5ba1dfefbb25030909f49c6ad5086236140bffaa50419670"
 
 [[artifacts]]
 path = "policy/libraries.toml"
@@ -241,4 +261,4 @@ sha256 = "7af4db869100086beef872cb0c5c20b20090cae71f1da82febf8efa8aa513314"
 [[artifacts]]
 path = "policy/modules.toml"
 kind = "policy"
-sha256 = "c0c53e34e4c98a3ffb63ace1e862f8f055440df1a668dd57b47681ef8812a49f"
+sha256 = "00336ab4397543a7be6d7d490d56fe0ca68a33ff2ff1bf64fa5acc3edf7ca9bc"

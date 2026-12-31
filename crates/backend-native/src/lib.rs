@@ -9,6 +9,8 @@
 //! Live `ExecutionBackend::start()` stays guarded by `NATIVE_UNIMPLEMENTED` until
 //! the Linux host module and patched EDK II `UefiPayloadPkg` are built and audited.
 
+pub mod control_plane;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -573,6 +575,44 @@ fn stage_partition_artifacts_inner(
                 )));
             }
         }
+        match pm.reset_mailbox_phys {
+            Some(reset_phys) => {
+                let dec_rst = decoded_hobs.reset_hob.ok_or_else(|| {
+                    CoreError::InvalidConfig(String::from(
+                        "decoded HOB list missing SKRH reset mailbox HOB",
+                    ))
+                })?;
+                if dec_rst.version != 1
+                    || dec_rst.epoch != pm.epoch
+                    || dec_rst.mailbox_phys != reset_phys
+                {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "decoded SKRH reset HOB disagrees with PartitionPlan::private_memory",
+                    )));
+                }
+                if !decoded_hobs.verify_efi_memory_coverage(
+                    reset_phys,
+                    4096,
+                    EFI_RUNTIME_SERVICES_DATA,
+                    true,
+                ) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "SKRS reset mailbox page {reset_phys:#x} lacks EfiRuntimeServicesData|EFI_MEMORY_RUNTIME coverage"
+                    )));
+                }
+            }
+            None => {
+                if decoded_hobs.reset_hob.is_some() {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "decoded HOB list contains unexpected SKRH reset mailbox HOB",
+                    )));
+                }
+            }
+        }
+    } else if decoded_hobs.clock_hob.is_some() || decoded_hobs.reset_hob.is_some() {
+        return Err(CoreError::InvalidConfig(String::from(
+            "decoded HOB list contains private SKCL/SKRH HOB without PartitionPlan::private_memory",
+        )));
     }
 
     let bsp_cpu = plan

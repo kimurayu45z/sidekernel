@@ -1,22 +1,712 @@
-diff --git a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
-index c6cc32d..fce66a8 100644
---- a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
-+++ b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
-@@ -37,8 +37,13 @@ PciSegmentLibGetEcamAddress (
-   IN UINTN                   Count
+diff --git a/MdePkg/Library/PciSegmentLibSegmentInfo/BasePciSegmentLib.c b/MdePkg/Library/PciSegmentLibSegmentInfo/BasePciSegmentLib.c
+index deab86a..6fca100 100644
+--- a/MdePkg/Library/PciSegmentLibSegmentInfo/BasePciSegmentLib.c
++++ b/MdePkg/Library/PciSegmentLibSegmentInfo/BasePciSegmentLib.c
+@@ -50,15 +50,14 @@ PciSegmentRegisterForRuntimeAccess (
+   IN UINTN  Address
    )
  {
-+  // SideKernel Patch 0006: Match BOTH SegmentNumber AND exact [StartBusNumber..EndBusNumber]
-+  // interval so disjoint bus intervals on the same segment never access unowned host buses.
+-  //
+-  // Use PciSegmentLibGetEcamAddress() to validate the Address.
+-  //
+-  DEBUG_CODE (
+-    UINTN                        Count;
+-    PCI_SEGMENT_INFO             *SegmentInfo;
++  UINTN             Count;
++  PCI_SEGMENT_INFO  *SegmentInfo;
++  UINTN             EcamAddress;
++
++  SegmentInfo = GetPciSegmentInfo (&Count);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return RETURN_UNSUPPORTED;
++  }
+ 
+-    SegmentInfo = GetPciSegmentInfo (&Count);
+-    PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count);
+-    );
+   return RETURN_SUCCESS;
+ }
+diff --git a/MdePkg/Library/PciSegmentLibSegmentInfo/DxeRuntimePciSegmentLib.c b/MdePkg/Library/PciSegmentLibSegmentInfo/DxeRuntimePciSegmentLib.c
+index a6860b4..8cd68d9 100644
+--- a/MdePkg/Library/PciSegmentLibSegmentInfo/DxeRuntimePciSegmentLib.c
++++ b/MdePkg/Library/PciSegmentLibSegmentInfo/DxeRuntimePciSegmentLib.c
+@@ -188,7 +188,7 @@ PciSegmentRegisterForRuntimeAccess (
+   VOID                             *NewTable;
+   UINTN                            Count;
+   PCI_SEGMENT_INFO                 *SegmentInfo;
+-  UINT64                           EcamAddress;
++  UINTN                            EcamAddress;
+ 
+   //
+   // Convert Address to a ECAM address at the beginning of the PCI Configuration
+@@ -196,7 +196,9 @@ PciSegmentRegisterForRuntimeAccess (
+   //
+   Address    &= ~(UINTN)EFI_PAGE_MASK;
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  EcamAddress = PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return RETURN_UNSUPPORTED;
++  }
+ 
+   //
+   // Return an error if this function is called after ExitBootServices().
+diff --git a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
+index c6cc32d..50a7c87 100644
+--- a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
++++ b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c
+@@ -30,15 +30,34 @@ typedef struct {
+ 
+   @retval ECAM address.
+ **/
+-UINTN
+-PciSegmentLibGetEcamAddress (
+-  IN UINT64                  Address,
+-  IN CONST PCI_SEGMENT_INFO  *SegmentInfo,
+-  IN UINTN                   Count
++BOOLEAN
++PciSegmentLibTryGetEcamAddress (
++  IN  UINT64                  Address,
++  IN  CONST PCI_SEGMENT_INFO  *SegmentInfo,
++  IN  UINTN                   Count,
++  OUT UINTN                   *EcamAddress
+   )
+ {
++  CONST PCI_SEGMENT_LIB_ADDRESS_STRUCTURE  *AddrStruct;
++  UINT64                                   PhysAddress;
++
++  if ((SegmentInfo == NULL) || (Count == 0) || (EcamAddress == NULL)) {
++    return FALSE;
++  }
++
++  AddrStruct = (CONST PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address;
++  if ((AddrStruct->Reserved1 != 0) || (AddrStruct->Reserved2 != 0)) {
++    return FALSE;
++  }
++
++  // SideKernel Patch 0006 (R21-P1-01): Match BOTH SegmentNumber AND exact [StartBusNumber..EndBusNumber]
++  // interval so unowned host buses never perform OOB SegmentInfo reads or ECAM MMIO (even with BaseDebugLibNull).
    while (Count != 0) {
 -    if (SegmentInfo->SegmentNumber == ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Segment) {
-+    if ((SegmentInfo->SegmentNumber == ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Segment) &&
-+        (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus >= SegmentInfo->StartBusNumber) &&
-+        (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus <= SegmentInfo->EndBusNumber))
++    if ((SegmentInfo->SegmentNumber == AddrStruct->Segment) &&
++        (SegmentInfo->BaseAddress != 0) &&
++        (AddrStruct->Bus >= SegmentInfo->StartBusNumber) &&
++        (AddrStruct->Bus <= SegmentInfo->EndBusNumber))
 +    {
        break;
      }
  
+@@ -46,26 +65,23 @@ PciSegmentLibGetEcamAddress (
+     Count--;
+   }
+ 
+-  ASSERT (Count != 0);
+-  ASSERT (
+-    (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Reserved1 == 0) &&
+-    (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Reserved2 == 0)
+-    );
+-  ASSERT (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus >= SegmentInfo->StartBusNumber);
+-  ASSERT (((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus <= SegmentInfo->EndBusNumber);
+-
+-  Address = SegmentInfo->BaseAddress + PCI_ECAM_ADDRESS (
+-                                         ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Bus,
+-                                         ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Device,
+-                                         ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Function,
+-                                         ((PCI_SEGMENT_LIB_ADDRESS_STRUCTURE *)&Address)->Register
+-                                         );
+-
+-  if (sizeof (UINTN) == sizeof (UINT32)) {
+-    ASSERT (Address < BASE_4GB);
++  if (Count == 0) {
++    return FALSE;
+   }
+ 
+-  return PciSegmentLibVirtualAddress ((UINTN)Address);
++  PhysAddress = SegmentInfo->BaseAddress + PCI_ECAM_ADDRESS (
++                                             AddrStruct->Bus,
++                                             AddrStruct->Device,
++                                             AddrStruct->Function,
++                                             AddrStruct->Register
++                                             );
++
++  if ((sizeof (UINTN) == sizeof (UINT32)) && (PhysAddress >= BASE_4GB)) {
++    return FALSE;
++  }
++
++  *EcamAddress = PciSegmentLibVirtualAddress ((UINTN)PhysAddress);
++  return TRUE;
+ }
+ 
+ /**
+@@ -90,8 +106,14 @@ PciSegmentRead8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioRead8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count));
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT8;
++  }
++
++  return MmioRead8 (EcamAddress);
+ }
+ 
+ /**
+@@ -118,8 +140,14 @@ PciSegmentWrite8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioWrite8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), Value);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return Value;
++  }
++
++  return MmioWrite8 (EcamAddress, Value);
+ }
+ 
+ /**
+@@ -149,8 +177,14 @@ PciSegmentOr8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioOr8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT8;
++  }
++
++  return MmioOr8 (EcamAddress, OrData);
+ }
+ 
+ /**
+@@ -179,8 +213,14 @@ PciSegmentAnd8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioAnd8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), AndData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return AndData;
++  }
++
++  return MmioAnd8 (EcamAddress, AndData);
+ }
+ 
+ /**
+@@ -214,8 +254,14 @@ PciSegmentAndThenOr8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioAndThenOr8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), AndData, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return (UINT8)(AndData | OrData);
++  }
++
++  return MmioAndThenOr8 (EcamAddress, AndData, OrData);
+ }
+ 
+ /**
+@@ -250,8 +296,14 @@ PciSegmentBitFieldRead8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldRead8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return ((StartBit <= EndBit) && (EndBit <= 7)) ? BitFieldRead8 (MAX_UINT8, StartBit, EndBit) : 0;
++  }
++
++  return MmioBitFieldRead8 (EcamAddress, StartBit, EndBit);
+ }
+ 
+ /**
+@@ -290,8 +342,14 @@ PciSegmentBitFieldWrite8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldWrite8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, Value);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT8;
++  }
++
++  return MmioBitFieldWrite8 (EcamAddress, StartBit, EndBit, Value);
+ }
+ 
+ /**
+@@ -333,8 +391,14 @@ PciSegmentBitFieldOr8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldOr8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT8;
++  }
++
++  return MmioBitFieldOr8 (EcamAddress, StartBit, EndBit, OrData);
+ }
+ 
+ /**
+@@ -376,8 +440,14 @@ PciSegmentBitFieldAnd8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldAnd8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, AndData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT8;
++  }
++
++  return MmioBitFieldAnd8 (EcamAddress, StartBit, EndBit, AndData);
+ }
+ 
+ /**
+@@ -423,8 +493,14 @@ PciSegmentBitFieldAndThenOr8 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldAndThenOr8 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, AndData, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT8;
++  }
++
++  return MmioBitFieldAndThenOr8 (EcamAddress, StartBit, EndBit, AndData, OrData);
+ }
+ 
+ /**
+@@ -450,8 +526,14 @@ PciSegmentRead16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioRead16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count));
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT16;
++  }
++
++  return MmioRead16 (EcamAddress);
+ }
+ 
+ /**
+@@ -479,8 +561,14 @@ PciSegmentWrite16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioWrite16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), Value);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return Value;
++  }
++
++  return MmioWrite16 (EcamAddress, Value);
+ }
+ 
+ /**
+@@ -513,8 +601,14 @@ PciSegmentOr16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioOr16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT16;
++  }
++
++  return MmioOr16 (EcamAddress, OrData);
+ }
+ 
+ /**
+@@ -545,8 +639,14 @@ PciSegmentAnd16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioAnd16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), AndData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return AndData;
++  }
++
++  return MmioAnd16 (EcamAddress, AndData);
+ }
+ 
+ /**
+@@ -581,8 +681,14 @@ PciSegmentAndThenOr16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioAndThenOr16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), AndData, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return (UINT16)(AndData | OrData);
++  }
++
++  return MmioAndThenOr16 (EcamAddress, AndData, OrData);
+ }
+ 
+ /**
+@@ -618,8 +724,14 @@ PciSegmentBitFieldRead16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldRead16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return ((StartBit <= EndBit) && (EndBit <= 15)) ? BitFieldRead16 (MAX_UINT16, StartBit, EndBit) : 0;
++  }
++
++  return MmioBitFieldRead16 (EcamAddress, StartBit, EndBit);
+ }
+ 
+ /**
+@@ -659,8 +771,14 @@ PciSegmentBitFieldWrite16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldWrite16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, Value);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT16;
++  }
++
++  return MmioBitFieldWrite16 (EcamAddress, StartBit, EndBit, Value);
+ }
+ 
+ /**
+@@ -703,8 +821,14 @@ PciSegmentBitFieldOr16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldOr16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT16;
++  }
++
++  return MmioBitFieldOr16 (EcamAddress, StartBit, EndBit, OrData);
+ }
+ 
+ /**
+@@ -747,8 +871,14 @@ PciSegmentBitFieldAnd16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldAnd16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, AndData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT16;
++  }
++
++  return MmioBitFieldAnd16 (EcamAddress, StartBit, EndBit, AndData);
+ }
+ 
+ /**
+@@ -795,8 +925,14 @@ PciSegmentBitFieldAndThenOr16 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldAndThenOr16 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, AndData, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT16;
++  }
++
++  return MmioBitFieldAndThenOr16 (EcamAddress, StartBit, EndBit, AndData, OrData);
+ }
+ 
+ /**
+@@ -822,8 +958,14 @@ PciSegmentRead32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioRead32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count));
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT32;
++  }
++
++  return MmioRead32 (EcamAddress);
+ }
+ 
+ /**
+@@ -851,8 +993,14 @@ PciSegmentWrite32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioWrite32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), Value);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return Value;
++  }
++
++  return MmioWrite32 (EcamAddress, Value);
+ }
+ 
+ /**
+@@ -883,8 +1031,14 @@ PciSegmentOr32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioOr32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT32;
++  }
++
++  return MmioOr32 (EcamAddress, OrData);
+ }
+ 
+ /**
+@@ -915,8 +1069,14 @@ PciSegmentAnd32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioAnd32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), AndData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return AndData;
++  }
++
++  return MmioAnd32 (EcamAddress, AndData);
+ }
+ 
+ /**
+@@ -951,8 +1111,14 @@ PciSegmentAndThenOr32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioAndThenOr32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), AndData, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return (AndData | OrData);
++  }
++
++  return MmioAndThenOr32 (EcamAddress, AndData, OrData);
+ }
+ 
+ /**
+@@ -988,8 +1154,14 @@ PciSegmentBitFieldRead32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldRead32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return ((StartBit <= EndBit) && (EndBit <= 31)) ? BitFieldRead32 (MAX_UINT32, StartBit, EndBit) : 0;
++  }
++
++  return MmioBitFieldRead32 (EcamAddress, StartBit, EndBit);
+ }
+ 
+ /**
+@@ -1029,8 +1201,14 @@ PciSegmentBitFieldWrite32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldWrite32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, Value);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT32;
++  }
++
++  return MmioBitFieldWrite32 (EcamAddress, StartBit, EndBit, Value);
+ }
+ 
+ /**
+@@ -1072,8 +1250,14 @@ PciSegmentBitFieldOr32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldOr32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT32;
++  }
++
++  return MmioBitFieldOr32 (EcamAddress, StartBit, EndBit, OrData);
+ }
+ 
+ /**
+@@ -1115,8 +1299,14 @@ PciSegmentBitFieldAnd32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldAnd32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, AndData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT32;
++  }
++
++  return MmioBitFieldAnd32 (EcamAddress, StartBit, EndBit, AndData);
+ }
+ 
+ /**
+@@ -1163,8 +1353,14 @@ PciSegmentBitFieldAndThenOr32 (
+   UINTN             Count;
+   PCI_SEGMENT_INFO  *SegmentInfo;
+ 
++  UINTN  EcamAddress;
++
+   SegmentInfo = GetPciSegmentInfo (&Count);
+-  return MmioBitFieldAndThenOr32 (PciSegmentLibGetEcamAddress (Address, SegmentInfo, Count), StartBit, EndBit, AndData, OrData);
++  if (!PciSegmentLibTryGetEcamAddress (Address, SegmentInfo, Count, &EcamAddress)) {
++    return MAX_UINT32;
++  }
++
++  return MmioBitFieldAndThenOr32 (EcamAddress, StartBit, EndBit, AndData, OrData);
+ }
+ 
+ /**
+@@ -1205,14 +1401,24 @@ PciSegmentReadBuffer (
+ 
+   ASSERT (((StartAddress & 0xFFF) + Size) <= 0x1000);
+ 
+-  SegmentInfo = GetPciSegmentInfo (&Count);
+-  Address     = PciSegmentLibGetEcamAddress (StartAddress, SegmentInfo, Count);
+-
+   if (Size == 0) {
+     return 0;
+   }
+ 
+   ASSERT (Buffer != NULL);
++  if ((Buffer == NULL) || (((StartAddress & 0xFFF) + Size) > 0x1000)) {
++    return 0;
++  }
++
++  SegmentInfo = GetPciSegmentInfo (&Count);
++  if (!PciSegmentLibTryGetEcamAddress (StartAddress, SegmentInfo, Count, &Address)) {
++    UINTN  Idx;
++    for (Idx = 0; Idx < Size; Idx++) {
++      ((UINT8 *)Buffer)[Idx] = MAX_UINT8;
++    }
++
++    return Size;
++  }
+ 
+   //
+   // Save Size for return
+@@ -1308,14 +1514,19 @@ PciSegmentWriteBuffer (
+ 
+   ASSERT (((StartAddress & 0xFFF) + Size) <= 0x1000);
+ 
+-  SegmentInfo = GetPciSegmentInfo (&Count);
+-  Address     = PciSegmentLibGetEcamAddress (StartAddress, SegmentInfo, Count);
+-
+   if (Size == 0) {
+     return 0;
+   }
+ 
+   ASSERT (Buffer != NULL);
++  if ((Buffer == NULL) || (((StartAddress & 0xFFF) + Size) > 0x1000)) {
++    return 0;
++  }
++
++  SegmentInfo = GetPciSegmentInfo (&Count);
++  if (!PciSegmentLibTryGetEcamAddress (StartAddress, SegmentInfo, Count, &Address)) {
++    return Size;
++  }
+ 
+   //
+   // Save Size for return
+diff --git a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.h b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.h
+index f103bf6..0f49e3e 100644
+--- a/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.h
++++ b/MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.h
+@@ -34,18 +34,24 @@ PciSegmentLibVirtualAddress (
+   Internal function that converts PciSegmentLib format address that encodes the PCI Bus, Device,
+   Function and Register to ECAM (Enhanced Configuration Access Mechanism) address.
+ 
+-  @param Address     The address that encodes the PCI Bus, Device, Function and
+-                     Register.
+-  @param SegmentInfo An array of PCI_SEGMENT_INFO holding the segment information.
+-  @param Count       Number of segments.
++  SideKernel Patch 0006 (R21-P1-01): Fails closed without OOB SegmentInfo access or MMIO when
++  (Segment, Bus) is outside every assigned [StartBusNumber..EndBusNumber] interval or reserved
++  bits in Address are non-zero.
+ 
+-  @retval ECAM address.
++  @param  Address      The address that encodes the PCI Segment, Bus, Device, Function, and Register.
++  @param  SegmentInfo  An array of PCI_SEGMENT_INFO holding the segment information.
++  @param  Count        Number of segments.
++  @param  EcamAddress  Receives the translated virtual ECAM address on TRUE return.
++
++  @retval TRUE         Address matched an assigned (Segment, [StartBus..EndBus]) entry.
++  @retval FALSE        Address is unowned or malformed; caller must not touch MMIO.
+ **/
+-UINTN
+-PciSegmentLibGetEcamAddress (
+-  IN UINT64                  Address,
+-  IN CONST PCI_SEGMENT_INFO  *SegmentInfo,
+-  IN UINTN                   Count
++BOOLEAN
++PciSegmentLibTryGetEcamAddress (
++  IN  UINT64                  Address,
++  IN  CONST PCI_SEGMENT_INFO  *SegmentInfo,
++  IN  UINTN                   Count,
++  OUT UINTN                   *EcamAddress
+   );
+ 
+ #endif
 diff --git a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c b/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c
 index 866ca70..b428cdb 100644
 --- a/UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c

@@ -1,24 +1,23 @@
 /*
- * SideKernel Stage 3C Freestanding UEFI Linux Chainloader (`\EFI\BOOT\BOOTX64.EFI`).
+ * SideKernel Stage 3C UEFI Chainloader -> Unmodified Debian Linux vmlinuz (EFI-stub).
  *
- * Loads an unmodified Linux EFI-stub kernel (`\vmlinuz`) from the same isolated
- * PCIe Bus 1 NVMe FAT32 ESP, attaches the serial console + initrd command line
- * (`initrd=\initrd.img rdinit=/init`), and invokes `gBS->StartImage()`.
- *
- * Writes progress milestones to `0x7F20_0000` ("SK3C") so the Stage 3C harness
- * can distinguish UEFI chainload errors from Linux kernel boot progress.
+ * Loaded by SideKernelPayload.elf (`BdsDxe` -> Bus 1 NVMe GPT+FAT32 ESP -> `\EFI\BOOT\BOOTX64.EFI`).
+ * Builds a proper UEFI FilePath DevicePath (`DevPath(DeviceHandle) + \vmlinuz`) so
+ * `DxeImageVerificationLib` and `DxeTpm2MeasureBootLib` handle the image per UEFI 2.10,
+ * loads `\vmlinuz` via `BS->LoadImage`, attaches the Linux command line, and executes
+ * `BS->StartImage` so unmodified Linux runs its own EFI stub, `ExitBootServices`,
+ * `SetVirtualAddressMap`, `sidekernel-acpi`, `nvme`, `efivarfs`, and `poweroff` (`SKRS` v1).
  */
 
 #include <stdint.h>
 #include <stddef.h>
 
 #define EFIAPI __attribute__((ms_abi))
-#define EFI_SUCCESS            0ULL
-#define EFI_LOADER_DATA        2U
-#define ALLOCATE_ANY_PAGES     0U
-#define EFI_FILE_MODE_READ     0x0000000000000001ULL
-#define PAGE_SIZE_4K           4096ULL
-#define STAGE3C_STATUS_PHYS    0x7F200000ULL
+#define EFI_SUCCESS         0ULL
+#define EFI_LOAD_ERROR      (0x8000000000000000ULL | 1ULL)
+#define EFI_LOADER_DATA     2U
+
+#define STAGE3C_STATUS_PHYS 0x7F200000ULL
 
 typedef uint64_t EFI_STATUS;
 typedef void    *EFI_HANDLE;
@@ -38,26 +37,32 @@ typedef struct {
   uint32_t Reserved;
 } EFI_TABLE_HEADER;
 
-typedef EFI_STATUS (EFIAPI *EFI_ALLOCATE_PAGES)(uint32_t Type, uint32_t MemoryType, uint64_t Pages, uint64_t *Memory);
-typedef EFI_STATUS (EFIAPI *EFI_HANDLE_PROTOCOL)(EFI_HANDLE Handle, EFI_GUID *Protocol, void **Interface);
-typedef EFI_STATUS (EFIAPI *EFI_LOAD_IMAGE)(
-  uint8_t BootPolicy,
-  EFI_HANDLE ParentImageHandle,
-  void *DevicePath,
-  void *SourceBuffer,
-  uint64_t SourceSize,
-  EFI_HANDLE *ImageHandle
+typedef struct {
+  uint8_t Type;
+  uint8_t SubType;
+  uint8_t Length[2];
+} EFI_DEVICE_PATH_PROTOCOL;
+
+typedef EFI_STATUS (EFIAPI *EFI_ALLOCATE_POOL)(uint32_t PoolType, uint64_t Size, void **Buffer);
+typedef EFI_STATUS (EFIAPI *EFI_HANDLE_PROTOCOL)(
+  EFI_HANDLE Handle, EFI_GUID *Protocol, void **Interface
 );
-typedef EFI_STATUS (EFIAPI *EFI_START_IMAGE)(EFI_HANDLE ImageHandle, uint64_t *ExitDataSize, uint16_t **ExitData);
+typedef EFI_STATUS (EFIAPI *EFI_LOAD_IMAGE)(
+  uint8_t BootPolicy, EFI_HANDLE ParentImageHandle, EFI_DEVICE_PATH_PROTOCOL *DevicePath,
+  void *SourceBuffer, uint64_t SourceSize, EFI_HANDLE *ImageHandle
+);
+typedef EFI_STATUS (EFIAPI *EFI_START_IMAGE)(
+  EFI_HANDLE ImageHandle, uint64_t *ExitDataSize, uint16_t **ExitData
+);
 
 typedef struct {
   EFI_TABLE_HEADER    Hdr;
   void               *RaiseTPL;
   void               *RestoreTPL;
-  EFI_ALLOCATE_PAGES  AllocatePages;
+  void               *AllocatePages;
   void               *FreePages;
   void               *GetMemoryMap;
-  void               *AllocatePool;
+  EFI_ALLOCATE_POOL   AllocatePool;
   void               *FreePool;
   void               *CreateEvent;
   void               *SetTimer;
@@ -93,52 +98,17 @@ typedef struct {
 } EFI_SYSTEM_TABLE;
 
 typedef struct {
-  uint32_t          Revision;
-  EFI_HANDLE        ParentHandle;
-  EFI_SYSTEM_TABLE *SystemTable;
-  EFI_HANDLE        DeviceHandle;
-  void             *FilePath;
-  void             *Reserved;
-  uint32_t          LoadOptionsSize;
-  void             *LoadOptions;
-  void             *ImageBase;
-  uint64_t          ImageSize;
-  uint32_t          ImageCodeType;
-  uint32_t          ImageDataType;
-  void             *Unload;
+  uint32_t                  Revision;
+  EFI_HANDLE                ParentHandle;
+  EFI_SYSTEM_TABLE         *SystemTable;
+  EFI_HANDLE                DeviceHandle;
+  EFI_DEVICE_PATH_PROTOCOL *FilePath;
+  void                     *Reserved;
+  uint32_t                  LoadOptionsSize;
+  void                     *LoadOptions;
+  void                     *ImageBase;
+  uint64_t                  ImageSize;
 } EFI_LOADED_IMAGE_PROTOCOL;
-
-typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
-typedef EFI_STATUS (EFIAPI *EFI_FILE_OPEN)(
-  EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle,
-  uint16_t *FileName, uint64_t OpenMode, uint64_t Attributes
-);
-typedef EFI_STATUS (EFIAPI *EFI_FILE_CLOSE)(EFI_FILE_PROTOCOL *This);
-typedef EFI_STATUS (EFIAPI *EFI_FILE_READ)(EFI_FILE_PROTOCOL *This, uint64_t *BufferSize, void *Buffer);
-typedef EFI_STATUS (EFIAPI *EFI_FILE_GET_INFO)(
-  EFI_FILE_PROTOCOL *This, EFI_GUID *InformationType, uint64_t *BufferSize, void *Buffer
-);
-
-struct _EFI_FILE_PROTOCOL {
-  uint64_t          Revision;
-  EFI_FILE_OPEN     Open;
-  EFI_FILE_CLOSE    Close;
-  void             *Delete;
-  EFI_FILE_READ     Read;
-  void             *Write;
-  void             *GetPosition;
-  void             *SetPosition;
-  EFI_FILE_GET_INFO GetInfo;
-};
-
-typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
-typedef EFI_STATUS (EFIAPI *EFI_SIMPLE_FILE_SYSTEM_OPEN_VOLUME)(
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root
-);
-struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
-  uint64_t                           Revision;
-  EFI_SIMPLE_FILE_SYSTEM_OPEN_VOLUME OpenVolume;
-};
 
 typedef struct {
   uint8_t  Magic[4];   /* "SK3C" */
@@ -150,18 +120,54 @@ typedef struct {
 static EFI_GUID gLoadedImageGuid = {
   0x5B1B31A1U, 0x9562U, 0x11d2U, { 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B }
 };
-static EFI_GUID gSimpleFsGuid = {
-  0x964E5B22U, 0x6459U, 0x11d2U, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B }
-};
-static EFI_GUID gFileInfoGuid = {
-  0x09576E92U, 0x6D3FU, 0x11D2U, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B }
+static EFI_GUID gDevicePathGuid = {
+  0x09576E91U, 0x6D3FU, 0x11D2U, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B }
 };
 
-static uint16_t gKernelPath[] = u"\\vmlinuz";
+static const uint16_t gKernelPath[] = u"\\vmlinuz";
 static uint16_t gCmdline[] =
   u"vmlinuz earlycon=uart,io,0x3f8,115200n8 keep_bootcon printk.devkmsg=on "
   u"initrd=\\initrd.img rdinit=/init no_timer_check tsc_early_khz=2100000 "
   u"lpj=10000000 acpi=force reboot=efi loglevel=7";
+
+static void copy_mem(void *dst, const void *src, uint64_t len) {
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  for (uint64_t i = 0; i < len; ++i) d[i] = s[i];
+}
+
+static EFI_DEVICE_PATH_PROTOCOL *build_file_dev_path(
+  EFI_BOOT_SERVICES *BS, EFI_DEVICE_PATH_PROTOCOL *DevPath, const uint16_t *FilePath
+) {
+  uint64_t dev_len = 0;
+  EFI_DEVICE_PATH_PROTOCOL *p = DevPath;
+  while (!(p->Type == 0x7FU && p->SubType == 0xFFU)) {
+    uint16_t nlen = (uint16_t)p->Length[0] | ((uint16_t)p->Length[1] << 8);
+    if (nlen < 4U) return NULL;
+    dev_len += nlen;
+    p = (EFI_DEVICE_PATH_PROTOCOL *)((uint8_t *)p + nlen);
+  }
+  uint64_t chars = 0;
+  while (FilePath[chars] != 0) chars++;
+  uint16_t fnode_len = (uint16_t)(4U + (chars + 1U) * 2U);
+  uint64_t total = dev_len + fnode_len + 4U;
+
+  uint8_t *buf = NULL;
+  if (BS->AllocatePool(EFI_LOADER_DATA, total, (void **)&buf) != EFI_SUCCESS) return NULL;
+  copy_mem(buf, DevPath, dev_len);
+  uint8_t *fn = buf + dev_len;
+  fn[0] = 0x04U; /* MEDIA_DEVICE_PATH */
+  fn[1] = 0x04U; /* MEDIA_FILEPATH_DP */
+  fn[2] = (uint8_t)(fnode_len & 0xFFU);
+  fn[3] = (uint8_t)((fnode_len >> 8) & 0xFFU);
+  copy_mem(fn + 4, FilePath, (chars + 1U) * 2U);
+  uint8_t *end = fn + fnode_len;
+  end[0] = 0x7FU;
+  end[1] = 0xFFU;
+  end[2] = 0x04U;
+  end[3] = 0x00U;
+  return (EFI_DEVICE_PATH_PROTOCOL *)buf;
+}
 
 static void fail_halt(volatile SK_STAGE3C_STATUS *st, uint32_t stage, EFI_STATUS err) {
   st->Stage = stage;
@@ -173,6 +179,7 @@ static void fail_halt(volatile SK_STAGE3C_STATUS *st, uint32_t stage, EFI_STATUS
 }
 
 EFI_STATUS EFIAPI EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
+  EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
   volatile SK_STAGE3C_STATUS *St = (volatile SK_STAGE3C_STATUS *)(uintptr_t)STAGE3C_STATUS_PHYS;
   St->Magic[0] = 'S';
   St->Magic[1] = 'K';
@@ -184,78 +191,43 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
   EFI_LOADED_IMAGE_PROTOCOL *SelfLi = NULL;
-  EFI_STATUS rc = SystemTable->BootServices->HandleProtocol(ImageHandle, &gLoadedImageGuid, (void **)&SelfLi);
+  EFI_STATUS rc = BS->HandleProtocol(ImageHandle, &gLoadedImageGuid, (void **)&SelfLi);
   if (rc != EFI_SUCCESS || SelfLi == NULL) {
     fail_halt(St, 1U, rc);
   }
 
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
-  rc = SystemTable->BootServices->HandleProtocol(SelfLi->DeviceHandle, &gSimpleFsGuid, (void **)&Fs);
-  if (rc != EFI_SUCCESS || Fs == NULL) {
+  EFI_DEVICE_PATH_PROTOCOL *DevPath = NULL;
+  rc = BS->HandleProtocol(SelfLi->DeviceHandle, &gDevicePathGuid, (void **)&DevPath);
+  if (rc != EFI_SUCCESS || DevPath == NULL) {
     fail_halt(St, 2U, rc);
   }
 
-  EFI_FILE_PROTOCOL *Root = NULL;
-  rc = Fs->OpenVolume(Fs, &Root);
-  if (rc != EFI_SUCCESS || Root == NULL) {
-    fail_halt(St, 2U, rc);
-  }
-
-  EFI_FILE_PROTOCOL *KernFile = NULL;
-  rc = Root->Open(Root, &KernFile, gKernelPath, EFI_FILE_MODE_READ, 0ULL);
-  if (rc != EFI_SUCCESS || KernFile == NULL) {
-    fail_halt(St, 3U, rc);
-  }
-
-  uint8_t info_buf[256];
-  uint64_t info_sz = sizeof(info_buf);
-  rc = KernFile->GetInfo(KernFile, &gFileInfoGuid, &info_sz, info_buf);
-  if (rc != EFI_SUCCESS) {
-    fail_halt(St, 3U, rc);
-  }
-  uint64_t kern_sz = *(uint64_t *)(info_buf + 8);
-  St->KernelSize = kern_sz;
-  St->Stage = 3U;
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-  uint64_t pages = (kern_sz + PAGE_SIZE_4K - 1ULL) / PAGE_SIZE_4K;
-  uint64_t kern_phys = 0;
-  rc = SystemTable->BootServices->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &kern_phys);
-  if (rc != EFI_SUCCESS) {
-    fail_halt(St, 4U, rc);
-  }
-
-  uint64_t read_sz = kern_sz;
-  rc = KernFile->Read(KernFile, &read_sz, (void *)(uintptr_t)kern_phys);
-  KernFile->Close(KernFile);
-  Root->Close(Root);
-  if (rc != EFI_SUCCESS || read_sz != kern_sz) {
-    fail_halt(St, 4U, rc);
+  EFI_DEVICE_PATH_PROTOCOL *KernDp = build_file_dev_path(BS, DevPath, gKernelPath);
+  if (KernDp == NULL) {
+    fail_halt(St, 3U, EFI_LOAD_ERROR);
   }
   St->Stage = 4U;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
   EFI_HANDLE KernHandle = NULL;
-  rc = SystemTable->BootServices->LoadImage(
-    0U, ImageHandle, NULL, (void *)(uintptr_t)kern_phys, kern_sz, &KernHandle
-  );
+  rc = BS->LoadImage(1U, ImageHandle, KernDp, NULL, 0ULL, &KernHandle);
   if (rc != EFI_SUCCESS || KernHandle == NULL) {
     fail_halt(St, 5U, rc);
   }
 
   EFI_LOADED_IMAGE_PROTOCOL *KernLi = NULL;
-  rc = SystemTable->BootServices->HandleProtocol(KernHandle, &gLoadedImageGuid, (void **)&KernLi);
+  rc = BS->HandleProtocol(KernHandle, &gLoadedImageGuid, (void **)&KernLi);
   if (rc != EFI_SUCCESS || KernLi == NULL) {
     fail_halt(St, 5U, rc);
   }
 
-  KernLi->DeviceHandle = SelfLi->DeviceHandle;
+  St->KernelSize = KernLi->ImageSize;
   KernLi->LoadOptions = (void *)gCmdline;
   KernLi->LoadOptionsSize = (uint32_t)sizeof(gCmdline);
   St->Stage = 5U;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-  rc = SystemTable->BootServices->StartImage(KernHandle, NULL, NULL);
+  rc = BS->StartImage(KernHandle, NULL, NULL);
   fail_halt(St, 6U, rc);
   return rc;
 }

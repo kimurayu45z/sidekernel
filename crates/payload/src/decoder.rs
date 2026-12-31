@@ -15,7 +15,7 @@ use crate::hob::{
     EFI_HOB_TYPE_GUID_EXTENSION, EFI_HOB_TYPE_HANDOFF, EFI_HOB_TYPE_MEMORY_ALLOCATION,
     EFI_HOB_TYPE_RESOURCE_DESCRIPTOR, EFI_MEMORY_RUNTIME, EFI_RUNTIME_SERVICES_DATA,
     GUID_EFI_GRAPHICS_INFO, GUID_SIDEKERNEL_CLOCK, GUID_SIDEKERNEL_OCCUPIED_RANGES,
-    GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
+    GUID_SIDEKERNEL_RESET, GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
     GUID_UNIVERSAL_PAYLOAD_PCI_ROOT_BRIDGE, GUID_UPL_PCI_SEGMENT_INFO, HobList, SK_WS_MAX_OCCUPIED,
     SK_WS_MAX_RESOURCES, SYSTEM_MEMORY_ATTR, UEFI_EISA_PNP0A08,
 };
@@ -61,6 +61,14 @@ pub struct DecodedClockHob {
     pub uefi_mailbox_phys: u64,
 }
 
+/// Decoded `SKRH` private reset mailbox discovery GUID HOB (`534b5253-5281-4f4c-91c8-d5d54f8b3b23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedResetHob {
+    pub version: u16,
+    pub epoch: u64,
+    pub mailbox_phys: u64,
+}
+
 /// Decoded `SKOC` occupied-range entry communicated to Patch `0002` in the binary HOB stream (R6-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedOccupiedRange {
@@ -94,6 +102,7 @@ pub struct DecodedHobSummary {
     pub acpi_reclaim_alloc_base: u64,
     pub acpi_reclaim_alloc_len: u64,
     pub clock_hob: Option<DecodedClockHob>,
+    pub reset_hob: Option<DecodedResetHob>,
     pub occupied_ranges: Vec<DecodedOccupiedRange>,
     pub system_memory_ranges: Vec<(u64, u64)>,
     pub simulated_efi_memory_map: Vec<SimulatedEfiMemoryDescriptor>,
@@ -202,6 +211,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
     let mut acpi_reclaim_alloc: Option<(u64, u64)> = None;
     let mut fv_boot_services_allocations: Vec<(u64, u64)> = Vec::<(u64, u64)>::new();
     let mut clock_hob: Option<DecodedClockHob> = None;
+    let mut reset_hob: Option<DecodedResetHob> = None;
     let mut occupied_ranges: Option<Vec<DecodedOccupiedRange>> = None;
     let mut sys_mem_ranges: Vec<(u64, u64)> = Vec::<(u64, u64)>::new();
     let mut all_allocations: Vec<(u64, u64, u32)> = Vec::<(u64, u64, u32)>::new();
@@ -566,6 +576,30 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                         uefi_snapshot_phys: rd_u64(payload, 32)?,
                         uefi_mailbox_phys: rd_u64(payload, 40)?,
                     });
+                } else if guid == GUID_SIDEKERNEL_RESET {
+                    if reset_hob.is_some() {
+                        return Err(PayloadError::HobError(String::from(
+                            "duplicate SKRH private reset mailbox discovery GUID HOB",
+                        )));
+                    }
+                    if len != 56 || payload.len() != 32 || &payload[0..4] != b"SKRH" {
+                        return Err(PayloadError::HobError(String::from(
+                            "SKRH reset GUID HOB must be 56 bytes outer / 32 bytes payload with 'SKRH' magic",
+                        )));
+                    }
+                    let ver: u16 = rd_u16(payload, 4)?;
+                    let plen: u16 = rd_u16(payload, 6)?;
+                    let reserved: u64 = rd_u64(payload, 24)?;
+                    if ver != 1 || plen != 32 || reserved != 0 {
+                        return Err(PayloadError::HobError(format!(
+                            "SKRH reset GUID HOB header/reserved mismatch (ver={ver}, len={plen}, reserved={reserved:#x})"
+                        )));
+                    }
+                    reset_hob = Some(DecodedResetHob {
+                        version: ver,
+                        epoch: rd_u64(payload, 8)?,
+                        mailbox_phys: rd_u64(payload, 16)?,
+                    });
                 } else if guid == GUID_SIDEKERNEL_OCCUPIED_RANGES {
                     if occupied_ranges.is_some() {
                         return Err(PayloadError::HobError(String::from(
@@ -726,6 +760,27 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
             "PCI root bridge HOB and PCI segment info HOB must either both be present or both omitted",
         )));
     }
+    if roots_vec.len() != segs_vec.len() {
+        return Err(PayloadError::HobError(format!(
+            "PCI segment info HOB count ({}) must match root bridge count ({}) 1:1",
+            segs_vec.len(),
+            roots_vec.len()
+        )));
+    }
+    for (idx, (root, seg)) in roots_vec.iter().zip(segs_vec.iter()).enumerate() {
+        let expected_seg: u16 = u16::try_from(root.segment).map_err(|_| {
+            PayloadError::HobError(format!(
+                "PCI root bridge {idx} segment {} exceeds u16",
+                root.segment
+            ))
+        })?;
+        if seg.segment != expected_seg {
+            return Err(PayloadError::HobError(format!(
+                "PCI segment info entry {idx} segment {} disagrees with root bridge segment {expected_seg}",
+                seg.segment
+            )));
+        }
+    }
 
     // M7.2 + R6-05: Cross-check SKCL private clock HOB addresses against their exact typed
     // allocations AND require 4 distinct, non-zero, 4 KiB-aligned physical pages!
@@ -762,6 +817,49 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                     "SKCL {label} page {addr:#x} missing exact 4 KiB MemoryAllocation HOB (type {ty})"
                 )));
             }
+        }
+    }
+
+    // R21-P2-01: Cross-check optional SKRH private reset mailbox HOB against its exact
+    // EfiRuntimeServicesData allocation and verify non-aliasing with SKCL pages!
+    if let Some(rst) = reset_hob {
+        if rst.epoch == 0 {
+            return Err(PayloadError::HobError(String::from(
+                "SKRH reset HOB epoch must be non-zero",
+            )));
+        }
+        if rst.mailbox_phys == 0 || (rst.mailbox_phys & 0xFFF) != 0 {
+            return Err(PayloadError::HobError(format!(
+                "SKRH reset mailbox page {:#x} must be non-zero and 4 KiB aligned",
+                rst.mailbox_phys
+            )));
+        }
+        if let Some(clk) = clock_hob {
+            if rst.epoch != clk.epoch {
+                return Err(PayloadError::HobError(format!(
+                    "SKRH epoch ({}) disagrees with SKCL epoch ({})",
+                    rst.epoch, clk.epoch
+                )));
+            }
+            if [
+                clk.acpi_snapshot_phys,
+                clk.acpi_mailbox_phys,
+                clk.uefi_snapshot_phys,
+                clk.uefi_mailbox_phys,
+            ]
+            .contains(&rst.mailbox_phys)
+            {
+                return Err(PayloadError::HobError(format!(
+                    "SKRH reset mailbox page {:#x} aliases an SKCL clock page",
+                    rst.mailbox_phys
+                )));
+            }
+        }
+        if !all_allocations.contains(&(rst.mailbox_phys, 4096, EFI_RUNTIME_SERVICES_DATA)) {
+            return Err(PayloadError::HobError(format!(
+                "SKRH reset mailbox page {:#x} missing exact 4 KiB MemoryAllocation HOB (EfiRuntimeServicesData)",
+                rst.mailbox_phys
+            )));
         }
     }
 
@@ -869,6 +967,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         acpi_reclaim_alloc_base,
         acpi_reclaim_alloc_len,
         clock_hob,
+        reset_hob,
         occupied_ranges: occupied_vec,
         system_memory_ranges: sys_mem_ranges,
         simulated_efi_memory_map,
@@ -2129,5 +2228,87 @@ mod tests {
             assert!(decode_edk2_hob_list(&ov_hobs).is_err());
             assert_eq!(run_c(0x0400_0000, 0x1_0000_0000, &ov_sysmem), "ERR -2");
         }
+    }
+
+    #[test]
+    fn r21_p2_01_decodes_skrh_reset_hob_and_enforces_1_to_1_pci_segment_cardinality() {
+        let mut plan: PartitionPlan = sample_two_root_plan();
+        plan.private_memory = Some(sidekernel_partition::PrivateMemoryLayout {
+            epoch: 77,
+            clock: Some(sidekernel_partition::ClockMemoryLayout {
+                acpi_snapshot_phys: 0x7F20_0000,
+                acpi_mailbox_phys: 0x7F20_1000,
+                uefi_snapshot_phys: 0x7F20_2000,
+                uefi_mailbox_phys: 0x7F20_3000,
+            }),
+            display: None,
+            reset_mailbox_phys: Some(0x7F20_4000),
+        });
+        let acpi: AcpiBundle = build_acpi_bundle(&plan).expect("acpi");
+        let elf_bytes: Vec<u8> =
+            build_spec_valid_universal_payload_elf(0x4010_0000, 0x0002_0000, Some(0x0001_0000));
+        let elf: ValidatedElfPayload = validate_elf64_payload(&elf_bytes, &plan).expect("elf");
+        let layout: HobLayoutConfig = HobLayoutConfig {
+            hob_pool: PhysicalRange::new(0x4400_0000, 0x0004_0000, MemoryKind::UsableRam)
+                .expect("hob_pool"),
+            fv_placements: vec![
+                FirmwareVolumePlacement::new("uefi_fv", 0x4100_0000),
+                FirmwareVolumePlacement::new("bds_fv", 0x4200_0000),
+            ],
+            stack_region: PhysicalRange::new(0x4020_0000, 0x0001_0000, MemoryKind::UsableRam)
+                .expect("stack"),
+            page_table_region: PhysicalRange::new(0x4005_0000, 0x0001_0000, MemoryKind::UsableRam)
+                .expect("pt"),
+            cpu_phys_address_bits: 39,
+            profile: verified_test_profile(),
+            graphics: None,
+        };
+        let hobs: HobList =
+            build_universal_payload_hobs(&plan, &acpi, &elf, &layout).expect("hobs");
+        let decoded: DecodedHobSummary = decode_edk2_hob_list(&hobs).expect("decode");
+        assert_eq!(decoded.root_bridges.len(), 2);
+        assert_eq!(decoded.segment_infos.len(), 2);
+        assert_eq!(
+            decoded.reset_hob,
+            Some(DecodedResetHob {
+                version: 1,
+                epoch: 77,
+                mailbox_phys: 0x7F20_4000,
+            })
+        );
+        assert!(decoded.verify_efi_memory_coverage(
+            0x7F20_4000,
+            4096,
+            EFI_RUNTIME_SERVICES_DATA,
+            true
+        ));
+
+        // Corrupt SKRH reserved tail -> must reject.
+        let skrh_pos: usize = hobs
+            .bytes
+            .windows(4)
+            .position(|w: &[u8]| w == b"SKRH")
+            .expect("SKRH magic present");
+        let mut bad_reserved: HobList = hobs.clone();
+        bad_reserved.bytes[skrh_pos + 24] = 1u8;
+        assert!(decode_edk2_hob_list(&bad_reserved).is_err());
+
+        // Corrupt SKRH mailbox_phys to alias SKCL uefi_snapshot_phys -> must reject.
+        let mut bad_alias: HobList = hobs.clone();
+        bad_alias.bytes[skrh_pos + 16..skrh_pos + 24]
+            .copy_from_slice(&0x7F20_2000u64.to_le_bytes());
+        assert!(decode_edk2_hob_list(&bad_alias).is_err());
+
+        // Corrupt UPL_PCI_SEGMENT_INFO segment number to disagree with root bridge -> must reject.
+        let seg_guid_pos: usize = hobs
+            .bytes
+            .windows(16)
+            .position(|w: &[u8]| w == GUID_UPL_PCI_SEGMENT_INFO)
+            .expect("UPL_PCI_SEGMENT_INFO present");
+        let mut bad_seg: HobList = hobs;
+        // Payload starts at seg_guid_pos + 16; first segment entry is at payload + 12.
+        bad_seg.bytes[seg_guid_pos + 16 + 12..seg_guid_pos + 16 + 14]
+            .copy_from_slice(&9u16.to_le_bytes());
+        assert!(decode_edk2_hob_list(&bad_seg).is_err());
     }
 }

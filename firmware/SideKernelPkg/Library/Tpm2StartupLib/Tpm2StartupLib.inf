@@ -1,0 +1,34 @@
+## @file
+#  CRB-only TPM 2.0 DXE startup library for SideKernelPkg Universal Payload.
+#
+#  Because SideKernel Universal Payload enters directly in SEC/DXE without PEI
+#  (no Tcg2Pei), this constructor verifies that a PTP CRB TPM 2.0 device exists
+#  at PcdTpmBaseAddress (0xFED4_0000), rejects legacy TIS/FIFO interfaces, and
+#  issues TPM2_Startup(TPM_SU_CLEAR) + TPM2_SelfTest(NO) before Tcg2Dxe runs.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tpm2StartupLib
+  FILE_GUID                      = 534B5453-5281-4F4C-91C8-D5D54F8B3B32
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = NULL|DXE_DRIVER
+  CONSTRUCTOR                    = SideKernelTpm2StartupConstructor
+
+[Sources]
+  Tpm2StartupLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SecurityPkg/SecurityPkg.dec
+
+[LibraryClasses]
+  IoLib
+  PcdLib
+  Tpm2DeviceLib
+  Tpm2CommandLib
+
+[Pcd]
+  gEfiSecurityPkgTokenSpaceGuid.PcdTpmBaseAddress            ## CONSUMES
+  gEfiSecurityPkgTokenSpaceGuid.PcdActiveTpmInterfaceType    ## SOMETIMES_PRODUCES

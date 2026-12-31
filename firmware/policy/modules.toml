@@ -15,6 +15,7 @@ allowed = [
   "MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf",
   "MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf",
   "MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf",
+  "SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf",
   "UefiCpuPkg/CpuDxe/CpuDxe.inf",
   "SideKernelPkg/MmioOnlyCpuIo2Dxe/MmioOnlyCpuIo2Dxe.inf",
   "OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf",
