@@ -231,10 +231,13 @@ impl DisplayRingLayout {
     }
 }
 
-/// Authoritative partition-private cooperative memory reservations (clock, display ring, reset mailbox).
+/// Dedicated 256 KiB per-profile persistent EMU NVRAM store size (`PcdVariableStoreSize = 0x40000`).
+pub const NVRAM_STORE_SIZE_BYTES: u64 = 0x0004_0000;
+
+/// Authoritative partition-private cooperative memory reservations (clock, display ring, reset mailbox, NVRAM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateMemoryLayout {
-    /// Non-zero partition incarnation epoch bound into `TAD0`, `SKCL` HOB, `SKRH` HOB, and `SKFB` header.
+    /// Non-zero partition incarnation epoch bound into `TAD0`, `SKCL`, `SKRH`, `SKNV`, and `SKFB` headers.
     pub epoch: u64,
     /// Optional 4-page private clock layout (`TAD0` + `PrivateTimeRuntimeDxe`).
     pub clock: Option<ClockMemoryLayout>,
@@ -243,6 +246,9 @@ pub struct PrivateMemoryLayout {
     /// Optional 4 KiB `EfiRuntimeServicesData | EFI_MEMORY_RUNTIME` `"SKRS"` v1 reset mailbox page.
     #[serde(default)]
     pub reset_mailbox_phys: Option<u64>,
+    /// Optional 256 KiB `EfiRuntimeServicesData | EFI_MEMORY_RUNTIME` `"SKNV"` v1 EMU NVRAM store.
+    #[serde(default)]
+    pub nvram_store_phys: Option<u64>,
 }
 
 impl PrivateMemoryLayout {
@@ -274,6 +280,24 @@ impl PrivateMemoryLayout {
             if end > MAX_CANONICAL_4LEVEL_IDENTITY {
                 return Err(PartitionError::InvalidPrivateMemory(format!(
                     "reset mailbox end {end:#x} exceeds 4-level canonical limit {MAX_CANONICAL_4LEVEL_IDENTITY:#x}"
+                )));
+            }
+            ranges.push(r);
+        }
+        if let Some(nvram_phys) = self.nvram_store_phys {
+            if nvram_phys == 0 || !nvram_phys.is_multiple_of(PAGE_SIZE) {
+                return Err(PartitionError::InvalidPrivateMemory(format!(
+                    "NVRAM store base ({nvram_phys:#x}) must be non-zero and 4 KiB aligned"
+                )));
+            }
+            let r: PhysicalRange =
+                PhysicalRange::new(nvram_phys, NVRAM_STORE_SIZE_BYTES, MemoryKind::ClockRuntime)?;
+            let end: u64 = r.checked_end_exclusive().ok_or_else(|| {
+                PartitionError::InvalidPrivateMemory(String::from("NVRAM store range overflow"))
+            })?;
+            if end > MAX_CANONICAL_4LEVEL_IDENTITY {
+                return Err(PartitionError::InvalidPrivateMemory(format!(
+                    "NVRAM store end {end:#x} exceeds 4-level canonical limit {MAX_CANONICAL_4LEVEL_IDENTITY:#x}"
                 )));
             }
             ranges.push(r);
@@ -1264,6 +1288,7 @@ mod tests {
                 }),
                 display: None,
                 reset_mailbox_phys: None,
+                nvram_store_phys: None,
             }),
             direct_physical_msi: true,
         }

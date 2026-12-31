@@ -907,6 +907,7 @@ fn build_test_bundle_with_private_memory(epoch: u64) -> AcpiBundle {
                 slot_capacity: 0x0100_0000,
             }),
             reset_mailbox_phys: None,
+            nvram_store_phys: None,
         }),
         direct_physical_msi: true,
     }

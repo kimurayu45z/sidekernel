@@ -39,6 +39,7 @@ const CLOCK_ACPI_MBOX: u64 = 0x7F10_1000;
 const CLOCK_UEFI_SNAP: u64 = 0x7F10_2000;
 const CLOCK_UEFI_MBOX: u64 = 0x7F10_3000;
 const RESET_MBOX_PHYS: u64 = 0x7F10_4000;
+const NVRAM_STORE_PHYS: u64 = 0x7F14_0000;
 const ORACLE_RESULT_BASE: u64 = 0x7F20_0000;
 const DISPLAY_RING_BASE: u64 = 0x7F30_0000;
 const PARTITION_EPOCH: u64 = 1;
@@ -100,16 +101,43 @@ fn build_initial_clock_snapshot(epoch: u64) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 3 && !(args.len() == 4 && args[3] == "--win11-peripherals") {
+    if args.len() < 3 {
         eprintln!(
-            "Usage: {} <SideKernelPayload.elf> <out_dir> [--win11-peripherals]",
+            "Usage: {} <SideKernelPayload.elf> <out_dir> [--win11-peripherals] [--no-tpm] [--nvram-file <256KiB.bin>]",
             args[0]
         );
         std::process::exit(2);
     }
     let elf_path: PathBuf = PathBuf::from(&args[1]);
     let out_dir: PathBuf = PathBuf::from(&args[2]);
-    let win11_peripherals: bool = args.len() == 4;
+    let mut win11_peripherals: bool = false;
+    let mut no_tpm: bool = false;
+    let mut nvram_file: Option<PathBuf> = None;
+    let mut idx: usize = 3;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--win11-peripherals" => {
+                win11_peripherals = true;
+                idx += 1;
+            }
+            "--no-tpm" => {
+                no_tpm = true;
+                idx += 1;
+            }
+            "--nvram-file" => {
+                if idx + 1 >= args.len() {
+                    eprintln!("--nvram-file requires a path argument");
+                    std::process::exit(2);
+                }
+                nvram_file = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            other => {
+                eprintln!("Unknown flag: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
     let elf_bytes: Vec<u8> = fs::read(&elf_path).expect("read SideKernelPayload.elf");
     fs::create_dir_all(&out_dir).expect("mkdir out_dir");
 
@@ -225,12 +253,14 @@ fn main() {
                 space: MemorySpaceKind::Mem32,
             }],
         });
-        tpm = Some(Tpm2Interface {
-            control_area_address: 0xFED4_0040,
-            start_method: 7, // CRB
-            mmio_base: 0xFED4_0000,
-            mmio_length: 0x5000,
-        });
+        if !no_tpm {
+            tpm = Some(Tpm2Interface {
+                control_area_address: 0xFED4_0040,
+                start_method: 7, // CRB
+                mmio_base: 0xFED4_0000,
+                mmio_length: 0x5000,
+            });
+        }
         display_ring = Some(DisplayRingLayout {
             base: DISPLAY_RING_BASE,
             slot_count: 2,
@@ -283,6 +313,7 @@ fn main() {
             }),
             display: display_ring,
             reset_mailbox_phys: Some(RESET_MBOX_PHYS),
+            nvram_store_phys: nvram_file.as_ref().map(|_| NVRAM_STORE_PHYS),
         }),
         direct_physical_msi: true,
     }
@@ -379,16 +410,35 @@ fn main() {
     blobs.push((CLOCK_ACPI_SNAP, String::from("clock_acpi_snap.bin")));
     blobs.push((CLOCK_UEFI_SNAP, String::from("clock_uefi_snap.bin")));
 
-    // 8. Emit JSON manifest for run-stage2-in-container.sh
+    // 7b. Optional pre-seeded 256 KiB authenticated EMU NVRAM store (Stage 6B)
+    let nvram_phys_json: u64 = if let Some(ref nv_path) = nvram_file {
+        let nv_bytes: Vec<u8> = fs::read(nv_path).expect("read nvram file");
+        assert_eq!(
+            nv_bytes.len() as u64,
+            sidekernel_partition::NVRAM_STORE_SIZE_BYTES,
+            "NVRAM file must be exactly 256 KiB (0x40000)"
+        );
+        fs::write(out_dir.join("nvram_store.bin"), &nv_bytes).expect("write nvram_store.bin");
+        blobs.push((NVRAM_STORE_PHYS, String::from("nvram_store.bin")));
+        NVRAM_STORE_PHYS
+    } else {
+        0u64
+    };
+
+    // 8. Emit JSON manifest for QEMU harnesses
     let mut json: String = String::from("{\n");
     json.push_str(&format!("  \"entry_phys\": {entry_phys},\n"));
     json.push_str(&format!("  \"hob_phys\": {HOB_POOL_BASE},\n"));
     json.push_str(&format!("  \"stack_top_phys\": {stack_top_phys},\n"));
     json.push_str(&format!("  \"cr3_phys\": {PAGE_TABLE_BASE},\n"));
     json.push_str(&format!("  \"boot_params_phys\": {BOOT_PARAMS_BASE},\n"));
+    json.push_str(&format!("  \"clock_acpi_snap_phys\": {CLOCK_ACPI_SNAP},\n"));
+    json.push_str(&format!("  \"clock_acpi_mbox_phys\": {CLOCK_ACPI_MBOX},\n"));
     json.push_str(&format!("  \"clock_uefi_snap_phys\": {CLOCK_UEFI_SNAP},\n"));
     json.push_str(&format!("  \"clock_uefi_mbox_phys\": {CLOCK_UEFI_MBOX},\n"));
     json.push_str(&format!("  \"reset_mailbox_phys\": {RESET_MBOX_PHYS},\n"));
+    json.push_str(&format!("  \"nvram_store_phys\": {nvram_phys_json},\n"));
+    json.push_str(&format!("  \"display_ring_phys\": {DISPLAY_RING_BASE},\n"));
     json.push_str(&format!(
         "  \"oracle_result_phys\": {ORACLE_RESULT_BASE},\n"
     ));

@@ -28,6 +28,8 @@
   WorkspaceSelectionLib|SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf
   MtrrLib|SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf
   MicrocodeLib|SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf
+  Tpm2DeviceLib|SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.inf
+  Tcg2PhysicalPresenceLib|SideKernelPkg/Library/Tcg2PhysicalPresenceLibNull/Tcg2PhysicalPresenceLibNull.inf
 
 [PcdsFixedAtBuild]
   gUefiPayloadPkgTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x04000000

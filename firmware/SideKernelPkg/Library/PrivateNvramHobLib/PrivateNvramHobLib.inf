@@ -1,0 +1,36 @@
+## @file
+#  Pre-seeded persistent EMU NVRAM discovery library for SideKernelPkg (Stage 6B).
+#
+#  Linked into VariableRuntimeDxe as a NULL library so its constructor runs
+#  before VariableServiceInitialize(), adopting the host-allocated 256 KiB
+#  EfiRuntimeServicesData store from `gSideKernelNvramHobGuid` ("SKNV" v1)
+#  via PcdEmuVariableNvStoreReserved.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = PrivateNvramHobLib
+  FILE_GUID                      = 534B4E56-5281-4F4C-91C8-D5D54F8B3B34
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = NULL|DXE_RUNTIME_DRIVER
+  CONSTRUCTOR                    = SideKernelNvramHobLibConstructor
+
+[Sources]
+  PrivateNvramHobLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SideKernelPkg/SideKernelPkg.dec
+
+[LibraryClasses]
+  HobLib
+  PcdLib
+
+[Guids]
+  gSideKernelNvramHobGuid        ## SOMETIMES_CONSUMES  ## HOB
+
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize           ## CONSUMES
+  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvStoreReserved  ## SOMETIMES_PRODUCES

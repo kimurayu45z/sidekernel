@@ -29,3 +29,9 @@
 
   ## Private reset mailbox discovery GUID HOB (`SKRH`, 32-byte payload / 56-byte outer HOB).
   gSideKernelResetHobGuid          = { 0x534B5253, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x23 } }
+
+  ## Lease-gated TPM 2.0 CRB discovery GUID HOB (`SKTP`, 32-byte payload / 56-byte outer HOB).
+  gSideKernelTpmHobGuid            = { 0x534B5450, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x24 } }
+
+  ## Pre-seeded persistent EMU NVRAM store discovery GUID HOB (`SKNV`, 32-byte payload / 56-byte outer HOB).
+  gSideKernelNvramHobGuid          = { 0x534B4E56, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x25 } }

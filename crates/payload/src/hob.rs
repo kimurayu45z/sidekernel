@@ -76,6 +76,19 @@ pub const GUID_SIDEKERNEL_RESET: [u8; 16] = [
     0x53, 0x52, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x23,
 ];
 
+/// SideKernel lease-gated TPM 2.0 CRB discovery GUID HOB (`534b5450-5281-4f4c-91c8-d5d54f8b3b24`, magic `"SKTP"`).
+pub const GUID_SIDEKERNEL_TPM: [u8; 16] = [
+    0x50, 0x54, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x24,
+];
+
+/// SideKernel pre-seeded persistent EMU NVRAM discovery GUID HOB (`534b4e56-5281-4f4c-91c8-d5d54f8b3b25`, magic `"SKNV"`).
+pub const GUID_SIDEKERNEL_NVRAM: [u8; 16] = [
+    0x56, 0x4E, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x25,
+];
+
+/// Fixed 256 KiB pre-seeded EMU NVRAM store size matching `PcdVariableStoreSize = 0x40000`.
+pub const SIDEKERNEL_NVRAM_STORE_SIZE: u32 = 0x0004_0000;
+
 /// Owner-kind tags inside the `SKOC` occupied-range GUID HOB (`version = 1`).
 pub const SKOC_OWNER_HOB_POOL: u32 = 1;
 pub const SKOC_OWNER_STACK: u32 = 2;
@@ -1151,6 +1164,36 @@ pub fn build_universal_payload_hobs(
         skrh_payload[16..24].copy_from_slice(&reset_phys.to_le_bytes());
         // Bytes 24..32: Reserved = 0.
         append_guid_hob(&mut out, GUID_SIDEKERNEL_RESET, &skrh_payload)?;
+    }
+
+    // 8b3. Lease-gated TPM 2.0 CRB discovery GUID HOB (`SKTP` v1, R22-P1-01):
+    //      Emitted STRICTLY when `plan.tpm == Some(tpm)` so unleased partitions NEVER touch host 0xFED4_0000!
+    if let Some(tpm) = plan.tpm {
+        let tpm_epoch: u64 = plan.private_memory.map_or(1u64, |pm| pm.epoch);
+        let mut sktp_payload: [u8; 32] = [0u8; 32];
+        sktp_payload[0..4].copy_from_slice(b"SKTP");
+        sktp_payload[4..6].copy_from_slice(&1u16.to_le_bytes()); // Version 1
+        sktp_payload[6..8].copy_from_slice(&32u16.to_le_bytes()); // Payload length 32
+        sktp_payload[8..16].copy_from_slice(&tpm_epoch.to_le_bytes());
+        sktp_payload[16..24].copy_from_slice(&tpm.mmio_base.to_le_bytes());
+        sktp_payload[24..28].copy_from_slice(&tpm.mmio_length.to_le_bytes());
+        sktp_payload[28..32].copy_from_slice(&tpm.start_method.to_le_bytes());
+        append_guid_hob(&mut out, GUID_SIDEKERNEL_TPM, &sktp_payload)?;
+    }
+
+    // 8b4. Pre-seeded persistent EMU NVRAM store discovery GUID HOB (`SKNV` v1, Stage 6B).
+    if let Some(pm) = plan.private_memory
+        && let Some(nvram_phys) = pm.nvram_store_phys
+    {
+        let mut sknv_payload: [u8; 32] = [0u8; 32];
+        sknv_payload[0..4].copy_from_slice(b"SKNV");
+        sknv_payload[4..6].copy_from_slice(&1u16.to_le_bytes()); // Version 1
+        sknv_payload[6..8].copy_from_slice(&32u16.to_le_bytes()); // Payload length 32
+        sknv_payload[8..16].copy_from_slice(&pm.epoch.to_le_bytes());
+        sknv_payload[16..24].copy_from_slice(&nvram_phys.to_le_bytes());
+        sknv_payload[24..28].copy_from_slice(&SIDEKERNEL_NVRAM_STORE_SIZE.to_le_bytes());
+        // Bytes 28..32: Reserved = 0.
+        append_guid_hob(&mut out, GUID_SIDEKERNEL_NVRAM, &sknv_payload)?;
     }
 
     // 8c. Occupied-Range Metadata GUID HOB (`SKOC`, R6-05): communicates ALL page-rounded live

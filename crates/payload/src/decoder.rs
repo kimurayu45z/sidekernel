@@ -14,10 +14,12 @@ use crate::hob::{
     EFI_HOB_HANDOFF_VERSION, EFI_HOB_TYPE_CPU, EFI_HOB_TYPE_END_OF_HOB_LIST,
     EFI_HOB_TYPE_GUID_EXTENSION, EFI_HOB_TYPE_HANDOFF, EFI_HOB_TYPE_MEMORY_ALLOCATION,
     EFI_HOB_TYPE_RESOURCE_DESCRIPTOR, EFI_MEMORY_RUNTIME, EFI_RUNTIME_SERVICES_DATA,
-    GUID_EFI_GRAPHICS_INFO, GUID_SIDEKERNEL_CLOCK, GUID_SIDEKERNEL_OCCUPIED_RANGES,
-    GUID_SIDEKERNEL_RESET, GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
-    GUID_UNIVERSAL_PAYLOAD_PCI_ROOT_BRIDGE, GUID_UPL_PCI_SEGMENT_INFO, HobList, SK_WS_MAX_OCCUPIED,
-    SK_WS_MAX_RESOURCES, SYSTEM_MEMORY_ATTR, UEFI_EISA_PNP0A08,
+    GUID_EFI_GRAPHICS_INFO, GUID_SIDEKERNEL_CLOCK, GUID_SIDEKERNEL_NVRAM,
+    GUID_SIDEKERNEL_OCCUPIED_RANGES, GUID_SIDEKERNEL_RESET, GUID_SIDEKERNEL_TPM,
+    GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
+    GUID_UNIVERSAL_PAYLOAD_PCI_ROOT_BRIDGE, GUID_UPL_PCI_SEGMENT_INFO, HobList,
+    SIDEKERNEL_NVRAM_STORE_SIZE, SK_WS_MAX_OCCUPIED, SK_WS_MAX_RESOURCES, SYSTEM_MEMORY_ATTR,
+    UEFI_EISA_PNP0A08,
 };
 
 /// Decoded ExtraData firmware-volume entry parsed independently from `UNIVERSAL_PAYLOAD_EXTRA_DATA`.
@@ -69,6 +71,25 @@ pub struct DecodedResetHob {
     pub mailbox_phys: u64,
 }
 
+/// Decoded `SKTP` lease-gated TPM 2.0 CRB discovery GUID HOB (`534b5450-5281-4f4c-91c8-d5d54f8b3b24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedTpmHob {
+    pub version: u16,
+    pub epoch: u64,
+    pub mmio_base: u64,
+    pub mmio_length: u32,
+    pub start_method: u32,
+}
+
+/// Decoded `SKNV` pre-seeded persistent EMU NVRAM discovery GUID HOB (`534b4e56-5281-4f4c-91c8-d5d54f8b3b25`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedNvramHob {
+    pub version: u16,
+    pub epoch: u64,
+    pub store_phys: u64,
+    pub store_size: u32,
+}
+
 /// Decoded `SKOC` occupied-range entry communicated to Patch `0002` in the binary HOB stream (R6-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedOccupiedRange {
@@ -103,6 +124,8 @@ pub struct DecodedHobSummary {
     pub acpi_reclaim_alloc_len: u64,
     pub clock_hob: Option<DecodedClockHob>,
     pub reset_hob: Option<DecodedResetHob>,
+    pub tpm_hob: Option<DecodedTpmHob>,
+    pub nvram_hob: Option<DecodedNvramHob>,
     pub occupied_ranges: Vec<DecodedOccupiedRange>,
     pub system_memory_ranges: Vec<(u64, u64)>,
     pub simulated_efi_memory_map: Vec<SimulatedEfiMemoryDescriptor>,
@@ -212,6 +235,8 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
     let mut fv_boot_services_allocations: Vec<(u64, u64)> = Vec::<(u64, u64)>::new();
     let mut clock_hob: Option<DecodedClockHob> = None;
     let mut reset_hob: Option<DecodedResetHob> = None;
+    let mut tpm_hob: Option<DecodedTpmHob> = None;
+    let mut nvram_hob: Option<DecodedNvramHob> = None;
     let mut occupied_ranges: Option<Vec<DecodedOccupiedRange>> = None;
     let mut sys_mem_ranges: Vec<(u64, u64)> = Vec::<(u64, u64)>::new();
     let mut all_allocations: Vec<(u64, u64, u32)> = Vec::<(u64, u64, u32)>::new();
@@ -600,6 +625,56 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                         epoch: rd_u64(payload, 8)?,
                         mailbox_phys: rd_u64(payload, 16)?,
                     });
+                } else if guid == GUID_SIDEKERNEL_TPM {
+                    if tpm_hob.is_some() {
+                        return Err(PayloadError::HobError(String::from(
+                            "duplicate SKTP TPM 2.0 CRB lease GUID HOB",
+                        )));
+                    }
+                    if len != 56 || payload.len() != 32 || &payload[0..4] != b"SKTP" {
+                        return Err(PayloadError::HobError(String::from(
+                            "SKTP TPM GUID HOB must be 56 bytes outer / 32 bytes payload with 'SKTP' magic",
+                        )));
+                    }
+                    let ver: u16 = rd_u16(payload, 4)?;
+                    let plen: u16 = rd_u16(payload, 6)?;
+                    if ver != 1 || plen != 32 {
+                        return Err(PayloadError::HobError(format!(
+                            "SKTP TPM GUID HOB version/length mismatch (ver={ver}, len={plen})"
+                        )));
+                    }
+                    tpm_hob = Some(DecodedTpmHob {
+                        version: ver,
+                        epoch: rd_u64(payload, 8)?,
+                        mmio_base: rd_u64(payload, 16)?,
+                        mmio_length: rd_u32(payload, 24)?,
+                        start_method: rd_u32(payload, 28)?,
+                    });
+                } else if guid == GUID_SIDEKERNEL_NVRAM {
+                    if nvram_hob.is_some() {
+                        return Err(PayloadError::HobError(String::from(
+                            "duplicate SKNV NVRAM discovery GUID HOB",
+                        )));
+                    }
+                    if len != 56 || payload.len() != 32 || &payload[0..4] != b"SKNV" {
+                        return Err(PayloadError::HobError(String::from(
+                            "SKNV NVRAM GUID HOB must be 56 bytes outer / 32 bytes payload with 'SKNV' magic",
+                        )));
+                    }
+                    let ver: u16 = rd_u16(payload, 4)?;
+                    let plen: u16 = rd_u16(payload, 6)?;
+                    let reserved: u32 = rd_u32(payload, 28)?;
+                    if ver != 1 || plen != 32 || reserved != 0 {
+                        return Err(PayloadError::HobError(format!(
+                            "SKNV NVRAM GUID HOB header/reserved mismatch (ver={ver}, len={plen}, reserved={reserved:#x})"
+                        )));
+                    }
+                    nvram_hob = Some(DecodedNvramHob {
+                        version: ver,
+                        epoch: rd_u64(payload, 8)?,
+                        store_phys: rd_u64(payload, 16)?,
+                        store_size: rd_u32(payload, 24)?,
+                    });
                 } else if guid == GUID_SIDEKERNEL_OCCUPIED_RANGES {
                     if occupied_ranges.is_some() {
                         return Err(PayloadError::HobError(String::from(
@@ -863,6 +938,61 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         }
     }
 
+    // R22-P1-01: Validate optional SKTP TPM 2.0 CRB lease HOB!
+    if let Some(tpm) = tpm_hob {
+        if tpm.epoch == 0
+            || tpm.mmio_base == 0
+            || (tpm.mmio_base & 0xFFF) != 0
+            || tpm.mmio_length < 0x5000
+            || tpm.start_method != 7
+        {
+            return Err(PayloadError::HobError(format!(
+                "SKTP TPM lease HOB invalid (epoch={}, mmio_base={:#x}, len={:#x}, method={})",
+                tpm.epoch, tpm.mmio_base, tpm.mmio_length, tpm.start_method
+            )));
+        }
+        if let Some(clk) = clock_hob
+            && tpm.epoch != clk.epoch
+        {
+            return Err(PayloadError::HobError(format!(
+                "SKTP epoch ({}) disagrees with SKCL epoch ({})",
+                tpm.epoch, clk.epoch
+            )));
+        }
+    }
+
+    // Stage 6B: Validate optional SKNV pre-seeded EMU NVRAM HOB against exact EfiRuntimeServicesData allocation!
+    if let Some(nv) = nvram_hob {
+        if nv.epoch == 0
+            || nv.store_phys == 0
+            || (nv.store_phys & 0xFFF) != 0
+            || nv.store_size != SIDEKERNEL_NVRAM_STORE_SIZE
+        {
+            return Err(PayloadError::HobError(format!(
+                "SKNV NVRAM HOB invalid (epoch={}, store_phys={:#x}, store_size={:#x})",
+                nv.epoch, nv.store_phys, nv.store_size
+            )));
+        }
+        if let Some(clk) = clock_hob
+            && nv.epoch != clk.epoch
+        {
+            return Err(PayloadError::HobError(format!(
+                "SKNV epoch ({}) disagrees with SKCL epoch ({})",
+                nv.epoch, clk.epoch
+            )));
+        }
+        if !all_allocations.contains(&(
+            nv.store_phys,
+            u64::from(nv.store_size),
+            EFI_RUNTIME_SERVICES_DATA,
+        )) {
+            return Err(PayloadError::HobError(format!(
+                "SKNV NVRAM store [{:#x}..+{:#x}) missing exact MemoryAllocation HOB (EfiRuntimeServicesData)",
+                nv.store_phys, nv.store_size
+            )));
+        }
+    }
+
     let occupied_vec: Vec<DecodedOccupiedRange> = occupied_ranges.ok_or_else(|| {
         PayloadError::HobError(String::from("missing SKOC occupied-ranges GUID HOB"))
     })?;
@@ -968,6 +1098,8 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         acpi_reclaim_alloc_len,
         clock_hob,
         reset_hob,
+        tpm_hob,
+        nvram_hob,
         occupied_ranges: occupied_vec,
         system_memory_ranges: sys_mem_ranges,
         simulated_efi_memory_map,
@@ -1201,6 +1333,7 @@ mod tests {
                 }),
                 display: None,
                 reset_mailbox_phys: None,
+                nvram_store_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1675,6 +1808,8 @@ mod tests {
                         req("ResetSystemLib"),
                         req("MtrrLib"),
                         req("MicrocodeLib"),
+                        req("Tpm2DeviceLib"),
+                        req("Tcg2PhysicalPresenceLib"),
                         req("DebugLib"),
                     ]),
                 ),
@@ -2243,6 +2378,13 @@ mod tests {
             }),
             display: None,
             reset_mailbox_phys: Some(0x7F20_4000),
+            nvram_store_phys: Some(0x7F24_0000),
+        });
+        plan.tpm = Some(sidekernel_partition::Tpm2Interface {
+            control_area_address: 0xFED4_0040,
+            start_method: 7,
+            mmio_base: 0xFED4_0000,
+            mmio_length: 0x5000,
         });
         let acpi: AcpiBundle = build_acpi_bundle(&plan).expect("acpi");
         let elf_bytes: Vec<u8> =
@@ -2276,6 +2418,31 @@ mod tests {
                 mailbox_phys: 0x7F20_4000,
             })
         );
+        assert_eq!(
+            decoded.tpm_hob,
+            Some(DecodedTpmHob {
+                version: 1,
+                epoch: 77,
+                mmio_base: 0xFED4_0000,
+                mmio_length: 0x5000,
+                start_method: 7,
+            })
+        );
+        assert_eq!(
+            decoded.nvram_hob,
+            Some(DecodedNvramHob {
+                version: 1,
+                epoch: 77,
+                store_phys: 0x7F24_0000,
+                store_size: SIDEKERNEL_NVRAM_STORE_SIZE,
+            })
+        );
+        assert!(decoded.verify_efi_memory_coverage(
+            0x7F24_0000,
+            u64::from(SIDEKERNEL_NVRAM_STORE_SIZE),
+            EFI_RUNTIME_SERVICES_DATA,
+            true
+        ));
         assert!(decoded.verify_efi_memory_coverage(
             0x7F20_4000,
             4096,

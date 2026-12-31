@@ -609,10 +609,79 @@ fn stage_partition_artifacts_inner(
                 }
             }
         }
-    } else if decoded_hobs.clock_hob.is_some() || decoded_hobs.reset_hob.is_some() {
+    } else if decoded_hobs.clock_hob.is_some()
+        || decoded_hobs.reset_hob.is_some()
+        || decoded_hobs.nvram_hob.is_some()
+    {
         return Err(CoreError::InvalidConfig(String::from(
-            "decoded HOB list contains private SKCL/SKRH HOB without PartitionPlan::private_memory",
+            "decoded HOB list contains private SKCL/SKRH/SKNV HOB without PartitionPlan::private_memory",
         )));
+    }
+    if let Some(pm) = plan.private_memory {
+        match pm.nvram_store_phys {
+            Some(nvram_phys) => {
+                let dec_nv = decoded_hobs.nvram_hob.ok_or_else(|| {
+                    CoreError::InvalidConfig(String::from(
+                        "decoded HOB list missing SKNV NVRAM HOB",
+                    ))
+                })?;
+                if dec_nv.version != 1
+                    || dec_nv.epoch != pm.epoch
+                    || dec_nv.store_phys != nvram_phys
+                    || u64::from(dec_nv.store_size) != sidekernel_partition::NVRAM_STORE_SIZE_BYTES
+                {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "decoded SKNV NVRAM HOB disagrees with PartitionPlan::private_memory",
+                    )));
+                }
+                if !decoded_hobs.verify_efi_memory_coverage(
+                    nvram_phys,
+                    sidekernel_partition::NVRAM_STORE_SIZE_BYTES,
+                    EFI_RUNTIME_SERVICES_DATA,
+                    true,
+                ) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "SKNV NVRAM store {nvram_phys:#x} lacks EfiRuntimeServicesData|EFI_MEMORY_RUNTIME coverage"
+                    )));
+                }
+            }
+            None => {
+                if decoded_hobs.nvram_hob.is_some() {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "decoded HOB list contains unexpected SKNV NVRAM HOB",
+                    )));
+                }
+            }
+        }
+    }
+
+    // R22-P1-01: Cross-check lease-gated SKTP TPM 2.0 CRB HOB strictly against plan.tpm!
+    match plan.tpm {
+        Some(tpm) => {
+            let dec_tpm = decoded_hobs.tpm_hob.ok_or_else(|| {
+                CoreError::InvalidConfig(String::from(
+                    "decoded HOB list missing SKTP TPM 2.0 lease HOB",
+                ))
+            })?;
+            let expected_epoch: u64 = plan.private_memory.map_or(1u64, |pm| pm.epoch);
+            if dec_tpm.version != 1
+                || dec_tpm.epoch != expected_epoch
+                || dec_tpm.mmio_base != tpm.mmio_base
+                || dec_tpm.mmio_length != tpm.mmio_length
+                || dec_tpm.start_method != tpm.start_method
+            {
+                return Err(CoreError::InvalidConfig(String::from(
+                    "decoded SKTP TPM HOB disagrees with PartitionPlan::tpm",
+                )));
+            }
+        }
+        None => {
+            if decoded_hobs.tpm_hob.is_some() {
+                return Err(CoreError::InvalidConfig(String::from(
+                    "decoded HOB list contains unexpected SKTP TPM HOB when plan.tpm == None",
+                )));
+            }
+        }
     }
 
     let bsp_cpu = plan
@@ -1181,6 +1250,7 @@ mod tests {
                 }),
                 display: None,
                 reset_mailbox_phys: None,
+                nvram_store_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1368,6 +1438,7 @@ mod tests {
                 }),
                 display: None,
                 reset_mailbox_phys: None,
+                nvram_store_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1545,6 +1616,7 @@ mod tests {
                     }),
                     display: None,
                     reset_mailbox_phys: None,
+                    nvram_store_phys: None,
                 }),
                 direct_physical_msi: true,
             },
@@ -1705,6 +1777,8 @@ mod tests {
                         req("ResetSystemLib"),
                         req("MtrrLib"),
                         req("MicrocodeLib"),
+                        req("Tpm2DeviceLib"),
+                        req("Tcg2PhysicalPresenceLib"),
                         req("DebugLib"),
                     ]),
                 ),

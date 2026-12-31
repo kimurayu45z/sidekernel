@@ -74,14 +74,14 @@ summary = "Replace ResetSystemLib and PcatRealTimeClockRuntimeDxe with SideKerne
 order = 8
 name = "0008-remove-shared-platform-io.patch"
 status = "verified"
-sha256 = "baafa0659d80d19a5ba1dfefbb25030909f49c6ad5086236140bffaa50419670"
+sha256 = "77aeb7665561ba99a130d982a7f220c1545a2d7cc06e52e9752003cf1db40041"
 targets = ["CryptoPkg/Library/OpensslLib/OpensslLib.inf", "UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
 summary = "Bind Null debug/serial/microcode and ReadOnlyMtrrLib; enforce 36-module closure with MmioOnlyCpuIo2Dxe, SMI-free Secure Boot (AuthVariableLib + DxeImageVerificationLib), and CRB-only Tcg2Dxe"
 
 [[artifacts]]
 path = "SideKernelPayload.dsc.in"
 kind = "dsc_template"
-sha256 = "65e59a664982163e8af00cb1302a41e15ea77b6358f42e0b54102dd8a54b8a90"
+sha256 = "4f483aae520771b47f6d526e232c4790965e6fa23ca5d2f30b828628223f5846"
 
 [[artifacts]]
 path = "SideKernelPkg/Include/Guid/SideKernelClock.h"
@@ -94,9 +94,19 @@ kind = "edk2_header"
 sha256 = "e0e89a3c1368ebf6a2017e0bed8196b2b77625446971d8539840f1028b473a9c"
 
 [[artifacts]]
+path = "SideKernelPkg/Include/IndustryStandard/SideKernelNvramAbi.h"
+kind = "edk2_header"
+sha256 = "58ee7761c4b1c5051700bd0b15e15504fe0ccbd6213ade35a9e153ad3c05d58b"
+
+[[artifacts]]
 path = "SideKernelPkg/Include/IndustryStandard/SideKernelResetAbi.h"
 kind = "edk2_header"
 sha256 = "b9ff16efa251833f830860f6dcd7ffe40d070cea661e48f11e693534b38088b2"
+
+[[artifacts]]
+path = "SideKernelPkg/Include/IndustryStandard/SideKernelTpmAbi.h"
+kind = "edk2_header"
+sha256 = "7da17c6decb08f14f5c726718de2d47d6147a2deef647061bfe403da7b724e95"
 
 [[artifacts]]
 path = "SideKernelPkg/Include/Library/WorkspaceSelectionLib.h"
@@ -114,6 +124,16 @@ kind = "edk2_module_inf"
 sha256 = "37d0ddcf92d13514077411fe36040ec644b82fb01d8b5aee99d262fe2fa2a364"
 
 [[artifacts]]
+path = "SideKernelPkg/Library/PrivateNvramHobLib/PrivateNvramHobLib.c"
+kind = "edk2_source"
+sha256 = "cfc0bf1315b39e69cbf1d030542bb708a706ae1ad55714870129dc31c05302fb"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/PrivateNvramHobLib/PrivateNvramHobLib.inf"
+kind = "edk2_module_inf"
+sha256 = "f615224f1da0283596c20f6464cc92a081e707ff8fe2008ab0e84c15ca321794"
+
+[[artifacts]]
 path = "SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.c"
 kind = "edk2_source"
 sha256 = "3c44138c483da997a96f707bd0cc6b67d6dc1309ad7c0762f5de0267322ff933"
@@ -122,6 +142,16 @@ sha256 = "3c44138c483da997a96f707bd0cc6b67d6dc1309ad7c0762f5de0267322ff933"
 path = "SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf"
 kind = "edk2_module_inf"
 sha256 = "3bb4fb871de7b3765a1f2bd5e6358d9f7f369d32d3fcd8265c734bd2c3d4d99d"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.c"
+kind = "edk2_source"
+sha256 = "eec8f242eb0278aaa1e9e6221b4d4d635248dc4aef1227e7abf695f5790695c6"
+
+[[artifacts]]
+path = "SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.inf"
+kind = "edk2_module_inf"
+sha256 = "0d4e01f5835845646097ef897d243d3453ad61d680baecd7aaec39e1f576ee5c"
 
 [[artifacts]]
 path = "SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.c"
@@ -146,12 +176,12 @@ sha256 = "3b61bba502ca7741e24143609a27f609581e786642f3c189a67ce2ae1a46ca28"
 [[artifacts]]
 path = "SideKernelPkg/Library/Tpm2StartupLib/Tpm2StartupLib.c"
 kind = "edk2_source"
-sha256 = "aefa61e89620830e8c2d8179b19f1f6081fa4363a30e231657ad40244e1b32b8"
+sha256 = "9b952fdc3f70e72fa44c05df90dd5312072c0417086912b24ab4d53347497f13"
 
 [[artifacts]]
 path = "SideKernelPkg/Library/Tpm2StartupLib/Tpm2StartupLib.inf"
 kind = "edk2_module_inf"
-sha256 = "13593e89908cc5b8163fa16b004b511180f43e93260a19c35bb8c7641ee44832"
+sha256 = "4046f1f068d843ed63d241b6015cb9ec5cd67e5db728bbc9aecbdb277703a6a3"
 
 [[artifacts]]
 path = "SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.c"
@@ -186,7 +216,7 @@ sha256 = "fe5316bcda1afa676bfc33365a9c1ffb4acdb45f04cba6bae711a2f1d2d5edb8"
 [[artifacts]]
 path = "SideKernelPkg/SideKernelPkg.dec"
 kind = "edk2_package_dec"
-sha256 = "ee4fcce73a0408abd635328811233a22ea2f2a55c6cd5372c398a8e535c17b41"
+sha256 = "eb30fe6866c685a484aa050c1c2facc11df23f6cf302ebc5362c03fab4ea2d5f"
 
 [[artifacts]]
 path = "SideKernelPkg/Test/Makefile"
@@ -196,7 +226,7 @@ sha256 = "2c526e83d4ed7dda315ef043d43dacca965f03f16fb7322deb7d7bdfd392ec78"
 [[artifacts]]
 path = "SideKernelPkg/Test/test_abi.c"
 kind = "edk2_source"
-sha256 = "1c82adcdd49266f36d009e50dbdb11b6c786013abc8f787104a34cd0f5440bc3"
+sha256 = "8bddef0a86a4163e40500a1b34b806c4f3d3b7199729bb85aa8d8c02e0acc46c"
 
 [[artifacts]]
 path = "SideKernelPkg/Test/test_clock_runtime.c"
@@ -251,12 +281,12 @@ sha256 = "5df6b04a070ef66ab807fa946d95dcb858d2e417006fdcbf9da73a365298f8cd"
 [[artifacts]]
 path = "patches/0008-remove-shared-platform-io.patch"
 kind = "edk2_patch"
-sha256 = "baafa0659d80d19a5ba1dfefbb25030909f49c6ad5086236140bffaa50419670"
+sha256 = "77aeb7665561ba99a130d982a7f220c1545a2d7cc06e52e9752003cf1db40041"
 
 [[artifacts]]
 path = "policy/libraries.toml"
 kind = "policy"
-sha256 = "7af4db869100086beef872cb0c5c20b20090cae71f1da82febf8efa8aa513314"
+sha256 = "8b7c98dbc7afe8339f751e3036b9a07ed86b101bf1b1683db68e1071f70a79ce"
 
 [[artifacts]]
 path = "policy/modules.toml"

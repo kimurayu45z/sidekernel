@@ -706,6 +706,8 @@ ResetSystemLib | SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemL
 MtrrLib | SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf
 MicrocodeLib | SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf
 WorkspaceSelectionLib | SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf
+Tpm2DeviceLib | SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.inf
+Tcg2PhysicalPresenceLib | SideKernelPkg/Library/Tcg2PhysicalPresenceLibNull/Tcg2PhysicalPresenceLibNull.inf
 <------------------------------------------------------------------------------>
 <==============================================================================>
 

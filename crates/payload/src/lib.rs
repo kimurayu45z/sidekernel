@@ -4,11 +4,12 @@
 pub mod decoder;
 pub mod elf;
 pub mod hob;
+pub mod nvram;
 
 pub use decoder::{
-    DecodedClockHob, DecodedExtraDataEntry, DecodedHobSummary, DecodedOccupiedRange,
-    DecodedResetHob, DecodedRootBridge, DecodedSegmentInfo, SimulatedEfiMemoryDescriptor,
-    decode_edk2_hob_list,
+    DecodedClockHob, DecodedExtraDataEntry, DecodedHobSummary, DecodedNvramHob,
+    DecodedOccupiedRange, DecodedResetHob, DecodedRootBridge, DecodedSegmentInfo, DecodedTpmHob,
+    SimulatedEfiMemoryDescriptor, decode_edk2_hob_list,
 };
 pub use elf::{
     EFI_FIRMWARE_FILE_SYSTEM2_GUID, EFI_FIRMWARE_FILE_SYSTEM3_GUID, ElfLoadSegment,
@@ -21,12 +22,19 @@ pub use hob::{
     EFI_HOB_TYPE_GUID_EXTENSION, EFI_HOB_TYPE_HANDOFF, EFI_HOB_TYPE_MEMORY_ALLOCATION,
     EFI_HOB_TYPE_RESOURCE_DESCRIPTOR, EFI_MEMORY_RUNTIME, EFI_RESERVED_MEMORY_TYPE,
     EFI_RUNTIME_SERVICES_DATA, FirmwareProfile, FirmwareVolumePlacement, GUID_EFI_GRAPHICS_INFO,
-    GUID_SIDEKERNEL_CLOCK, GUID_SIDEKERNEL_OCCUPIED_RANGES, GUID_SIDEKERNEL_RESET,
-    GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
-    GUID_UNIVERSAL_PAYLOAD_PCI_ROOT_BRIDGE, GUID_UPL_PCI_SEGMENT_INFO, GraphicsInfoHob,
-    HobLayoutConfig, HobList, ResolvedVerifiedFirmwareProfile, SK_WS_MAX_OCCUPIED,
+    GUID_SIDEKERNEL_CLOCK, GUID_SIDEKERNEL_NVRAM, GUID_SIDEKERNEL_OCCUPIED_RANGES,
+    GUID_SIDEKERNEL_RESET, GUID_SIDEKERNEL_TPM, GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE,
+    GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA, GUID_UNIVERSAL_PAYLOAD_PCI_ROOT_BRIDGE,
+    GUID_UPL_PCI_SEGMENT_INFO, GraphicsInfoHob, HobLayoutConfig, HobList,
+    ResolvedVerifiedFirmwareProfile, SIDEKERNEL_NVRAM_STORE_SIZE, SK_WS_MAX_OCCUPIED,
     SK_WS_MAX_RESOURCES, SKOC_OWNER_ACPI_RECLAIM, SKOC_OWNER_CLOCK_NVS, SKOC_OWNER_CLOCK_RUNTIME,
     SKOC_OWNER_DISPLAY_RING, SKOC_OWNER_ELF_SEGMENT, SKOC_OWNER_FIRMWARE_VOLUME,
     SKOC_OWNER_HOB_POOL, SKOC_OWNER_PAGE_TABLES, SKOC_OWNER_STACK, VerifiedFirmwareProfile,
     build_universal_payload_hobs, required_edk2_workspace_size, select_edk2_workspace,
+};
+pub use nvram::{
+    AuthenticatedNvramEntry, GUID_EFI_AUTHENTICATED_VARIABLE, GUID_EFI_CERT_X509,
+    GUID_EFI_GLOBAL_VARIABLE, GUID_EFI_IMAGE_SECURITY_DATABASE, GUID_SIDEKERNEL_SIGNATURE_OWNER,
+    VAR_ATTR_AUTH_NV_BS_RT, VAR_ATTR_NV_BS_RT, build_authenticated_nvram_store,
+    encode_efi_timestamp, make_x509_efi_signature_list, parse_authenticated_nvram_store,
 };

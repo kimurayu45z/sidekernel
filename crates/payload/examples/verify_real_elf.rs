@@ -94,6 +94,7 @@ fn main() {
             }),
             display: None,
             reset_mailbox_phys: None,
+            nvram_store_phys: None,
         }),
         direct_physical_msi: true,
     }

@@ -342,6 +342,7 @@ mod tests {
                     slot_capacity: 0x0100_0000,
                 }),
                 reset_mailbox_phys: None,
+                nvram_store_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -551,6 +552,7 @@ mod tests {
                 }),
                 display: None,
                 reset_mailbox_phys: None,
+                nvram_store_phys: None,
             }),
             direct_physical_msi: true,
         }

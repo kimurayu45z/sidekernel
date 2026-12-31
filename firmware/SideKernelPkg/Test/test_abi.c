@@ -9,6 +9,8 @@
 #include <Guid/SideKernelClock.h>
 #include <IndustryStandard/SideKernelClockAbi.h>
 #include <IndustryStandard/SideKernelResetAbi.h>
+#include <IndustryStandard/SideKernelTpmAbi.h>
+#include <IndustryStandard/SideKernelNvramAbi.h>
 
 /* 1. SKCL discovery HOB: 48-byte payload / 72-byte outer GUID HOB. */
 _Static_assert(sizeof(SIDEKERNEL_HOB_GENERIC_HEADER) == 8, "HOB generic header must be 8 bytes");
@@ -103,3 +105,26 @@ _Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, MailboxPhys) == 16, "SKRH 
 _Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, Reserved) == 24, "SKRH Reserved @ 24");
 _Static_assert(SIDEKERNEL_RESET_HOB_VERSION == 1U, "SKRH version == 1");
 _Static_assert(SIDEKERNEL_RESET_HOB_OUTER_SIZE == 56U, "SKRH outer size == 56");
+
+/* 7. SKTP TPM 2.0 CRB lease HOB: 32-byte payload / 56-byte outer GUID HOB. */
+_Static_assert(sizeof(SIDEKERNEL_TPM_HOB_PAYLOAD) == 32, "SKTP payload must be 32 bytes");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, Magic) == 0, "SKTP Magic @ 0");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, Version) == 4, "SKTP Version @ 4");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, PayloadLength) == 6, "SKTP PayloadLength @ 6");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, Epoch) == 8, "SKTP Epoch @ 8");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, MmioBase) == 16, "SKTP MmioBase @ 16");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, MmioLength) == 24, "SKTP MmioLength @ 24");
+_Static_assert(offsetof(SIDEKERNEL_TPM_HOB_PAYLOAD, StartMethod) == 28, "SKTP StartMethod @ 28");
+_Static_assert(SIDEKERNEL_TPM_HOB_OUTER_SIZE == 56U, "SKTP outer size == 56");
+
+/* 8. SKNV pre-seeded EMU NVRAM HOB: 32-byte payload / 56-byte outer GUID HOB. */
+_Static_assert(sizeof(SIDEKERNEL_NVRAM_HOB_PAYLOAD) == 32, "SKNV payload must be 32 bytes");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, Magic) == 0, "SKNV Magic @ 0");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, Version) == 4, "SKNV Version @ 4");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, PayloadLength) == 6, "SKNV PayloadLength @ 6");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, Epoch) == 8, "SKNV Epoch @ 8");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, StorePhys) == 16, "SKNV StorePhys @ 16");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, StoreSize) == 24, "SKNV StoreSize @ 24");
+_Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, Reserved) == 28, "SKNV Reserved @ 28");
+_Static_assert(SIDEKERNEL_NVRAM_HOB_OUTER_SIZE == 56U, "SKNV outer size == 56");
+_Static_assert(SIDEKERNEL_NVRAM_STORE_SIZE == 0x40000U, "SKNV store size == 256 KiB");

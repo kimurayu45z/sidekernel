@@ -1,0 +1,34 @@
+## @file
+#  Lease-gated CRB-only TPM 2.0 Device Library for SideKernelPkg (R22-P1-01).
+#
+#  Strictly refuses ANY MMIO read or write to 0xFED4_0000 unless a valid, unique
+#  `gSideKernelTpmHobGuid` ("SKTP" v1) lease HOB is present in the handoff stream.
+#  Eliminates legacy TIS/FIFO code paths from the audited binary closure.
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = PrivateTpm2DeviceLibCrb
+  FILE_GUID                      = 534B5443-5281-4F4C-91C8-D5D54F8B3B33
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = Tpm2DeviceLib|DXE_DRIVER DXE_RUNTIME_DRIVER UEFI_APPLICATION UEFI_DRIVER
+  CONSTRUCTOR                    = PrivateTpm2DeviceLibCrbConstructor
+
+[Sources]
+  PrivateTpm2DeviceLibCrb.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SecurityPkg/SecurityPkg.dec
+  SideKernelPkg/SideKernelPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  HobLib
+  IoLib
+  TimerLib
+
+[Guids]
+  gSideKernelTpmHobGuid          ## SOMETIMES_CONSUMES  ## HOB

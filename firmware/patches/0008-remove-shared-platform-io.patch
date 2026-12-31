@@ -11,7 +11,7 @@ index c4ecd3a..63d387d 100644
    # Revisit after switching to 3.0 branch
    GCC:*_GCC5_*_CC_FLAGS    = -Wno-unused-but-set-variable
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
-index b66981a..b2aa4ad 100644
+index b66981a..20c4e85 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.dsc
 +++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
 @@ -23,7 +23,7 @@
@@ -118,7 +118,7 @@ index b66981a..b2aa4ad 100644
 -  TpmMeasurementLib|MdeModulePkg/Library/TpmMeasurementLibNull/TpmMeasurementLibNull.inf
 +  # SideKernel Patch 0008 (Stage 5B): Real TPM 2.0 measurement + CRB-only dTPM + non-interactive PP.
 +  TpmMeasurementLib|SecurityPkg/Library/DxeTpmMeasurementLib/DxeTpmMeasurementLib.inf
-+  Tpm2DeviceLib|SecurityPkg/Library/Tpm2DeviceLibDTpm/Tpm2DeviceLibDTpm.inf
++  Tpm2DeviceLib|SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.inf
 +  Tpm2CommandLib|SecurityPkg/Library/Tpm2CommandLib/Tpm2CommandLib.inf
 +  Tcg2PhysicalPresenceLib|SideKernelPkg/Library/Tcg2PhysicalPresenceLibNull/Tcg2PhysicalPresenceLibNull.inf
 +  HashLib|SecurityPkg/Library/HashLibBaseCryptoRouter/HashLibBaseCryptoRouterDxe.inf
@@ -199,15 +199,12 @@ index b66981a..b2aa4ad 100644
    gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
    gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvStoreReserved|0
    gEfiMdeModulePkgTokenSpaceGuid.PcdFlashNvStorageVariableBase|0
-@@ -835,11 +830,16 @@
+@@ -835,11 +830,13 @@
    gEfiMdeModulePkgTokenSpaceGuid.PcdTestKeyUsed|FALSE
    gUefiCpuPkgTokenSpaceGuid.PcdSevEsIsEnabled|0
    gEfiMdeModulePkgTokenSpaceGuid.PcdPciDisableBusEnumeration|TRUE
-+  # SideKernel Patch 0008 (Stage 5B): CRB-only TPM 2.0 (0xFED4_0000) + SHA-256/SHA-384 banks.
++  # SideKernel Patch 0008 (Stage 6A): Lease-gated CRB-only TPM 2.0 (SKTP HOB) + SHA-256/SHA-384 banks.
 +  gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid|{ 0x5a, 0xf2, 0x6b, 0x28, 0xc3, 0xc2, 0x8c, 0x40, 0xb3, 0xb4, 0x25, 0xe6, 0x75, 0x8b, 0x73, 0x17 }
-+  gEfiSecurityPkgTokenSpaceGuid.PcdTpmBaseAddress|0xFED40000
-+  gEfiSecurityPkgTokenSpaceGuid.PcdActiveTpmInterfaceType|0xFF
-+  gEfiSecurityPkgTokenSpaceGuid.PcdCRBIdleByPass|0xFF
 +  gEfiSecurityPkgTokenSpaceGuid.PcdTcg2HashAlgorithmBitmap|0x00000006
 +  gEfiSecurityPkgTokenSpaceGuid.PcdTpm2HashMask|0x00000006
 +  gEfiSecurityPkgTokenSpaceGuid.PcdTpm2AcpiTableRev|4
@@ -219,7 +216,7 @@ index b66981a..b2aa4ad 100644
    gEfiMdePkgTokenSpaceGuid.PcdUartDefaultBaudRate|$(UART_DEFAULT_BAUD_RATE)
    gEfiMdePkgTokenSpaceGuid.PcdUartDefaultDataBits|$(UART_DEFAULT_DATA_BITS)
    gEfiMdePkgTokenSpaceGuid.PcdUartDefaultParity|$(UART_DEFAULT_PARITY)
-@@ -962,50 +962,20 @@
+@@ -962,50 +959,20 @@
  !if $(SECURE_BOOT_ENABLE) == TRUE
        NULL|SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.inf
  !endif
@@ -278,7 +275,7 @@ index b66981a..b2aa4ad 100644
  
    MdeModulePkg/Universal/Metronome/Metronome.inf
    MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
-@@ -1017,11 +987,8 @@
+@@ -1017,11 +984,8 @@
  !endif
    # SideKernel Patch 0007: Partition-private runtime clock (zero CMOS 0x70/0x71 access).
    SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf
@@ -291,7 +288,7 @@ index b66981a..b2aa4ad 100644
    #
    MdeModulePkg/Universal/PCD/Dxe/Pcd.inf {
      <LibraryClasses>
-@@ -1029,35 +996,12 @@
+@@ -1029,35 +993,12 @@
    }
  
    MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
@@ -327,7 +324,7 @@ index b66981a..b2aa4ad 100644
  
    #
    # PCI Support
-@@ -1069,52 +1013,23 @@
+@@ -1069,52 +1010,23 @@
    }
  
    #
@@ -363,12 +360,12 @@ index b66981a..b2aa4ad 100644
 -
 -  #
 -  # Support for loading Option ROMs from PCI-Express devices
--  #
+   #
 -!if $(LOAD_OPTION_ROMS) == TRUE
 -  UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
 -!endif
 -
-   #
+-  #
 -  # Usb Support
 +  # USB Support (xHCI + Bus + Keyboard + MassStorage only; legacy UHCI/EHCI excluded)
    #
@@ -382,6 +379,18 @@ index b66981a..b2aa4ad 100644
  
    #
    # ISA Support
+@@ -1163,7 +1075,10 @@
+ !endif
+ 
+ !if $(VARIABLE_SUPPORT) == "EMU"
+-  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
++  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf {
++    <LibraryClasses>
++      NULL|SideKernelPkg/Library/PrivateNvramHobLib/PrivateNvramHobLib.inf
++  }
+ !elseif $(VARIABLE_SUPPORT) == "SMMSTORE"
+   UefiPayloadPkg/SmmStoreFvb/SmmStoreFvbRuntimeDxe.inf
+   MdeModulePkg/Universal/FaultTolerantWriteDxe/FaultTolerantWriteDxe.inf
 @@ -1201,6 +1116,8 @@
  
  [Components.X64]

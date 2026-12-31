@@ -3932,6 +3932,12 @@ pub fn audit_level_c_build_report(
             &["ResetSystemLib", "DebugLib"],
         ));
     }
+    if resolved_set.contains("SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf") {
+        required_consumer_classes.push((
+            "SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf",
+            &["Tpm2DeviceLib", "Tcg2PhysicalPresenceLib", "DebugLib"],
+        ));
+    }
     if resolved_set.contains("UefiCpuPkg/CpuDxe/CpuDxe.inf") {
         required_consumer_classes.push((
             "UefiCpuPkg/CpuDxe/CpuDxe.inf",
@@ -5510,6 +5516,8 @@ mod tests {
                 req("ResetSystemLib"),
                 req("MtrrLib"),
                 req("MicrocodeLib"),
+                req("Tpm2DeviceLib"),
+                req("Tcg2PhysicalPresenceLib"),
                 req("DebugLib"),
             ]),
         );
@@ -6270,7 +6278,9 @@ mod tests {
             "ResetSystemLib = \"SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf\"\n",
             "MtrrLib = \"SideKernelPkg/Library/ReadOnlyMtrrLib/ReadOnlyMtrrLib.inf\"\n",
             "MicrocodeLib = \"SideKernelPkg/Library/MicrocodeLibNull/MicrocodeLibNull.inf\"\n",
-            "WorkspaceSelectionLib = \"SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf\"\n\n",
+            "WorkspaceSelectionLib = \"SideKernelPkg/Library/WorkspaceSelectionLib/WorkspaceSelectionLib.inf\"\n",
+            "Tpm2DeviceLib = \"SideKernelPkg/Library/PrivateTpm2DeviceLibCrb/PrivateTpm2DeviceLibCrb.inf\"\n",
+            "Tcg2PhysicalPresenceLib = \"SideKernelPkg/Library/Tcg2PhysicalPresenceLibNull/Tcg2PhysicalPresenceLibNull.inf\"\n\n",
             "[effective_pcds]\n",
             "\"gUefiPayloadPkgTokenSpaceGuid.PcdHandOffFdtEnable\" = \"FALSE\"\n",
             "\"gEfiMdeModulePkgTokenSpaceGuid.PcdPciDisableBusEnumeration\" = \"TRUE\"\n",

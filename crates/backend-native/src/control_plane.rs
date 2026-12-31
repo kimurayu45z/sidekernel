@@ -218,17 +218,43 @@ impl ResetMailboxWatcher {
         }))
     }
 
-    /// Stamps `HostState = Reclaimed (3)` ONLY after an active reset request was observed and
-    /// host DMA fencing + CPU teardown have completed.
+    /// Stamps `HostState = Reclaimed (3)` ONLY after host DMA fencing and CPU teardown have completed.
+    ///
+    /// Accepts BOTH guest-initiated shutdown (`Observed`) and host-initiated stop / Force Power Off
+    /// (`Idle`, after validating `"SKRS"` magic/version/flags/epoch on `page`) (`R22-P2-01`).
     pub fn mark_reclaimed(&mut self, page: &mut [u8]) -> Result<(), ResetMailboxError> {
         if page.len() < RESET_MAILBOX_SIZE {
             return Err(ResetMailboxError::InvalidPageLength(page.len()));
         }
-        if self.host_state != ResetHostState::Observed {
+        if !matches!(
+            self.host_state,
+            ResetHostState::Observed | ResetHostState::Idle
+        ) {
             return Err(ResetMailboxError::InvalidTransition(format!(
                 "cannot mark reclaimed from {:?}",
                 self.host_state
             )));
+        }
+        if page[0..4] != RESET_MAILBOX_MAGIC {
+            return Err(ResetMailboxError::CorruptHeader(String::from(
+                "magic != 'SKRS'",
+            )));
+        }
+        let version: u16 = u16::from_le_bytes([page[4], page[5]]);
+        let flags: u16 = u16::from_le_bytes([page[6], page[7]]);
+        if version != RESET_ABI_VERSION || flags != 0 {
+            return Err(ResetMailboxError::CorruptHeader(format!(
+                "version={version}, flags={flags:#x}"
+            )));
+        }
+        let epoch: u64 = u64::from_le_bytes([
+            page[8], page[9], page[10], page[11], page[12], page[13], page[14], page[15],
+        ]);
+        if epoch != self.expected_epoch {
+            return Err(ResetMailboxError::EpochMismatch {
+                expected: self.expected_epoch,
+                actual: epoch,
+            });
         }
         self.host_state = ResetHostState::Reclaimed;
         page[28..32].copy_from_slice(&(ResetHostState::Reclaimed as u32).to_le_bytes());
@@ -392,6 +418,19 @@ impl PartitionControlPlane {
         self.display_ring
             .release_lease(lease)
             .map_err(|boxed: Box<(RingError, FrameLease)>| ControlPlaneError::Display(boxed.0))
+    }
+
+    /// Initiates a host-driven stop / Force Power Off (`Running -> Stopping`) when the host
+    /// tears down a partition without waiting for a guest `"SKRS"` request (`R22-P2-01`).
+    pub fn begin_host_stop(&mut self) -> Result<(), ControlPlaneError> {
+        if self.state != InstanceState::Running {
+            return Err(ControlPlaneError::InvalidState(format!(
+                "begin_host_stop requires Running state, found {:?}",
+                self.state
+            )));
+        }
+        self.state = InstanceState::Stopping;
+        Ok(())
     }
 
     /// Completes host teardown after DMA fencing and CPU reclamation have succeeded:
@@ -626,8 +665,13 @@ mod tests {
         ResetMailboxWatcher::init_page(&mut page, 99).expect("init");
         let mut watcher: ResetMailboxWatcher = ResetMailboxWatcher::new(99).expect("watcher");
 
-        // Cannot mark reclaimed before observing a reset request!
-        assert!(watcher.mark_reclaimed(&mut page).is_err());
+        // Double-reclaim rejected cleanly; host-initiated reclaim from Idle succeeds after header check (`R22-P2-01`).
+        let mut reclaim_watcher: ResetMailboxWatcher = ResetMailboxWatcher::new(99).expect("w2");
+        reclaim_watcher
+            .mark_reclaimed(&mut page)
+            .expect("host-initiated reclaim from Idle");
+        assert!(reclaim_watcher.mark_reclaimed(&mut page).is_err());
+        ResetMailboxWatcher::init_page(&mut page, 99).expect("re-init");
 
         // Wrong epoch rejected.
         simulate_guest_skrs_publish(&mut page, 100, ResetReason::Cold, 1);
@@ -653,5 +697,55 @@ mod tests {
             watcher.poll(&mut page),
             Err(ResetMailboxError::CorruptHeader(_))
         ));
+    }
+
+    #[test]
+    fn r22_p2_01_host_initiated_force_stop_reclaims_cleanly_without_guest_skrs() {
+        let epoch: u64 = 55;
+        let initial_time: CivilTime = CivilTime {
+            year: 2026,
+            month: 12,
+            day: 31,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            nanosecond: 0,
+            timezone: TIMEZONE_UNSPECIFIED,
+            daylight: 0,
+        };
+        let clock: ClockAuthority =
+            ClockAuthority::new(epoch, 1, initial_time, 1_000_000, CLOCK_DEFAULT_HZ).expect("clk");
+        let mut clock_pages: SharedClockPages = SharedClockPages::default();
+        let display_ring: SharedFrameRing =
+            SharedFrameRing::new(epoch, 2, 64 * 1024).expect("ring");
+        let mut reset_page: Vec<u8> = vec![0u8; RESET_PAGE_SIZE];
+
+        let mut cp: PartitionControlPlane = PartitionControlPlane::start_running(
+            epoch,
+            clock,
+            &mut clock_pages,
+            1_000_000,
+            display_ring,
+            &mut reset_page,
+        )
+        .expect("start");
+        assert_eq!(cp.state(), InstanceState::Running);
+        // Cannot reclaim directly from Running before begin_host_stop().
+        assert!(cp.complete_host_reclamation(&mut reset_page).is_err());
+
+        cp.begin_host_stop().expect("begin host stop");
+        assert_eq!(cp.state(), InstanceState::Stopping);
+        cp.complete_host_reclamation(&mut reset_page)
+            .expect("host-initiated reclamation from Idle SKRS");
+        assert_eq!(cp.state(), InstanceState::Stopped);
+        assert_eq!(
+            u32::from_le_bytes([
+                reset_page[28],
+                reset_page[29],
+                reset_page[30],
+                reset_page[31]
+            ]),
+            ResetHostState::Reclaimed as u32
+        );
     }
 }
