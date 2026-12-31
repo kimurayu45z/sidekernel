@@ -50,7 +50,7 @@ summary = "Eliminate broadcast INIT-SIPI-SIPI, IA32_APIC_BASE (0x1B) writes, and
 order = 5
 name = "0005-local-timers.patch"
 status = "verified"
-sha256 = "65be3175d6ac0a60c0adf3c855dcc9ed2ac407a2d1c797bcb94890a7f8057cf8"
+sha256 = "f2c6426fc979a82af8ddc96f961ffd585402434859e957c716e622b3ebe2e723"
 targets = ["UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c", "UefiPayloadPkg/UefiPayloadPkg.dsc", "UefiPayloadPkg/UefiPayloadPkg.fdf"]
 summary = "Select LocalApicTimerDxe and CPU-based timer libraries; exclude HPET, PM timer, PIT, and legacy RTC"
 
@@ -216,7 +216,7 @@ sha256 = "64fa95a63bb02e5efa86c0361d687453a009f14273382038b469a036920ae5ce"
 [[artifacts]]
 path = "patches/0005-local-timers.patch"
 kind = "edk2_patch"
-sha256 = "65be3175d6ac0a60c0adf3c855dcc9ed2ac407a2d1c797bcb94890a7f8057cf8"
+sha256 = "f2c6426fc979a82af8ddc96f961ffd585402434859e957c716e622b3ebe2e723"
 
 [[artifacts]]
 path = "patches/0006-scoped-pci.patch"

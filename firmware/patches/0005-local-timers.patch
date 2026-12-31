@@ -1,8 +1,40 @@
 diff --git a/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c b/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c
-index 1955b90..070990a 100644
+index 1955b90..89a7aa8 100644
 --- a/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c
 +++ b/UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c
-@@ -60,9 +60,24 @@ CpuidCoreClockCalculateTscFrequency (
+@@ -45,24 +45,48 @@ CpuidCoreClockCalculateTscFrequency (
+ {
+   UINT64  TscFrequency;
+   UINT64  CoreXtalFrequency;
++  UINT32  MaxLeaf;
++  UINT32  BaseMhz;
+   UINT32  RegEax;
+   UINT32  RegEbx;
+   UINT32  RegEcx;
+ 
+   //
+-  // Use CPUID leaf 0x15 Time Stamp Counter and Nominal Core Crystal Clock Information
+-  // EBX returns 0 if not supported. ECX, if non zero, provides Core Xtal Frequency in hertz.
+-  // TSC frequency = (ECX, Core Xtal Frequency) * EBX/EAX.
++  // SideKernel Patch 0005: Check CPUID max standard leaf before querying
++  // leaf 0x15 so pre-Skylake Intel CPUs (MaxLeaf < 0x15) cannot return
++  // non-zero bits from CPUID.(MaxLeaf) and bypass the fallback.
+   //
+-  AsmCpuid (CPUID_TIME_STAMP_COUNTER, &RegEax, &RegEbx, &RegEcx, NULL);
++  RegEax = 0;
++  RegEbx = 0;
++  RegEcx = 0;
++  AsmCpuid (0, &MaxLeaf, NULL, NULL, NULL);
++  if (MaxLeaf >= CPUID_TIME_STAMP_COUNTER) {
++    //
++    // Use CPUID leaf 0x15 Time Stamp Counter and Nominal Core Crystal Clock Information
++    // EBX returns 0 if not supported. ECX, if non zero, provides Core Xtal Frequency in hertz.
++    // TSC frequency = (ECX, Core Xtal Frequency) * EBX/EAX.
++    //
++    AsmCpuid (CPUID_TIME_STAMP_COUNTER, &RegEax, &RegEbx, &RegEcx, NULL);
++  }
+ 
+   //
    // If EAX or EBX returns 0, the XTAL ratio is not enumerated.
    //
    if ((RegEax == 0) || (RegEbx == 0)) {
@@ -14,10 +46,6 @@ index 1955b90..070990a 100644
 +    // fall back to CPUID leaf 0x16 (base MHz) or nominal XTAL * 100 so
 +    // MpInitLib CheckTimeout never deadlocks on a 0 Hz TSC frequency.
 +    //
-+    UINT32  MaxLeaf;
-+    UINT32  BaseMhz;
-+
-+    AsmCpuid (0, &MaxLeaf, NULL, NULL, NULL);
 +    if (MaxLeaf >= 0x16) {
 +      AsmCpuid (0x16, &BaseMhz, NULL, NULL, NULL);
 +      if ((BaseMhz & 0xFFFFu) != 0) {

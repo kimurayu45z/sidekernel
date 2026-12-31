@@ -203,8 +203,9 @@ cpu1_pm32_entry:
     movw %ax, %fs
     movw %ax, %gs
 
-    /* Record CPU 1 entry on sentinel page (0x7F20_1008 = 1) */
-    movl $1, (HOST_SENTINEL + 8)
+    /* Record CPU 1 entry atomically on sentinel page (0x7F20_1008 += 1) so
+     * any stray broadcast SIPI at vector 0x08 increments above 1 and fails. */
+    lock incl (HOST_SENTINEL + 8)
 
     /* Load 64-bit GDT and staged CR3 from BOOT_PARAMS+24 */
     lgdt gdt64_ptr

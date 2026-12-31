@@ -318,7 +318,7 @@ if oracle is None and proc.poll() is None:
                                     elif ht == 3:
                                         rt, ra, b0, l0 = struct.unpack_from("<IIQQ", mm, hoff + 24)
                                         print(f"    RES_DESC type={rt} attr={ra:#x} [{b0:#x}..{b0+l0:#x})")
-                                    elif ht == 9:
+                                    elif ht == 6:
                                         sm, si = struct.unpack_from("<BB", mm, hoff + 8)
                                         print(f"    CPU_HOB mem_bits={sm} io_bits={si}")
                                     elif ht == 0xFFFF:
@@ -410,7 +410,7 @@ triple_fault = "Triple fault" in qemu_log or "triple fault" in qemu_log.lower()
 cpu_resets = qemu_log.count("CPU Reset")
 print(f"  QEMU log             : cpu_resets={cpu_resets}, triple_fault={triple_fault}")
 
-if all_passed != 1 or done != 1 or triple_fault or clock_acks < 1 or host_magic != b"HOST" or cpu1_entered != 1:
+if all_passed != 1 or done != 1 or triple_fault or clock_acks < 1 or host_magic != b"HOST" or host_undisturbed != 1 or cpu1_entered != 1:
     print("=== qemu.log (tail) ===")
     print(qemu_log[-3000:])
     sys.exit(1)

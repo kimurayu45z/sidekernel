@@ -36,7 +36,7 @@ This document specifies the exact 8 ordered upstream patches checked into `firmw
 
 ### `0005-local-timers.patch`
 - **Targets**: `UefiCpuPkg/Library/CpuTimerLib/CpuTimerLib.c`, `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
-- **Change**: Bind `TimerLib` to `UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf`, add CPUID leaf `0x16` / nominal `PcdCpuCoreCrystalClockFrequency * 100` fallback when CPUID leaf `0x15` returns zero (preventing 0 Hz `CheckTimeout` deadlock in `MpInitLib` on AMD/older Intel/TCG), include `OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf`, and exclude HPET, ACPI PM Timer, 8254 PIT (`0x40..0x43`), and legacy RTC timer paths.
+- **Change**: Bind `TimerLib` to `UefiCpuPkg/Library/CpuTimerLib/BaseCpuTimerLib.inf`, check `CPUID.00H:EAX` (`MaxLeaf >= 0x15`) before querying CPUID leaf `0x15`, and add CPUID leaf `0x16` / nominal `PcdCpuCoreCrystalClockFrequency * 100` fallback when leaf `0x15` is unavailable or returns zero (preventing 0 Hz `CheckTimeout` deadlock in `MpInitLib` on AMD, pre-Skylake Intel, and TCG), include `OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf`, and exclude HPET, ACPI PM Timer, 8254 PIT (`0x40..0x43`), and legacy RTC timer paths.
 - **Gate**: Level C library/module policy + `PcdFSBClock` / `PcdCpuCoreCrystalClockFrequency` validation + `audit_x86_disassembly` (`AuditCategory::HpetAccess` / `ForbiddenLegacyIo`).
 
 ### `0006-scoped-pci.patch`
@@ -66,3 +66,19 @@ The real Stage 1 ELF (`SideKernelPayload.elf` @ `0x40000000`) and real `stage_pa
   3. `gRT->SetVariable` / `GetVariable` EMU NV round-trip = `EFI_SUCCESS` (`0x534B3256`).
   4. `EFI_CPU_IO2_PROTOCOL->Io.Read(0x21)` = `EFI_UNSUPPORTED` (`0x8000000000000003`, fail-closed `MmioOnlyCpuIo2Dxe`).
   5. `gRT->ResetSystem(EfiResetShutdown)` parks cleanly in `PrivateResetSystemLib` (`cli; hlt`, zero host reset I/O).
+
+## 4. Stage 3 OS-Handoff & Post-`ExitBootServices` Verification (Offline Docker + QEMU TCG)
+
+Stage 3 (`tools/stage3-qemu-harness/`, run strictly with `--network=none --memory=4g --cpus=4`, zero `/dev/kvm`) extends Stage 2 across the full OS-kernel handoff boundary required by Windows 11 (`winload.efi` / `ntoskrnl.exe`) and Linux `efistub`:
+
+- **Stage 3A (Pre-Enabled Hardware `x2APIC` Mode Boot, `shim64_stage3.S -DSTAGE3_X2APIC=1`)**:
+  - Host CPU 0 pre-enables `IA32_APIC_BASE.EXTD = 1` on CPUs 0, 1, and 2 (`0xfee00d00`, `0xfee00c00`, `0xfee00c00`) and wakes Partition BSP (CPU 1) strictly via directed x2APIC `MSR 0x830`.
+  - Exercises every Patch `0004` constant-`ECX` x2APIC `wrmsr` (`0x80B`, `0x80F`, `0x832..0x83E`) and hardware-masked `0x830` (`andl $0xfff3ffff, %eax`). Both CPU 1 and CPU 2 (verified via `EFI_MP_SERVICES_PROTOCOL.StartupThisAP`) remain in x2APIC mode (`0xfee00c00`) with Host CPU 0 undisturbed (`sentinel=b"HOST"`, `undisturbed=1`, `cpu1_entered=1`).
+- **Stage 3B (`GetMemoryMap` -> `ExitBootServices` -> Non-Identity `SetVirtualAddressMap` Torture, `stage3_runtime_oracle.c`)**:
+  - Verified in **both** xAPIC and x2APIC modes: asserts exact EFI memory map descriptors (`0x7F10_2000..0x7F10_3FFF` = `EfiRuntimeServicesData | EFI_MEMORY_RUNTIME`, `0x7F10_0000..0x7F10_1FFF` = `EfiACPIMemoryNVS` without `EFI_MEMORY_RUNTIME`, `0x7F00_0000..0x7F07_FFFF` = `EfiACPIReclaimMemory`), calls `ExitBootServices()` (`EFI_SUCCESS`), calls `SetVirtualAddressMap()` shifting all runtime descriptors by `+0x0000_0080_0000_0000`, builds fresh 4-level page tables that **unmap all 514 `EFI_MEMORY_RUNTIME` 4 KiB physical pages from `PML4[0]`** (so any unconverted physical pointer immediately `#PF` traps), switches `CR3`, and passes virtualized `gRT_virt->GetTime()` (`2026`), `gRT_virt->SetTime(2027-01-01 00:15:30 UTC)` -> `gRT_virt->GetTime()` (`2027-01-01 00:15`), `gRT_virt->GetVariable()` (pre-EBS `0x534B3256`), `gRT_virt->SetVariable()` / `GetVariable()` (post-EBS NV `0x534B3356`), and `gRT_virt->ResetSystem(EfiResetShutdown)` with zero `#PF`/`#GP` faults.
+- **Stage 3C (Intel ACPICA `iasl`/`acpiexec` + Unmodified Debian Linux 6.12 `vmlinuz` EFI-Stub Boot)**:
+  - **ACPICA `iasl` + `acpiexec`**: Verifies RSDP/XSDT/FACP/APIC/MCFG/DSDT checksums, disassembles `sidekernel-acpi` DSDT with zero errors, and evaluates `\_SB.TAD0._GCP` (`0x0C`), `\_SB.PC00._CRS` (44-byte Bus 1 + MMIO `0xD000_0000..0xD1FF_FFFF`), and `\_SB.PC00._OSC` (`STS0=0x10` masked, `CTL0=0x15` granted) with zero AML exceptions or leaks.
+  - **Unmodified Debian `linux-image-cloud-amd64` (6.12.123) Boot**: Chainloaded from isolated PCIe Bus 1 NVMe FAT32 ESP (`stage3c_linux_launcher.c`), traverses `SideKernelPayload.elf` -> `ExitBootServices` -> `SetVirtualAddressMap` -> `sidekernel-acpi` -> PCIe `0000:01:00.0` (`nvme0n1p1`) -> BusyBox `/init` -> live `efivarfs.ko` UEFI runtime variable write/read (`SK3C`) -> `acpi_tad.ko` `_GCP` evaluation -> `reboot: Power down` (`PrivateResetSystemLib`) while Host CPU 0 stays 100% undisturbed.
+  - **Empirical Linux vs. Windows OS-Kernel Notes Observed in Stage 3C**:
+    - Unmodified Linux 6.12 `arch/x86/kernel/cpu/topology.c` checks `MSR_IA32_APICBASE.BSP` (bit 8, hardware-pinned to CPU 0) and applies its kdump 1-CPU clamp (`Assuming crash kernel. Limiting to one CPU`); Windows 11 HAL does not impose this kdump clamp and enumerates all MADT CPUs (matching Stage 3A/3B `MpInitLib` 2/2 SMP on APIC IDs 1 & 2).
+    - Upstream Linux `drivers/acpi/acpi_tad.c` requires `_GCP` bit 0 (`ACPI_TAD_AC_WAKE`), rejecting real-time-only `_GCP = 0x0C` (`Unsupported capabilities`) while Windows `acpitime.sys` consumes `_GCP = 0x0C` (`_GRT`/`_SRT`) directly.

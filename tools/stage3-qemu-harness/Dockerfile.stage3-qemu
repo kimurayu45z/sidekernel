@@ -1,0 +1,19 @@
+# Unprivileged Stage 3 QEMU TCG Dynamic Boot & OS-Handoff Verification Image.
+# Extends `sidekernel-stage2-qemu:trixie` with:
+#   - `acpica-tools` (Intel reference `acpiexec` / `iasl` for AML verification)
+#   - `linux-image-cloud-amd64` (unmodified Linux x86_64 EFI stub kernel)
+#   - `busybox-static`, `cpio`, `gzip` (minimal initramfs for Stage 3C boot proof)
+# Runs strictly software-emulated x86_64 (`-accel tcg`) with zero `/dev/kvm`,
+# zero host kernel modules, and `--network=none` at test time.
+FROM sidekernel-stage2-qemu:trixie
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    acpica-tools \
+    busybox-static \
+    cpio \
+    gzip \
+    linux-image-cloud-amd64 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
