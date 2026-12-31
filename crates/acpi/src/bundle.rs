@@ -129,7 +129,16 @@ pub fn build_acpi_bundle(plan: &PartitionPlan) -> Result<AcpiBundle, AcpiError> 
     });
 
     // 3. MADT (`APIC`).
-    let madt_bytes: Vec<u8> = build_madt(&plan.cpus, plan.direct_physical_msi)?;
+    let phantom_ioapic_u32: Option<u32> =
+        match plan.private_memory.and_then(|pm| pm.phantom_ioapic_phys) {
+            Some(phys) => Some(u32::try_from(phys).map_err(|_| {
+                AcpiError::Validation(format!(
+                    "phantom IOAPIC physical address {phys:#x} exceeds 32-bit MADT Type 1 field"
+                ))
+            })?),
+            None => None,
+        };
+    let madt_bytes: Vec<u8> = build_madt(&plan.cpus, plan.direct_physical_msi, phantom_ioapic_u32)?;
     let madt_phys: u64 = place_table(&mut cursor, madt_bytes.len())?;
     xsdt_entries.push(madt_phys);
     tables.push(PlacedTable {
@@ -344,6 +353,7 @@ mod tests {
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
                 smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -555,6 +565,7 @@ mod tests {
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
                 smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -565,5 +576,27 @@ mod tests {
         let dsdt: &PlacedTable = bundle.find_table(b"DSDT").expect("DSDT");
         assert!(dsdt.bytes.windows(4).any(|w: &[u8]| w == b"PC00"));
         assert!(dsdt.bytes.windows(4).any(|w: &[u8]| w == b"PC01"));
+    }
+
+    #[test]
+    fn madt_emits_phantom_ioapic_type1_entry_when_configured() {
+        let mut plan: PartitionPlan = sample_plan(true);
+        let mut pm: PrivateMemoryLayout = plan.private_memory.expect("pm");
+        pm.phantom_ioapic_phys = Some(0x7F19_0000);
+        plan.private_memory = Some(pm);
+
+        let bundle: AcpiBundle = build_acpi_bundle(&plan).expect("bundle with phantom ioapic");
+        assert!(bundle.verify_all_checksums());
+        let madt: &PlacedTable = bundle.find_table(b"APIC").expect("MADT present");
+        assert_eq!(madt.bytes.len(), 44 + 3 * 8 + 12);
+        let ioapic_entry: &[u8] = &madt.bytes[44 + 3 * 8..44 + 3 * 8 + 12];
+        assert_eq!(
+            ioapic_entry,
+            &[
+                0x01, 0x0C, 0x00, 0x00, // Type=1 (IOAPIC), Length=12, Id=0, Reserved=0
+                0x00, 0x00, 0x19, 0x7F, // Address=0x7F19_0000
+                0x00, 0x00, 0x00, 0x00, // GsiBase=0
+            ]
+        );
     }
 }

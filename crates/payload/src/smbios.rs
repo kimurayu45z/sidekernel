@@ -772,6 +772,7 @@ mod tests {
                 reset_mailbox_phys: Some(0x7F10_4000),
                 nvram_store_phys: Some(0x7F14_0000),
                 smbios3_table_phys: Some(0x7F18_0000),
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }

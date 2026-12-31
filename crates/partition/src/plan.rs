@@ -235,8 +235,16 @@ impl DisplayRingLayout {
 pub const NVRAM_STORE_SIZE_BYTES: u64 = 0x0004_0000;
 /// Dedicated 16 KiB SMBIOS 3.0 (`_SM3_`) entry point + structure table region (`0x4000`).
 pub const SMBIOS_TABLE_SIZE_BYTES: u64 = 0x0000_4000;
+/// Dedicated 4 KiB zeroed private RAM page for Windows 11 phantom MADT Type 1 I/O APIC (`0x1000`).
+///
+/// Empirically verified on unmodified Windows 11 Build 26300.9457 (`ntoskrnl.exe`):
+/// `HalpApicDiscover` only registers APIC `ControllerId=2` when MADT contains a Type 1 (`IOAPIC`)
+/// entry, and `HalpApicInitializeIoUnit` reads `IOWIN` (`+0x10`) after writing `0`; seeing `0`
+/// causes it to mark the IO unit `Disabled=1` and return `STATUS_SUCCESS`, enabling pure Local APIC
+/// + MSI/MSI-X operation without ever touching the host's physical I/O APIC at `0xFEC0_0000`.
+pub const PHANTOM_IOAPIC_SIZE_BYTES: u64 = PAGE_SIZE;
 
-/// Authoritative partition-private cooperative memory reservations (clock, display ring, reset mailbox, NVRAM, SMBIOS 3.0).
+/// Authoritative partition-private cooperative memory reservations (clock, display ring, reset mailbox, NVRAM, SMBIOS 3.0, phantom I/O APIC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateMemoryLayout {
     /// Non-zero partition incarnation epoch bound into `TAD0`, `SKCL`, `SKRH`, `SKNV`, and `SKFB` headers.
@@ -254,6 +262,10 @@ pub struct PrivateMemoryLayout {
     /// Optional 16 KiB `EfiRuntimeServicesData` SMBIOS 3.0 (`_SM3_`) table region consumed by `SmbiosDxe`.
     #[serde(default)]
     pub smbios3_table_phys: Option<u64>,
+    /// Optional 4 KiB below-4 GiB zeroed `EfiReservedMemoryType` phantom MADT Type 1 I/O APIC page
+    /// for unmodified Windows 11 HAL APIC registration without touching host `0xFEC0_0000`.
+    #[serde(default)]
+    pub phantom_ioapic_phys: Option<u64>,
 }
 
 impl PrivateMemoryLayout {
@@ -324,6 +336,30 @@ impl PrivateMemoryLayout {
             if end > MAX_CANONICAL_4LEVEL_IDENTITY {
                 return Err(PartitionError::InvalidPrivateMemory(format!(
                     "SMBIOS 3.0 end {end:#x} exceeds 4-level canonical limit {MAX_CANONICAL_4LEVEL_IDENTITY:#x}"
+                )));
+            }
+            ranges.push(r);
+        }
+        if let Some(ioapic_phys) = self.phantom_ioapic_phys {
+            if ioapic_phys == 0 || !ioapic_phys.is_multiple_of(PAGE_SIZE) {
+                return Err(PartitionError::InvalidPrivateMemory(format!(
+                    "phantom IOAPIC page ({ioapic_phys:#x}) must be non-zero and 4 KiB aligned"
+                )));
+            }
+            // R25-P1-01: Use `MemoryKind::DisplayRing` (`EfiReservedMemoryType`, NO `EFI_MEMORY_RUNTIME`)
+            // so the OS never builds a Write-Back EFI runtime virtual alias to a page HAL maps Uncached.
+            let r: PhysicalRange = PhysicalRange::new(
+                ioapic_phys,
+                PHANTOM_IOAPIC_SIZE_BYTES,
+                MemoryKind::DisplayRing,
+            )?;
+            let end: u64 = r.checked_end_exclusive().ok_or_else(|| {
+                PartitionError::InvalidPrivateMemory(String::from("phantom IOAPIC range overflow"))
+            })?;
+            // MADT Type 1 `IoApicAddress` is a 32-bit physical address.
+            if end > 0x1_0000_0000u64 {
+                return Err(PartitionError::InvalidPrivateMemory(format!(
+                    "phantom IOAPIC end {end:#x} exceeds 32-bit MADT Type 1 address ceiling 0x1_0000_0000"
                 )));
             }
             ranges.push(r);
@@ -1316,6 +1352,7 @@ mod tests {
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
                 smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1443,6 +1480,33 @@ mod tests {
         assert!(matches!(
             b2.build(),
             Err(PartitionError::DmaOutsidePartitionRam { .. })
+        ));
+    }
+
+    #[test]
+    fn validates_phantom_ioapic_alignment_and_32bit_madt_ceiling() {
+        let mut b_ok: PartitionPlanBuilder = valid_builder();
+        if let Some(ref mut pm) = b_ok.private_memory {
+            pm.phantom_ioapic_phys = Some(0x7F19_0000);
+        }
+        assert!(b_ok.build().is_ok());
+
+        let mut b_high: PartitionPlanBuilder = valid_builder();
+        if let Some(ref mut pm) = b_high.private_memory {
+            pm.phantom_ioapic_phys = Some(0x1_0000_0000);
+        }
+        assert!(matches!(
+            b_high.build(),
+            Err(PartitionError::InvalidPrivateMemory(_))
+        ));
+
+        let mut b_unaligned: PartitionPlanBuilder = valid_builder();
+        if let Some(ref mut pm) = b_unaligned.private_memory {
+            pm.phantom_ioapic_phys = Some(0x7F19_0100);
+        }
+        assert!(matches!(
+            b_unaligned.build(),
+            Err(PartitionError::InvalidPrivateMemory(_))
         ));
     }
 }

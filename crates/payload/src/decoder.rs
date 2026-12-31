@@ -1443,6 +1443,7 @@ mod tests {
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
                 smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -2489,6 +2490,7 @@ mod tests {
             reset_mailbox_phys: Some(0x7F20_4000),
             nvram_store_phys: Some(0x7F24_0000),
             smbios3_table_phys: Some(0x7F28_0000),
+            phantom_ioapic_phys: None,
         });
         plan.tpm = Some(sidekernel_partition::Tpm2Interface {
             control_area_address: 0xFED4_0040,

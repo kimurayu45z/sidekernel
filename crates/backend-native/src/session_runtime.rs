@@ -163,6 +163,7 @@ pub struct NativePartitionSession {
     nvram_store: ProfileNvramStore,
     nvram_ram: Vec<u8>,
     smbios3_ram: Option<Vec<u8>>,
+    phantom_ioapic_ram: Option<Vec<u8>>,
     staged: StagedPartitionArtifacts,
     kernel_session: SimulatedKernelSession,
     control_plane: PartitionControlPlane,
@@ -222,6 +223,19 @@ impl NativePartitionSession {
             validate_smbios3_region(smbios_phys, &region)
                 .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
             Some(region)
+        } else {
+            None
+        };
+
+        // R25-P1-02: Explicitly zero-initialize the 4 KiB phantom MADT Type 1 I/O APIC page
+        // on every launch so stale physical DRAM bytes can never enable bogus GSI pins.
+        let phantom_ioapic_ram: Option<Vec<u8>> = if let Some(pm) = cfg.plan.private_memory
+            && pm.phantom_ioapic_phys.is_some()
+        {
+            Some(vec![
+                0u8;
+                sidekernel_partition::PHANTOM_IOAPIC_SIZE_BYTES as usize
+            ])
         } else {
             None
         };
@@ -309,6 +323,7 @@ impl NativePartitionSession {
             nvram_store,
             nvram_ram,
             smbios3_ram,
+            phantom_ioapic_ram,
             staged,
             kernel_session,
             control_plane,
@@ -379,6 +394,11 @@ impl NativePartitionSession {
     /// Returns the synthesized 16 KiB SMBIOS 3.0 region, if enabled in the plan.
     pub fn smbios3_ram(&self) -> Option<&[u8]> {
         self.smbios3_ram.as_deref()
+    }
+
+    /// Read-only view of the zero-initialized 4 KiB phantom MADT Type 1 I/O APIC page (`R25-P1-02`).
+    pub fn phantom_ioapic_ram(&self) -> Option<&[u8]> {
+        self.phantom_ioapic_ram.as_deref()
     }
 
     /// Mutable access to the 256 KiB live NVRAM RAM slice (for test/guest simulation).
@@ -545,6 +565,7 @@ mod tests {
                 reset_mailbox_phys: Some(0x7F10_4000),
                 nvram_store_phys: Some(0x7F14_0000),
                 smbios3_table_phys: Some(0x7F18_0000),
+                phantom_ioapic_phys: Some(0x7F19_0000),
             }),
             direct_physical_msi: true,
         }
@@ -605,6 +626,11 @@ mod tests {
                 pool_id: 5,
                 range: PhysicalRange::new(0x7F14_0000, 0x44000, MemoryKind::ClockRuntime)
                     .expect("nvram_smbios_rt"),
+            },
+            RegisteredHostPool {
+                pool_id: 6,
+                range: PhysicalRange::new(0x7F19_0000, 0x1000, MemoryKind::DisplayRing)
+                    .expect("phantom_ioapic_reserved"),
             },
         ];
         let pools_map: BTreeMap<u32, PhysicalRange> = pools

@@ -153,10 +153,16 @@ fn main() {
             .expect("read uefi mbox");
         read_page(&mut ram_file, reset_mbox_phys, &mut reset_page).expect("read reset page");
 
-        // Ensure valid SKRS header before polling if QEMU zeroed it concurrently.
+        // Ensure valid SKRS header before polling if QEMU zeroed it concurrently,
+        // without ever blocking SKCK clock mailbox responsiveness!
         if reset_page[0..4] != RESET_MAILBOX_MAGIC {
-            thread::sleep(Duration::from_millis(20));
-            continue;
+            let mut init_rst: Vec<u8> = vec![0u8; RESET_PAGE_SIZE];
+            let _ = sidekernel_backend_native::control_plane::ResetMailboxWatcher::init_page(
+                &mut init_rst,
+                epoch,
+            );
+            let _ = write_page(&mut ram_file, reset_mbox_phys, &init_rst);
+            reset_page.copy_from_slice(&init_rst);
         }
 
         let elapsed_us: u64 = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX / 2);
@@ -213,7 +219,7 @@ fn main() {
             return;
         }
 
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(1));
     }
 
     eprintln!(

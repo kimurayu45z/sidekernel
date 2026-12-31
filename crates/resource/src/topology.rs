@@ -1885,6 +1885,7 @@ mod tests {
             reset_mailbox_phys: None,
             nvram_store_phys: None,
             smbios3_table_phys: None,
+            phantom_ioapic_phys: None,
         };
         let topo: HostTopology =
             parse_host_topology_from_reader(&snap, &mcfg, &madt, &manifest).expect("parse topo");
@@ -2018,6 +2019,7 @@ mod tests {
             reset_mailbox_phys: None,
             nvram_store_phys: None,
             smbios3_table_phys: None,
+            phantom_ioapic_phys: None,
         };
         let topo: HostTopology =
             parse_host_topology_from_reader(&snap, &mcfg, &x2_madt, &full_manifest)

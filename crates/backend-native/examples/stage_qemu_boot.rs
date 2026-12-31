@@ -41,6 +41,7 @@ const CLOCK_UEFI_MBOX: u64 = 0x7F10_3000;
 const RESET_MBOX_PHYS: u64 = 0x7F10_4000;
 const NVRAM_STORE_PHYS: u64 = 0x7F14_0000;
 const SMBIOS_TABLE_PHYS: u64 = 0x7F18_0000;
+const PHANTOM_IOAPIC_PHYS: u64 = 0x7F19_0000;
 const ORACLE_RESULT_BASE: u64 = 0x7F20_0000;
 const DISPLAY_RING_BASE: u64 = 0x7F30_0000;
 const PARTITION_EPOCH: u64 = 1;
@@ -104,7 +105,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <SideKernelPayload.elf> <out_dir> [--win11-peripherals] [--no-tpm] [--nvram-file <256KiB.bin>]",
+            "Usage: {} <SideKernelPayload.elf> <out_dir> [--win11-peripherals] [--no-tpm] [--nvram-file <256KiB.bin>] [--high-ram-gib <1..=4>]",
             args[0]
         );
         std::process::exit(2);
@@ -114,6 +115,7 @@ fn main() {
     let mut win11_peripherals: bool = false;
     let mut no_tpm: bool = false;
     let mut nvram_file: Option<PathBuf> = None;
+    let mut high_ram_gib: u64 = 1;
     let mut idx: usize = 3;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -131,6 +133,18 @@ fn main() {
                     std::process::exit(2);
                 }
                 nvram_file = Some(PathBuf::from(&args[idx + 1]));
+                idx += 2;
+            }
+            "--high-ram-gib" => {
+                if idx + 1 >= args.len() {
+                    eprintln!("--high-ram-gib requires a number (1..=4)");
+                    std::process::exit(2);
+                }
+                high_ram_gib = args[idx + 1].parse::<u64>().expect("valid high_ram_gib");
+                assert!(
+                    (1..=4).contains(&high_ram_gib),
+                    "high_ram_gib must be 1..=4"
+                );
                 idx += 2;
             }
             other => {
@@ -154,10 +168,21 @@ fn main() {
     //   * SKFB shared display ring @ 0x7F30_0000
     let low_trampoline: PhysicalRange =
         PhysicalRange::new(0x0001_0000, 0x0004_0000, MemoryKind::LowConventionalRam).expect("low");
+    // Unmodified Windows 11 `ntoskrnl.exe` (`HalpAcpiAllocateMemory`) hardcodes a 16 MiB
+    // (`0x0100_0000`) ceiling when calling `HalpAllocPhysicalMemory` for `ACPI_BIOS_MULTI_NODE`
+    // and early ACPI table caching. Reserve a clean 12 MiB slice `[4 MiB .. 16 MiB)` above the
+    // 1 MiB shim and below 16 MiB so Windows 11 HAL initializes ACPI cleanly without touching
+    // host memory or the 64 MiB DXE workspace inside `low_4g_ram`.
+    let low_16m_ram: PhysicalRange =
+        PhysicalRange::new(0x0040_0000, 0x00C0_0000, MemoryKind::UsableRam).expect("low16m");
     let low_4g_ram: PhysicalRange =
         PhysicalRange::new(0x4000_0000, 0x3E00_0000, MemoryKind::UsableRam).expect("low4g");
-    let high_ram: PhysicalRange =
-        PhysicalRange::new(0x1_0000_0000, 0x4000_0000, MemoryKind::UsableRam).expect("high");
+    let high_ram: PhysicalRange = PhysicalRange::new(
+        0x1_0000_0000,
+        high_ram_gib * 0x4000_0000,
+        MemoryKind::UsableRam,
+    )
+    .expect("high");
     let acpi_reclaim: PhysicalRange = PhysicalRange::new(
         ACPI_RECLAIM_BASE,
         ACPI_RECLAIM_SIZE,
@@ -296,12 +321,12 @@ fn main() {
             },
         ],
         host_core_thread_counts: HashMap::<(u32, u32), u32>::new(),
-        ram: vec![low_4g_ram, high_ram],
+        ram: vec![low_16m_ram, low_4g_ram, high_ram],
         low_memory: vec![low_trampoline],
         acpi_reclaim,
         pci_roots,
         devices,
-        dma_ranges: vec![low_4g_ram, high_ram],
+        dma_ranges: vec![low_16m_ram, low_4g_ram, high_ram],
         timer: TimerPolicy::default(),
         tpm,
         private_memory: Some(PrivateMemoryLayout {
@@ -316,6 +341,7 @@ fn main() {
             reset_mailbox_phys: Some(RESET_MBOX_PHYS),
             nvram_store_phys: nvram_file.as_ref().map(|_| NVRAM_STORE_PHYS),
             smbios3_table_phys: Some(SMBIOS_TABLE_PHYS),
+            phantom_ioapic_phys: win11_peripherals.then_some(PHANTOM_IOAPIC_PHYS),
         }),
         direct_physical_msi: true,
     }
@@ -438,6 +464,16 @@ fn main() {
     fs::write(out_dir.join("smbios3_table.bin"), &smbios_blob).expect("write smbios3_table.bin");
     blobs.push((SMBIOS_TABLE_PHYS, String::from("smbios3_table.bin")));
 
+    // 7d. Zeroed 4 KiB phantom MADT Type 1 I/O APIC page for Windows 11 HAL (Stage 7C)
+    let phantom_ioapic_json: u64 = if win11_peripherals {
+        let zero_page: [u8; 4096] = [0u8; 4096];
+        fs::write(out_dir.join("phantom_ioapic.bin"), zero_page).expect("write phantom_ioapic.bin");
+        blobs.push((PHANTOM_IOAPIC_PHYS, String::from("phantom_ioapic.bin")));
+        PHANTOM_IOAPIC_PHYS
+    } else {
+        0u64
+    };
+
     // 8. Emit JSON manifest for QEMU harnesses
     let mut json: String = String::from("{\n");
     json.push_str(&format!("  \"entry_phys\": {entry_phys},\n"));
@@ -452,6 +488,9 @@ fn main() {
     json.push_str(&format!("  \"reset_mailbox_phys\": {RESET_MBOX_PHYS},\n"));
     json.push_str(&format!("  \"nvram_store_phys\": {nvram_phys_json},\n"));
     json.push_str(&format!("  \"smbios3_table_phys\": {SMBIOS_TABLE_PHYS},\n"));
+    json.push_str(&format!(
+        "  \"phantom_ioapic_phys\": {phantom_ioapic_json},\n"
+    ));
     json.push_str(&format!("  \"display_ring_phys\": {DISPLAY_RING_BASE},\n"));
     json.push_str(&format!(
         "  \"oracle_result_phys\": {ORACLE_RESULT_BASE},\n"

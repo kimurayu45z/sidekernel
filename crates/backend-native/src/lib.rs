@@ -420,6 +420,30 @@ fn stage_partition_artifacts_inner(
         if let Some(rst) = pm.reset_mailbox_phys {
             expected_skoc.push((rst, rst + 4096, SKOC_OWNER_CLOCK_RUNTIME, "reset_mailbox"));
         }
+        if let Some(nv) = pm.nvram_store_phys {
+            expected_skoc.push((
+                nv,
+                nv + sidekernel_partition::NVRAM_STORE_SIZE_BYTES,
+                SKOC_OWNER_CLOCK_RUNTIME,
+                "nvram_store",
+            ));
+        }
+        if let Some(smb) = pm.smbios3_table_phys {
+            expected_skoc.push((
+                smb,
+                smb + sidekernel_partition::SMBIOS_TABLE_SIZE_BYTES,
+                SKOC_OWNER_CLOCK_RUNTIME,
+                "smbios3_table",
+            ));
+        }
+        if let Some(ioapic) = pm.phantom_ioapic_phys {
+            expected_skoc.push((
+                ioapic,
+                ioapic + sidekernel_partition::PHANTOM_IOAPIC_SIZE_BYTES,
+                SKOC_OWNER_DISPLAY_RING,
+                "phantom_ioapic",
+            ));
+        }
     }
     for (eb, ee, owner, label) in expected_skoc {
         if !verify_skoc_owner_coverage(&decoded_hobs.occupied_ranges, eb, ee, owner) {
@@ -688,6 +712,18 @@ fn stage_partition_artifacts_inner(
                     )));
                 }
             }
+        }
+        if let Some(ioapic_phys) = pm.phantom_ioapic_phys
+            && !decoded_hobs.verify_efi_memory_coverage(
+                ioapic_phys,
+                sidekernel_partition::PHANTOM_IOAPIC_SIZE_BYTES,
+                EFI_RESERVED_MEMORY_TYPE,
+                false,
+            )
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "phantom IOAPIC page {ioapic_phys:#x} lacks EfiReservedMemoryType coverage"
+            )));
         }
     }
 
@@ -1318,6 +1354,7 @@ mod tests {
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
                 smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1507,6 +1544,7 @@ mod tests {
                 reset_mailbox_phys: None,
                 nvram_store_phys: None,
                 smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1686,6 +1724,7 @@ mod tests {
                     reset_mailbox_phys: None,
                     nvram_store_phys: None,
                     smbios3_table_phys: None,
+                    phantom_ioapic_phys: None,
                 }),
                 direct_physical_msi: true,
             },
