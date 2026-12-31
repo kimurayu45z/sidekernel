@@ -23,6 +23,8 @@ typedef enum {
 } EFI_RESET_TYPE;
 
 extern void SideKernelResetBindMailbox (void *MailboxBase, uint64_t Epoch);
+extern uint64_t SideKernelResetBindFromHobPayload (const SIDEKERNEL_RESET_HOB_PAYLOAD *Hob);
+extern uint64_t SideKernelResetApplyVirtualAddress (void *NewVirtualBase);
 extern void SideKernelResetSetSeqForTest (uint32_t Seq);
 extern void ResetCold (void);
 extern void ResetWarm (void);
@@ -111,6 +113,36 @@ main (
   assert (Mbox.ReasonCode == SIDEKERNEL_RESET_REASON_WARM);
   assert (Mbox.RequestId == 0xFFFFFFFFU);
 
-  printf ("SideKernelPkg C PrivateResetSystemLib self-tests passed (6/6)\n");
+  /* 5. Stage 4C: SKRH v1 HOB validation & one-shot virtual address conversion. */
+  _Alignas(4096) SIDEKERNEL_RESET_MAILBOX PageMbox;
+  _Alignas(4096) SIDEKERNEL_RESET_MAILBOX VirtMbox;
+  memset (&PageMbox, 0, sizeof (PageMbox));
+  memset (&VirtMbox, 0, sizeof (VirtMbox));
+
+  SIDEKERNEL_RESET_HOB_PAYLOAD BadHob = {
+    { 'S', 'K', 'R', 'H' }, 1U, 32U, 77ULL, (uint64_t)(uintptr_t)&PageMbox + 16ULL, 0ULL
+  };
+  assert (SideKernelResetBindFromHobPayload (&BadHob) != 0ULL); /* Unaligned -> rejected */
+
+  SIDEKERNEL_RESET_HOB_PAYLOAD GoodHob = {
+    { 'S', 'K', 'R', 'H' }, 1U, 32U, 77ULL, (uint64_t)(uintptr_t)&PageMbox, 0ULL
+  };
+  assert (SideKernelResetBindFromHobPayload (&GoodHob) == 0ULL);
+  assert (SideKernelResetApplyVirtualAddress (&VirtMbox) == 0ULL);
+  assert (SideKernelResetApplyVirtualAddress (&VirtMbox) != 0ULL); /* Second conversion rejected */
+  ResetShutdown ();
+  assert (PageMbox.PublishedId == 0U); /* Old physical page untouched after virtual remap! */
+  assert (memcmp (VirtMbox.Magic, "SKRS", 4) == 0);
+  assert (VirtMbox.Epoch == 77ULL);
+  assert (VirtMbox.ReasonCode == SIDEKERNEL_RESET_REASON_SHUTDOWN);
+  assert (VirtMbox.RequestId == 1U && VirtMbox.PublishedId == 1U);
+
+  /* Invalid virtual address fails closed (quiesces safely without touching memory). */
+  SideKernelResetBindMailbox (&PageMbox, 78ULL);
+  assert (SideKernelResetApplyVirtualAddress ((void *)((uintptr_t)&VirtMbox + 8U)) != 0ULL);
+  ResetCold ();
+  assert (PageMbox.PublishedId == 0U);
+
+  printf ("SideKernelPkg C PrivateResetSystemLib self-tests passed (8/8)\n");
   return 0;
 }

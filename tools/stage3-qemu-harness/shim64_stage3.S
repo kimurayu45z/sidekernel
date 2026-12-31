@@ -347,11 +347,14 @@ cpu1_pm32_entry:
     lock incl (HOST_SENTINEL + 8)
 
 #ifdef STAGE3_X2APIC
-    /* Ensure CPU 1 enters SideKernelPayload with IA32_APIC_BASE.EXTD = 1 */
+    /* Ensure CPU 1 enters SideKernelPayload with IA32_APIC_BASE.EXTD = 1 (and attempt
+     * core-local BSP = 1 per Intel SDM Vol. 3A §10.4.4; QEMU TCG keeps bit 8 read-only
+     * while bare-metal Intel CPUs accept R/W bit 8). Read back actual MSR value. */
     movl $MSR_APIC_BASE, %ecx
     rdmsr
-    orl  $0x00000C00, %eax
+    orl  $0x00000D00, %eax
     wrmsr
+    rdmsr
     movl %eax, (HOST_SENTINEL + 20)
 
     movl $MSR_X2APIC_SVR, %ecx
@@ -360,6 +363,9 @@ cpu1_pm32_entry:
     wrmsr
 #else
     movl $MSR_APIC_BASE, %ecx
+    rdmsr
+    orl  $0x00000900, %eax
+    wrmsr
     rdmsr
     movl %eax, (HOST_SENTINEL + 20)
 #endif

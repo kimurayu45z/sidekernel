@@ -41,13 +41,13 @@ This document specifies the exact 8 ordered upstream patches checked into `firmw
 
 ### `0006-scoped-pci.patch`
 - **Targets**: `MdePkg/Library/PciSegmentLibSegmentInfo/PciSegmentLibCommon.c`, `UefiPayloadPkg/BlSupportDxe/BlSupportDxe.c`, `UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.c`, `UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeSupport.c`, `UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c`, `UefiPayloadPkg/UefiPayloadEntry/AcpiTable.c`
-- **Change**: Disable legacy `0xCF8`/`0xCFC` fallback scanning, preserve disjoint PCIe bus intervals per segment from `SKPR` / MCFG, and prevent single-base ECAM widening across unowned host buses.
+- **Change**: Disable legacy `0xCF8`/`0xCFC` fallback scanning, preserve disjoint PCIe bus intervals per segment from `SKPR` / MCFG, prevent single-base ECAM widening across unowned host buses, and match `UplSegmentInfo->SegmentInfo[0..Count)` strictly by `SegmentNumber` (eliminating out-of-bounds `SegmentInfo[IndexForRb]` reads on multi-root same-segment topologies discovered in Stage 4B).
 - **Gate**: `PcdPciDisableBusEnumeration = TRUE`, `PcdPcieResizableBarSupport = FALSE`, `PcdSrIovSupport = FALSE`, and zero `0xCF8`/`0xCFC..0xCFF` port I/O in disassembly (`AuditCategory::UnscopedPci`).
 
 ### `0007-private-runtime.patch`
 - **Targets**: `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
-- **Change**: Replace `ResetSystemLib` with `SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf`, replace `PcatRealTimeClockRuntimeDxe` with `SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf` (`[Depex] gEfiRuntimeArchProtocolGuid` so `gBS->CalculateCrc32` is registered by `RuntimeDxe` first), and enable `PcdEmuVariableNvModeEnable = TRUE` (zero host SPI flash / CMOS `0x70`/`0x71` / `0xCF9` access).
-- **Gate**: Mandatory 7-class Level C policy + host ASan/UBSan C tests (`test_clock_runtime.c` 12/12, `test_reset_lib.c` 6/6) + zero `0x70`/`0x71`/`0xCF9` I/O + Stage 2 live `SKCK` v2 `GetTime` verification.
+- **Change**: Replace `ResetSystemLib` with `SideKernelPkg/Library/PrivateResetSystemLib/PrivateResetSystemLib.inf` (`DXE_RUNTIME_DRIVER` constructor discovering unique `gSideKernelResetHobGuid` `"SKRH"` v1 HOB and converting `mResetMailbox` via `EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE` `EfiConvertPointer`), replace `PcatRealTimeClockRuntimeDxe` with `SideKernelPkg/PrivateTimeRuntimeDxe/PrivateTimeRuntimeDxe.inf` (`[Depex] gEfiRuntimeArchProtocolGuid` so `gBS->CalculateCrc32` is registered by `RuntimeDxe` first), and enable `PcdEmuVariableNvModeEnable = TRUE` (zero host SPI flash / CMOS `0x70`/`0x71` / `0xCF9` access).
+- **Gate**: Mandatory 7-class Level C policy + host ASan/UBSan C tests (`test_clock_runtime.c` 12/12, `test_reset_lib.c` 8/8) + zero `0x70`/`0x71`/`0xCF9` I/O + Stage 2/3/4 live `SKCK` v2 & `SKRS` v1 verification.
 
 ### `0008-remove-shared-platform-io.patch`
 - **Targets**: `UefiPayloadPkg/UefiPayloadPkg.dsc`, `UefiPayloadPkg/UefiPayloadPkg.fdf`
@@ -80,5 +80,22 @@ Stage 3 (`tools/stage3-qemu-harness/`, run strictly with `--network=none --memor
   - **ACPICA `iasl` + `acpiexec`**: Verifies RSDP/XSDT/FACP/APIC/MCFG/DSDT checksums, disassembles `sidekernel-acpi` DSDT with zero errors, and evaluates `\_SB.TAD0._GCP` (`0x0C`), `\_SB.PC00._CRS` (44-byte Bus 1 + MMIO `0xD000_0000..0xD1FF_FFFF`), and `\_SB.PC00._OSC` (`STS0=0x10` masked, `CTL0=0x15` granted) with zero AML exceptions or leaks.
   - **Unmodified Debian `linux-image-cloud-amd64` (6.12.123) Boot**: Chainloaded from isolated PCIe Bus 1 NVMe FAT32 ESP (`stage3c_linux_launcher.c`), traverses `SideKernelPayload.elf` -> `ExitBootServices` -> `SetVirtualAddressMap` -> `sidekernel-acpi` -> PCIe `0000:01:00.0` (`nvme0n1p1`) -> BusyBox `/init` -> live `efivarfs.ko` UEFI runtime variable write/read (`SK3C`) -> `acpi_tad.ko` `_GCP` evaluation -> `reboot: Power down` (`PrivateResetSystemLib`) while Host CPU 0 stays 100% undisturbed.
   - **Empirical Linux vs. Windows OS-Kernel Notes Observed in Stage 3C**:
-    - Unmodified Linux 6.12 `arch/x86/kernel/cpu/topology.c` checks `MSR_IA32_APICBASE.BSP` (bit 8, hardware-pinned to CPU 0) and applies its kdump 1-CPU clamp (`Assuming crash kernel. Limiting to one CPU`); Windows 11 HAL does not impose this kdump clamp and enumerates all MADT CPUs (matching Stage 3A/3B `MpInitLib` 2/2 SMP on APIC IDs 1 & 2).
+    - Unmodified Linux 6.12 `arch/x86/kernel/cpu/topology.c` checks `MSR_IA32_APICBASE.BSP` (bit 8, read-only `0` on non-CPU0 vCPUs in QEMU TCG; software R/W per core per Intel SDM Vol. 3A §10.4.4 on bare-metal Intel CPUs) and applies its kdump 1-CPU clamp when bit 8 is `0`; Windows 11 HAL does not impose this kdump clamp and enumerates all MADT CPUs (matching Stage 3A/3B `MpInitLib` 2/2 SMP on APIC IDs 1 & 2).
     - Upstream Linux `drivers/acpi/acpi_tad.c` requires `_GCP` bit 0 (`ACPI_TAD_AC_WAKE`), rejecting real-time-only `_GCP = 0x0C` (`Unsupported capabilities`) while Windows `acpitime.sys` consumes `_GCP = 0x0C` (`_GRT`/`_SRT`) directly.
+
+## 5. Stage 4 Windows 11 Peripherals, Runtime `"SKRS"` Reset Mailbox & Signing Ceremony
+
+Stage 4 (`tools/stage4-qemu-harness/` + `tools/edk2-builder/rehearse-signing-ceremony.sh`, 100% offline with zero `/dev/kvm`, zero `/dev/tpm*`, zero host kernel risk) closes the remaining Windows 11 boot peripheral and supply-chain gates:
+
+- **Stage 4A (Zero-Warning ACPI & Handoff Hardening)**:
+  - Omitted empty `Name(_PRT, Package(){})` on MSI/MSI-X-only PCIe root bridges in `crates/acpi/src/aml.rs` (per ACPI 6.4 §6.2.13), eliminating all `ACPI Warning` lines in unmodified Linux 6.12 `dmesg` (`ZERO_ACPI_WARNINGS: PASS`).
+  - Added core-local `IA32_APIC_BASE.BSP` write+readback to `shim64_stage3.S` (recording bare-metal save/set/restore contract for Partition BSP authenticity) and closed `R20-P2-01` (`OP_SET_TIME` handling in `run-stage3c-in-container.sh`).
+- **Stage 4B (Windows 11 Mandatory Peripherals in QEMU Q35 TCG, `tools/stage4-qemu-harness/`)**:
+  - Multi-root 3-bridge Q35 topology: `rp0` -> Bus 1 NVMe (`01:00.0`), `rp1` -> Bus 2 `bochs-display` (`02:00.0`, `1024x768x32` linear FB @ `0xD200_0000`, zero legacy VGA I/O), `rp2` -> Bus 3 `qemu-xhci` (`03:00.0` + `usb-kbd`), plus unprivileged userspace `swtpm` TPM 2.0 CRB (`0xFED4_0000`, `ACPI TPM2` + `MSFT0101`) and `SKFB` (`SKRN0001`).
+  - Caught & fixed a real multi-root same-segment out-of-bounds read in `encode_pci_segment_info_payload` (`crates/payload/src/hob.rs`) and `PciSegmentInfoLibAcpiBoardInfo.c` (`Patch 0006`) that `#GP` faulted in `PciHostBridgeDxe` when `>= 2` root bridges shared Segment 0.
+  - Live Stage 4B oracle (`stage4_win11_oracle.c`) passes `EFI_GRAPHICS_OUTPUT_PROTOCOL` (`1024x768`, `0xD200_0000`, `Blt` pixel readback `0x00112233`), `XhciDxe`/`UsbBusDxe` (`EFI_USB_IO_PROTOCOL` on Bus 3), `ACPI TPM2` (`ControlArea=0xFED4_0040`, `StartMethod=7`) + live `swtpm` CRB (`INTF_ID=0x25811`, `LOC_STATE=0x83`), post-EBS 515-page physical unmap `SetVirtualAddressMap`, and Host CPU 0 undisturbed.
+- **Stage 4C (Runtime `"SKRS"` v1 Reset Mailbox Wiring)**:
+  - Added `PrivateMemoryLayout::reset_mailbox_phys`, `gSideKernelResetHobGuid` (`"SKRH"` v1), and `PrivateResetSystemLibConstructor` + `EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE` `EfiConvertPointer` in `SideKernelPkg/Library/PrivateResetSystemLib`.
+  - Dynamically verified in Stage 3A/3B (both xAPIC and x2APIC, 515 physical runtime pages unmapped), Stage 3C (unmodified Linux 6.12 `poweroff -f`), and Stage 4B: `ResetSystem(EfiResetShutdown)` publishes the exact 32-byte `"SKRS"` v1 record (`Magic="SKRS"`, `Version=1`, `Epoch=1`, `ReasonCode=3`, `RequestId=1`, `PublishedId=1`, `HostState=0`) through virtual memory with zero `#PF`.
+- **Stage 4D (Offline Ed25519 Detached-Signature Ceremony Rehearsal)**:
+  - `tools/edk2-builder/rehearse-signing-ceremony.sh` exercises `sign-build-record.sh` -> raw 64-byte `.sig` -> `mint_production_firmware_evidence` (`ProductionVerified`) + independent `openssl pkeyutl -verify` + 1-bit tamper rejection inside scratch without modifying `firmware/edk2.lock`.

@@ -53,7 +53,15 @@ typedef UINT64  SK_RST_U64;
 #define SIDEKERNEL_RESET_STATE_OBSERVED   2U
 #define SIDEKERNEL_RESET_STATE_RECLAIMED  3U
 
-#pragma pack(1)
+#define SIDEKERNEL_RESET_HOB_MAGIC_0      'S'
+#define SIDEKERNEL_RESET_HOB_MAGIC_1      'K'
+#define SIDEKERNEL_RESET_HOB_MAGIC_2      'R'
+#define SIDEKERNEL_RESET_HOB_MAGIC_3      'H'
+#define SIDEKERNEL_RESET_HOB_VERSION      1U
+#define SIDEKERNEL_RESET_HOB_PAYLOAD_SIZE 32U
+#define SIDEKERNEL_RESET_HOB_OUTER_SIZE   56U
+
+#pragma pack(push, 1)
 
 typedef struct {
   SK_RST_U8   Magic[4];       /* "SKRS" (offset 0) */
@@ -66,6 +74,20 @@ typedef struct {
   SK_RST_U32  HostState;      /* Host-owned SIDEKERNEL_RESET_STATE_* (offset 28) */
 } SIDEKERNEL_RESET_MAILBOX;
 
-#pragma pack()
+/** Exact 32-byte payload of `gSideKernelResetHobGuid` (`SKRH` v1). */
+typedef struct {
+  SK_RST_U8   Magic[4];       /* "SKRH" (offset 0) */
+  SK_RST_U16  Version;        /* 1 (offset 4) */
+  SK_RST_U16  PayloadLength;  /* 32 (offset 6) */
+  SK_RST_U64  Epoch;          /* Non-zero partition incarnation epoch (offset 8) */
+  SK_RST_U64  MailboxPhys;    /* 4 KiB EfiRuntimeServicesData | EFI_MEMORY_RUNTIME (offset 16) */
+  SK_RST_U64  Reserved;       /* 0 (offset 24) */
+} SIDEKERNEL_RESET_HOB_PAYLOAD;
+
+#pragma pack(pop)
+
+#ifndef SIDEKERNEL_HOST_TEST
+extern EFI_GUID gSideKernelResetHobGuid;
+#endif
 
 #endif

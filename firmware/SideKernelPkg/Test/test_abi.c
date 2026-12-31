@@ -92,3 +92,14 @@ _Static_assert(SIDEKERNEL_RESET_REASON_COLD == 1U, "SKRS reason cold == 1");
 _Static_assert(SIDEKERNEL_RESET_REASON_WARM == 2U, "SKRS reason warm == 2");
 _Static_assert(SIDEKERNEL_RESET_REASON_SHUTDOWN == 3U, "SKRS reason shutdown == 3");
 _Static_assert(SIDEKERNEL_RESET_REASON_PLATFORM == 4U, "SKRS reason platform == 4");
+
+/* 6. SKRH discovery HOB: 32-byte payload / 56-byte outer GUID HOB. */
+_Static_assert(sizeof(SIDEKERNEL_RESET_HOB_PAYLOAD) == 32, "SKRH payload must be 32 bytes");
+_Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, Magic) == 0, "SKRH Magic @ 0");
+_Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, Version) == 4, "SKRH Version @ 4");
+_Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, PayloadLength) == 6, "SKRH PayloadLength @ 6");
+_Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, Epoch) == 8, "SKRH Epoch @ 8");
+_Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, MailboxPhys) == 16, "SKRH MailboxPhys @ 16");
+_Static_assert(offsetof(SIDEKERNEL_RESET_HOB_PAYLOAD, Reserved) == 24, "SKRH Reserved @ 24");
+_Static_assert(SIDEKERNEL_RESET_HOB_VERSION == 1U, "SKRH version == 1");
+_Static_assert(SIDEKERNEL_RESET_HOB_OUTER_SIZE == 56U, "SKRH outer size == 56");

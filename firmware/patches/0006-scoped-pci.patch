@@ -88,10 +88,10 @@ index fb76853..c0960f8 100644
    return PciRootBridges;
  }
 diff --git a/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c b/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c
-index 1ee7852..02f705f 100644
+index 1ee7852..8205071 100644
 --- a/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c
 +++ b/UefiPayloadPkg/Library/PciSegmentInfoLibAcpiBoardInfo/PciSegmentInfoLibAcpiBoardInfo.c
-@@ -68,43 +68,18 @@ RetrieveMultiSegmentInfoFromHob (
+@@ -68,42 +68,36 @@ RetrieveMultiSegmentInfoFromHob (
    ZeroMem (pPciSegments, PciRootBridgeInfo->Count * sizeof (PCI_SEGMENT_INFO));
  
    //
@@ -101,7 +101,8 @@ index 1ee7852..02f705f 100644
 -  // pPciSegments is local temporary data buffer that will be freed later (size depends on numbers of RB)
 -  // mPciSegments is global data that will be updated with the pPciSegments for caller to utilize. (size depends on numbers of different PciSegments)
 +  // SideKernel Patch 0006: Preserve EVERY root bridge's exact disjoint [StartBusNumber..EndBusNumber]
-+  // interval without widening/merging across unowned host buses on the same PCI segment!
++  // interval without widening/merging across unowned host buses on the same PCI segment, and match
++  // `UplSegmentInfo->SegmentInfo[0..Count)` strictly by SegmentNumber (never OOB indexing by IndexForRb).
    //
 -  NumberOfExistingSegments       = 1;
 -  pPciSegments[0].BaseAddress    = UplSegmentInfo->SegmentInfo[0].BaseAddress;
@@ -120,9 +121,23 @@ index 1ee7852..02f705f 100644
 -        }
 -
 -        break;  // breaking after a match found
--      }
--    }
--
++  NumberOfExistingSegments = 0;
++  for (IndexForRb = 0; IndexForRb < PciRootBridgeInfo->Count; IndexForRb++) {
++    UINT16  TargetSegment;
++    UINT64  MatchedBase;
++    BOOLEAN FoundBase;
++
++    TargetSegment = (UINT16)(PciRootBridgeInfo->RootBridge[IndexForRb].Segment);
++    MatchedBase   = 0;
++    FoundBase     = FALSE;
++    for (IndexForExistingSegments = 0; IndexForExistingSegments < UplSegmentInfo->Count; IndexForExistingSegments++) {
++      if (UplSegmentInfo->SegmentInfo[IndexForExistingSegments].SegmentNumber == TargetSegment) {
++        MatchedBase = UplSegmentInfo->SegmentInfo[IndexForExistingSegments].BaseAddress;
++        FoundBase   = TRUE;
++        break;
+       }
+     }
+ 
 -    if (IndexForExistingSegments >= NumberOfExistingSegments) {
 -      //
 -      // No match found, add it to segments data buffer
@@ -132,20 +147,19 @@ index 1ee7852..02f705f 100644
 -      pPciSegments[NumberOfExistingSegments].StartBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Base;
 -      pPciSegments[NumberOfExistingSegments].EndBusNumber   = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Limit;
 -      NumberOfExistingSegments++;
--    }
-+  NumberOfExistingSegments = 0;
-+  for (IndexForRb = 0; IndexForRb < PciRootBridgeInfo->Count; IndexForRb++) {
-+    pPciSegments[NumberOfExistingSegments].BaseAddress    = UplSegmentInfo->SegmentInfo[IndexForRb].BaseAddress;
-+    pPciSegments[NumberOfExistingSegments].SegmentNumber  = (UINT16)(PciRootBridgeInfo->RootBridge[IndexForRb].Segment);
++    if (!FoundBase || (MatchedBase == 0)) {
++      continue;
+     }
++
++    pPciSegments[NumberOfExistingSegments].BaseAddress    = MatchedBase;
++    pPciSegments[NumberOfExistingSegments].SegmentNumber  = TargetSegment;
 +    pPciSegments[NumberOfExistingSegments].StartBusNumber = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Base;
 +    pPciSegments[NumberOfExistingSegments].EndBusNumber   = (UINT8)PciRootBridgeInfo->RootBridge[IndexForRb].Bus.Limit;
 +    NumberOfExistingSegments++;
    }
-+  (VOID)IndexForExistingSegments;
  
    //
-   // Prepare data for returning to caller
-@@ -137,24 +112,9 @@ RetrieveSegmentInfoFromHob (
+@@ -137,24 +131,9 @@ RetrieveSegmentInfoFromHob (
    OUT UINTN  *NumberOfRootBridges
    )
  {

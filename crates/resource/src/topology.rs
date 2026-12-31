@@ -1882,6 +1882,7 @@ mod tests {
                 uefi_mailbox_phys: 0x7F10_3000,
             }),
             display: None,
+            reset_mailbox_phys: None,
         };
         let topo: HostTopology =
             parse_host_topology_from_reader(&snap, &mcfg, &madt, &manifest).expect("parse topo");
@@ -2012,6 +2013,7 @@ mod tests {
                 uefi_mailbox_phys: 0x7F10_3000,
             }),
             display: None,
+            reset_mailbox_phys: None,
         };
         let topo: HostTopology =
             parse_host_topology_from_reader(&snap, &mcfg, &x2_madt, &full_manifest)

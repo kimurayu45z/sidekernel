@@ -1,0 +1,12 @@
+# Unprivileged Stage 4 QEMU TCG Verification Image (Windows 11 Peripherals + TPM 2.0 CRB).
+# Extends `sidekernel-stage3-qemu:trixie` with unprivileged userspace `swtpm` so QEMU TCG
+# can emulate a physical TPM 2.0 CRB (`0xFED4_0000`, `MSFT0101`, `ACPI TPM2`) with zero
+# host `/dev/tpm*` access and `--network=none` at test time.
+FROM sidekernel-stage3-qemu:trixie
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    swtpm \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

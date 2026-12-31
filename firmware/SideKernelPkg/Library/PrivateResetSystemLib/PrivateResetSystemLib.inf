@@ -8,9 +8,10 @@
   INF_VERSION                    = 0x0001001B
   BASE_NAME                      = PrivateResetSystemLib
   FILE_GUID                      = 534B5253-5281-4F4C-91C8-D5D54F8B3B11
-  MODULE_TYPE                    = BASE
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
   VERSION_STRING                 = 0.1
-  LIBRARY_CLASS                  = ResetSystemLib
+  LIBRARY_CLASS                  = ResetSystemLib|DXE_RUNTIME_DRIVER
+  CONSTRUCTOR                    = PrivateResetSystemLibConstructor
 
 [Sources]
   PrivateResetSystemLib.c
@@ -23,3 +24,10 @@
 [LibraryClasses]
   BaseLib
   CpuLib
+  HobLib
+  UefiBootServicesTableLib
+  UefiRuntimeLib
+
+[Guids]
+  gSideKernelResetHobGuid
+  gEfiEventVirtualAddressChangeGuid

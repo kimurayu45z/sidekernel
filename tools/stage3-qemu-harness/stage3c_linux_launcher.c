@@ -160,8 +160,8 @@ static EFI_GUID gFileInfoGuid = {
 static uint16_t gKernelPath[] = u"\\vmlinuz";
 static uint16_t gCmdline[] =
   u"vmlinuz earlycon=uart,io,0x3f8,115200n8 keep_bootcon printk.devkmsg=on "
-  u"initrd=\\initrd.img rdinit=/init no_timer_check lpj=10000000 "
-  u"acpi=force reboot=efi loglevel=7";
+  u"initrd=\\initrd.img rdinit=/init no_timer_check tsc_early_khz=2100000 "
+  u"lpj=10000000 acpi=force reboot=efi loglevel=7";
 
 static void fail_halt(volatile SK_STAGE3C_STATUS *st, uint32_t stage, EFI_STATUS err) {
   st->Stage = stage;

@@ -26,3 +26,6 @@
 
   ## Occupied physical range metadata GUID HOB (`SKOC`, version 1, 24-byte entries).
   gSideKernelOccupiedRangesHobGuid = { 0x434F4B53, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x22 } }
+
+  ## Private reset mailbox discovery GUID HOB (`SKRH`, 32-byte payload / 56-byte outer HOB).
+  gSideKernelResetHobGuid          = { 0x534B5253, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x23 } }

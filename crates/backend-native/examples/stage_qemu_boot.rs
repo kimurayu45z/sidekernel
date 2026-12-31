@@ -16,11 +16,13 @@ use std::path::PathBuf;
 use sidekernel_acpi::AcpiBundle;
 use sidekernel_backend_native::{StagedPartitionArtifacts, stage_partition_artifacts};
 use sidekernel_partition::{
-    ClockMemoryLayout, DeviceBar, MemoryKind, MemorySpaceKind, PartitionCpu, PartitionPlan,
-    PartitionPlanBuilder, PciApertureWindow, PciLease, PciRootBridge, PhysicalRange,
-    PrivateMemoryLayout, TimerPolicy,
+    ClockMemoryLayout, DeviceBar, DisplayRingLayout, MemoryKind, MemorySpaceKind, PartitionCpu,
+    PartitionPlan, PartitionPlanBuilder, PciApertureWindow, PciLease, PciRootBridge, PhysicalRange,
+    PrivateMemoryLayout, TimerPolicy, Tpm2Interface,
 };
-use sidekernel_payload::{FirmwareProfile, FirmwareVolumePlacement, HobLayoutConfig};
+use sidekernel_payload::{
+    FirmwareProfile, FirmwareVolumePlacement, GraphicsInfoHob, HobLayoutConfig,
+};
 
 const PAGE_TABLE_BASE: u64 = 0x4010_0000;
 const BOOT_PARAMS_BASE: u64 = 0x4010_F000;
@@ -36,7 +38,9 @@ const CLOCK_ACPI_SNAP: u64 = 0x7F10_0000;
 const CLOCK_ACPI_MBOX: u64 = 0x7F10_1000;
 const CLOCK_UEFI_SNAP: u64 = 0x7F10_2000;
 const CLOCK_UEFI_MBOX: u64 = 0x7F10_3000;
+const RESET_MBOX_PHYS: u64 = 0x7F10_4000;
 const ORACLE_RESULT_BASE: u64 = 0x7F20_0000;
+const DISPLAY_RING_BASE: u64 = 0x7F30_0000;
 const PARTITION_EPOCH: u64 = 1;
 
 /// Builds 4-level x86_64 identity page tables at `PAGE_TABLE_BASE` mapping `[0 .. 8 GiB)`
@@ -96,20 +100,29 @@ fn build_initial_clock_snapshot(epoch: u64) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 3 {
-        eprintln!("Usage: {} <SideKernelPayload.elf> <out_dir>", args[0]);
+    if args.len() != 3 && !(args.len() == 4 && args[3] == "--win11-peripherals") {
+        eprintln!(
+            "Usage: {} <SideKernelPayload.elf> <out_dir> [--win11-peripherals]",
+            args[0]
+        );
         std::process::exit(2);
     }
     let elf_path: PathBuf = PathBuf::from(&args[1]);
     let out_dir: PathBuf = PathBuf::from(&args[2]);
+    let win11_peripherals: bool = args.len() == 4;
     let elf_bytes: Vec<u8> = fs::read(&elf_path).expect("read SideKernelPayload.elf");
     fs::create_dir_all(&out_dir).expect("mkdir out_dir");
 
-    // QEMU Q35 `-smp 2 -m 3G` geometry:
-    // - Low RAM [0x4000_0000 .. 0x7E00_0000) (992 MiB below 4 GiB, leaves 0x7F00_0000+ free for ACPI/Clock/Oracle)
+    // QEMU Q35 `-smp 3 -m 3G` geometry:
+    // - Low RAM [0x4000_0000 .. 0x7E00_0000) (992 MiB below 4 GiB, leaves 0x7F00_0000+ for ACPI/Clock/Reset/Oracle/SKFB)
     // - High RAM [0x1_0000_0000 .. 0x1_4000_0000) (1 GiB above 4 GiB)
     // - AP wakeup trampoline [0x0001_0000 .. 0x0005_0000)
-    // - PCIe Bus 1 behind Q35 root port 00:02.0 -> NVMe 01:00.0 @ BAR0 0xD000_0000, ECAM 0xE000_0000
+    // - Bus 1 behind root port 00:02.0 -> NVMe 01:00.0 @ BAR0 0xD000_0000
+    // - Optional (`--win11-peripherals`):
+    //   * Bus 2 behind root port 00:03.0 -> bochs-display 02:00.0 @ BAR0 0xD200_0000 (16 MiB), BAR2 0xD300_0000 (4 KiB)
+    //   * Bus 3 behind root port 00:04.0 -> qemu-xhci 03:00.0 @ BAR0 0xD400_0000 (16 KiB)
+    //   * Physical TPM 2.0 CRB @ 0xFED4_0000 (control area 0xFED4_0040, start_method 7)
+    //   * SKFB shared display ring @ 0x7F30_0000
     let low_trampoline: PhysicalRange =
         PhysicalRange::new(0x0001_0000, 0x0004_0000, MemoryKind::LowConventionalRam).expect("low");
     let low_4g_ram: PhysicalRange =
@@ -122,7 +135,7 @@ fn main() {
         MemoryKind::AcpiReclaim,
     )
     .expect("acpi");
-    let mmio_win32: PciApertureWindow = PciApertureWindow {
+    let mmio_win32_nvme: PciApertureWindow = PciApertureWindow {
         base: 0xD000_0000,
         length: 0x0200_0000,
         space: MemorySpaceKind::Mem32,
@@ -132,6 +145,106 @@ fn main() {
         length: 0x0000_4000,
         space: MemorySpaceKind::Mem32,
     };
+
+    let mut pci_roots: Vec<PciRootBridge> = vec![PciRootBridge {
+        segment: 0,
+        start_bus: 1,
+        end_bus: 1,
+        acpi_uid: 1,
+        ecam_base_bus0: 0xE000_0000,
+        osc_granted_control_mask: 0x15,
+        mmio_windows: vec![mmio_win32_nvme],
+    }];
+    let mut devices: Vec<PciLease> = vec![PciLease {
+        segment: 0,
+        bus: 1,
+        devfn: 0,
+        iommu_group: 1,
+        class_code: Some(0x010802), // NVMe mass storage controller
+        bars: vec![nvme_bar0],
+    }];
+    let mut tpm: Option<Tpm2Interface> = None;
+    let mut display_ring: Option<DisplayRingLayout> = None;
+    let mut graphics: Option<GraphicsInfoHob> = None;
+
+    if win11_peripherals {
+        pci_roots.push(PciRootBridge {
+            segment: 0,
+            start_bus: 2,
+            end_bus: 2,
+            acpi_uid: 2,
+            ecam_base_bus0: 0xE000_0000,
+            osc_granted_control_mask: 0x15,
+            mmio_windows: vec![PciApertureWindow {
+                base: 0xD200_0000,
+                length: 0x0200_0000,
+                space: MemorySpaceKind::Mem32,
+            }],
+        });
+        pci_roots.push(PciRootBridge {
+            segment: 0,
+            start_bus: 3,
+            end_bus: 3,
+            acpi_uid: 3,
+            ecam_base_bus0: 0xE000_0000,
+            osc_granted_control_mask: 0x15,
+            mmio_windows: vec![PciApertureWindow {
+                base: 0xD400_0000,
+                length: 0x0200_0000,
+                space: MemorySpaceKind::Mem32,
+            }],
+        });
+        devices.push(PciLease {
+            segment: 0,
+            bus: 2,
+            devfn: 0,
+            iommu_group: 2,
+            class_code: Some(0x038000), // Display controller (bochs-display)
+            bars: vec![
+                DeviceBar {
+                    base: 0xD200_0000,
+                    length: 0x0100_0000, // 16 MiB linear framebuffer
+                    space: MemorySpaceKind::Mem32,
+                },
+                DeviceBar {
+                    base: 0xD300_0000,
+                    length: 0x0000_1000, // 4 KiB DISPI MMIO regs
+                    space: MemorySpaceKind::Mem32,
+                },
+            ],
+        });
+        devices.push(PciLease {
+            segment: 0,
+            bus: 3,
+            devfn: 0,
+            iommu_group: 3,
+            class_code: Some(0x0C0330), // xHCI USB 3.0 controller
+            bars: vec![DeviceBar {
+                base: 0xD400_0000,
+                length: 0x0000_4000,
+                space: MemorySpaceKind::Mem32,
+            }],
+        });
+        tpm = Some(Tpm2Interface {
+            control_area_address: 0xFED4_0040,
+            start_method: 7, // CRB
+            mmio_base: 0xFED4_0000,
+            mmio_length: 0x5000,
+        });
+        display_ring = Some(DisplayRingLayout {
+            base: DISPLAY_RING_BASE,
+            slot_count: 2,
+            slot_capacity: 0x0001_0000,
+        });
+        graphics = Some(GraphicsInfoHob {
+            framebuffer_base: 0xD200_0000,
+            framebuffer_size: 1024 * 768 * 4,
+            width: 1024,
+            height: 768,
+            pixels_per_scanline: 1024,
+            display_bdf: (0, 2, 0),
+        });
+    }
 
     let plan: PartitionPlan = PartitionPlanBuilder {
         bsp_apic_id: 1,
@@ -155,26 +268,11 @@ fn main() {
         ram: vec![low_4g_ram, high_ram],
         low_memory: vec![low_trampoline],
         acpi_reclaim,
-        pci_roots: vec![PciRootBridge {
-            segment: 0,
-            start_bus: 1,
-            end_bus: 1,
-            acpi_uid: 1,
-            ecam_base_bus0: 0xE000_0000,
-            osc_granted_control_mask: 0x15,
-            mmio_windows: vec![mmio_win32],
-        }],
-        devices: vec![PciLease {
-            segment: 0,
-            bus: 1,
-            devfn: 0,
-            iommu_group: 1,
-            class_code: Some(0x010802), // NVMe mass storage controller
-            bars: vec![nvme_bar0],
-        }],
+        pci_roots,
+        devices,
         dma_ranges: vec![low_4g_ram, high_ram],
         timer: TimerPolicy::default(),
-        tpm: None,
+        tpm,
         private_memory: Some(PrivateMemoryLayout {
             epoch: PARTITION_EPOCH,
             clock: Some(ClockMemoryLayout {
@@ -183,7 +281,8 @@ fn main() {
                 uefi_snapshot_phys: CLOCK_UEFI_SNAP,
                 uefi_mailbox_phys: CLOCK_UEFI_MBOX,
             }),
-            display: None,
+            display: display_ring,
+            reset_mailbox_phys: Some(RESET_MBOX_PHYS),
         }),
         direct_physical_msi: true,
     }
@@ -208,7 +307,7 @@ fn main() {
             clock_provider_wired: true,
             ..FirmwareProfile::default()
         },
-        graphics: None,
+        graphics,
     };
 
     let staged: StagedPartitionArtifacts =
@@ -289,6 +388,7 @@ fn main() {
     json.push_str(&format!("  \"boot_params_phys\": {BOOT_PARAMS_BASE},\n"));
     json.push_str(&format!("  \"clock_uefi_snap_phys\": {CLOCK_UEFI_SNAP},\n"));
     json.push_str(&format!("  \"clock_uefi_mbox_phys\": {CLOCK_UEFI_MBOX},\n"));
+    json.push_str(&format!("  \"reset_mailbox_phys\": {RESET_MBOX_PHYS},\n"));
     json.push_str(&format!(
         "  \"oracle_result_phys\": {ORACLE_RESULT_BASE},\n"
     ));

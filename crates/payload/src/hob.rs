@@ -71,6 +71,11 @@ pub const GUID_SIDEKERNEL_OCCUPIED_RANGES: [u8; 16] = [
     0x53, 0x4B, 0x4F, 0x43, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x22,
 ];
 
+/// SideKernel private reset mailbox discovery GUID HOB (`534b5253-5281-4f4c-91c8-d5d54f8b3b23`, magic `"SKRH"`).
+pub const GUID_SIDEKERNEL_RESET: [u8; 16] = [
+    0x53, 0x52, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x23,
+];
+
 /// Owner-kind tags inside the `SKOC` occupied-range GUID HOB (`version = 1`).
 pub const SKOC_OWNER_HOB_POOL: u32 = 1;
 pub const SKOC_OWNER_STACK: u32 = 2;
@@ -1134,6 +1139,20 @@ pub fn build_universal_payload_hobs(
         append_guid_hob(&mut out, GUID_SIDEKERNEL_CLOCK, &skcl_payload)?;
     }
 
+    // 8b2. Private reset mailbox discovery GUID HOB (`SKRH` v1, 56 bytes outer / 32 bytes payload).
+    if let Some(pm) = plan.private_memory
+        && let Some(reset_phys) = pm.reset_mailbox_phys
+    {
+        let mut skrh_payload: [u8; 32] = [0u8; 32];
+        skrh_payload[0..4].copy_from_slice(b"SKRH");
+        skrh_payload[4..6].copy_from_slice(&1u16.to_le_bytes()); // Version 1
+        skrh_payload[6..8].copy_from_slice(&32u16.to_le_bytes()); // Payload length 32
+        skrh_payload[8..16].copy_from_slice(&pm.epoch.to_le_bytes());
+        skrh_payload[16..24].copy_from_slice(&reset_phys.to_le_bytes());
+        // Bytes 24..32: Reserved = 0.
+        append_guid_hob(&mut out, GUID_SIDEKERNEL_RESET, &skrh_payload)?;
+    }
+
     // 8c. Occupied-Range Metadata GUID HOB (`SKOC`, R6-05): communicates ALL page-rounded live
     //     occupied intervals directly in the HOB stream so Patch `0002` selects the exact same workspace!
     let mut skoc_payload: Vec<u8> = Vec::<u8>::with_capacity(16 + occupied_with_owners.len() * 24);
@@ -1382,10 +1401,14 @@ fn write_aperture(out: &mut Vec<u8>, bounds: Option<(u64, u64)>) {
 }
 
 /// Encodes `UPL_PCI_SEGMENT_INFO_HOB` (`#pragma pack(1)` X64, `12 + 10 * N` bytes).
+///
+/// Emits one entry per root bridge (matching upstream EDK II `PciSegmentInfoLibAcpiBoardInfo`
+/// 1:1 `IndexForRb` indexing) while still enforcing identical `ecam_base_bus0` across any
+/// root bridges sharing a segment.
 fn encode_pci_segment_info_payload(roots: &[PciRootBridge]) -> Result<Vec<u8>, PayloadError> {
-    let mut segments: Vec<(u16, u64)> = Vec::<(u16, u64)>::new();
+    let mut seen_bases: Vec<(u16, u64)> = Vec::<(u16, u64)>::new();
     for root in roots {
-        if let Some(&(_, existing_base)) = segments
+        if let Some(&(_, existing_base)) = seen_bases
             .iter()
             .find(|&&(seg, _): &&(u16, u64)| seg == root.segment)
         {
@@ -1396,21 +1419,21 @@ fn encode_pci_segment_info_payload(roots: &[PciRootBridge]) -> Result<Vec<u8>, P
                 )));
             }
         } else {
-            segments.push((root.segment, root.ecam_base_bus0));
+            seen_bases.push((root.segment, root.ecam_base_bus0));
         }
     }
 
-    let total_len: usize = 12 + segments.len() * 10;
+    let total_len: usize = 12 + roots.len() * 10;
     let total_len_u16: u16 = u16::try_from(total_len)
         .map_err(|_| PayloadError::HobError(String::from("PCI segment HOB > 64 KiB")))?;
     let mut out: Vec<u8> = Vec::<u8>::with_capacity(total_len);
     out.push(1u8); // Revision = 1.
     out.push(0u8); // Reserved = 0.
     out.extend_from_slice(&total_len_u16.to_le_bytes());
-    out.extend_from_slice(&(segments.len() as u64).to_le_bytes()); // Count (UINTN = 8B on X64).
-    for (seg, base) in segments {
-        out.extend_from_slice(&seg.to_le_bytes());
-        out.extend_from_slice(&base.to_le_bytes());
+    out.extend_from_slice(&(roots.len() as u64).to_le_bytes()); // Count (UINTN = 8B on X64).
+    for root in roots {
+        out.extend_from_slice(&root.segment.to_le_bytes());
+        out.extend_from_slice(&root.ecam_base_bus0.to_le_bytes());
     }
     Ok(out)
 }

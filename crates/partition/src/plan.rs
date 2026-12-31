@@ -231,15 +231,18 @@ impl DisplayRingLayout {
     }
 }
 
-/// Authoritative partition-private cooperative memory reservations (clock pages + display ring).
+/// Authoritative partition-private cooperative memory reservations (clock, display ring, reset mailbox).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateMemoryLayout {
-    /// Non-zero partition incarnation epoch bound into `TAD0`, `SKCL` HOB, and `SKFB` header.
+    /// Non-zero partition incarnation epoch bound into `TAD0`, `SKCL` HOB, `SKRH` HOB, and `SKFB` header.
     pub epoch: u64,
     /// Optional 4-page private clock layout (`TAD0` + `PrivateTimeRuntimeDxe`).
     pub clock: Option<ClockMemoryLayout>,
     /// Optional shared framebuffer ring layout (`SKFB`).
     pub display: Option<DisplayRingLayout>,
+    /// Optional 4 KiB `EfiRuntimeServicesData | EFI_MEMORY_RUNTIME` `"SKRS"` v1 reset mailbox page.
+    #[serde(default)]
+    pub reset_mailbox_phys: Option<u64>,
 }
 
 impl PrivateMemoryLayout {
@@ -256,6 +259,24 @@ impl PrivateMemoryLayout {
         }
         if let Some(display) = self.display {
             ranges.push(display.as_physical_range()?);
+        }
+        if let Some(reset_phys) = self.reset_mailbox_phys {
+            if reset_phys == 0 || !reset_phys.is_multiple_of(PAGE_SIZE) {
+                return Err(PartitionError::InvalidPrivateMemory(format!(
+                    "reset mailbox page ({reset_phys:#x}) must be non-zero and 4 KiB aligned"
+                )));
+            }
+            let r: PhysicalRange =
+                PhysicalRange::new(reset_phys, PAGE_SIZE, MemoryKind::ClockRuntime)?;
+            let end: u64 = r.checked_end_exclusive().ok_or_else(|| {
+                PartitionError::InvalidPrivateMemory(String::from("reset mailbox page overflow"))
+            })?;
+            if end > MAX_CANONICAL_4LEVEL_IDENTITY {
+                return Err(PartitionError::InvalidPrivateMemory(format!(
+                    "reset mailbox end {end:#x} exceeds 4-level canonical limit {MAX_CANONICAL_4LEVEL_IDENTITY:#x}"
+                )));
+            }
+            ranges.push(r);
         }
         validate_disjoint_ranges(&ranges)?;
         Ok(ranges)
@@ -1242,6 +1263,7 @@ mod tests {
                     uefi_mailbox_phys: 0x7F10_3000,
                 }),
                 display: None,
+                reset_mailbox_phys: None,
             }),
             direct_physical_msi: true,
         }

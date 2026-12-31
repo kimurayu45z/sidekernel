@@ -413,6 +413,9 @@ fn stage_partition_artifacts_inner(
                 "display_ring",
             ));
         }
+        if let Some(rst) = pm.reset_mailbox_phys {
+            expected_skoc.push((rst, rst + 4096, SKOC_OWNER_CLOCK_RUNTIME, "reset_mailbox"));
+        }
     }
     for (eb, ee, owner, label) in expected_skoc {
         if !verify_skoc_owner_coverage(&decoded_hobs.occupied_ranges, eb, ee, owner) {
@@ -1137,6 +1140,7 @@ mod tests {
                     uefi_mailbox_phys: 0x7F10_3000,
                 }),
                 display: None,
+                reset_mailbox_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1323,6 +1327,7 @@ mod tests {
                     uefi_mailbox_phys: 0x7F10_3000,
                 }),
                 display: None,
+                reset_mailbox_phys: None,
             }),
             direct_physical_msi: true,
         }
@@ -1499,6 +1504,7 @@ mod tests {
                         uefi_mailbox_phys: 0x7F10_3000,
                     }),
                     display: None,
+                    reset_mailbox_phys: None,
                 }),
                 direct_physical_msi: true,
             },

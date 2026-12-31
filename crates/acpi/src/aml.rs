@@ -761,8 +761,9 @@ pub fn build_dsdt(plan: &PartitionPlan) -> Result<Vec<u8>, AcpiError> {
         let crs_raw: Vec<u8> = encode_pci_root_crs_bytes(root)?;
         pci_body.extend_from_slice(&encode_name(*b"_CRS", &encode_buffer(&crs_raw)?));
 
-        // Experimental empty `_PRT` Package(0) {} for MSI/MSI-X-only leased devices.
-        pci_body.extend_from_slice(&encode_name(*b"_PRT", &[0x12, 0x02, 0x00]));
+        // Per ACPI 6.4 §6.2.13, `_PRT` is strictly for legacy INTx routing and must not be
+        // an empty `Package(0){}`. SideKernel partitions expose zero I/O APICs and rely on
+        // native PCIe MSI/MSI-X, so omitting `_PRT` yields zero warnings on Linux and Windows.
 
         pci_body.extend_from_slice(&encode_pci_osc_method(root.osc_granted_control_mask)?);
 

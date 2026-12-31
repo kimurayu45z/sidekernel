@@ -226,6 +226,9 @@ def run_pass(mode_name, shim_path, expect_x2apic):
     host_magic = sent[0:4]
     host_undist, cpu1_entered, cpu2_ready, cpu0_apic, cpu1_apic, cpu2_apic = struct.unpack_from("<IIIIII", sent, 4)
 
+    rst_off = manifest.get("reset_mailbox_phys")
+    skrs_raw = mm[rst_off:rst_off + 32] if rst_off else b"\x00" * 32
+
     mm.close()
     os.close(ram_fd)
     try:
@@ -267,6 +270,9 @@ def run_pass(mode_name, shim_path, expect_x2apic):
     print(f"  SetVirtualAddressMap : status={sv_st:#x}, unmapped_runtime_4k_pages={unmapped_pages}")
     print(f"  Post-EBS Virt Time   : GetTime1={pgt1:#x} (yr={pt1_yr}) -> SetTime={pst:#x} -> GetTime2={pgt2:#x} ({pt2_yr:04d}-{pt2_mo:02d}-{pt2_dy:02d} {pt2_hr:02d}:{pt2_mn:02d})")
     print(f"  Post-EBS Virt Var    : PreVar={pg_pre:#x} ({pg_pre_val:#010x}) NewSet={ps_new:#x} NewGet={pg_new:#x} ({pg_new_val:#010x})")
+    skrs_magic = skrs_raw[0:4]
+    skrs_ver, skrs_flags, skrs_epoch, skrs_reason, skrs_req, skrs_pub, skrs_host = struct.unpack_from("<HHQIIII", skrs_raw, 4)
+    print(f"  Post-EBS SKRS Mbox   : magic={skrs_magic!r} ver={skrs_ver} epoch={skrs_epoch} reason={skrs_reason} req={skrs_req} pub={skrs_pub} host_state={skrs_host}")
     if done == 2:
         print(f"  [CPU FAULT TRAPPED]  : vec={fvec} err={ferr:#x} rip={frip:#x} cr2={fcr2:#x}")
         sys.exit(1)
@@ -281,6 +287,14 @@ def run_pass(mode_name, shim_path, expect_x2apic):
         and get_acks >= 3
         and set_acks >= 1
         and unmapped_pages >= 2
+        and skrs_magic == b"SKRS"
+        and skrs_ver == 1
+        and skrs_flags == 0
+        and skrs_epoch == epoch
+        and skrs_reason == 3
+        and skrs_req == 1
+        and skrs_pub == 1
+        and skrs_host == 0
     )
     if expect_x2apic:
         x2_ok = (

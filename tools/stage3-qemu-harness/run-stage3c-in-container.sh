@@ -292,19 +292,31 @@ def service_channel(snap_off, mbox_off, state):
     mb_epoch, req_id, op = struct.unpack_from("<QII", mb, 0)
     pub_id = struct.unpack_from("<I", mb, 40)[0]
     if mb_epoch == epoch and pub_id != 0 and pub_id == req_id and req_id > state["last_ack"] and op in (1, 2):
+        result = 0
+        if op == 2:
+            yr, mo, dy, hr, mn, sc, _p1, _ns, tz, dst, _p2 = struct.unpack_from("<HBBBBBBIhBB", mb, 16)
+            try:
+                dt_set = datetime.datetime(yr, mo, dy, hr, mn, sc, tzinfo=datetime.timezone.utc)
+                state["base"] = int(dt_set.timestamp())
+                state["tz"] = tz
+                state["dst"] = dst
+                state["t0"] = time.monotonic()
+            except ValueError:
+                result = -22
         elapsed_us = int((time.monotonic() - state["t0"]) * 1_000_000)
         now_secs = state["base"] + (elapsed_us // 1_000_000)
         now_ns = (elapsed_us % 1_000_000) * 1000
         dt = datetime.datetime.fromtimestamp(now_secs, tz=datetime.timezone.utc)
-        grt = struct.pack("<HBBBBBBHhB", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, 1, 1, 0, 0)
+        grt = struct.pack("<HBBBBBBHhB", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, 1, 1, state["tz"], state["dst"])
         state["seq"] += 1
         mm[snap_off + 16:snap_off + 20] = struct.pack("<I", state["seq"])
         mm[snap_off + 24:snap_off + 32] = struct.pack("<Q", 1_000_000 + elapsed_us)
         mm[snap_off + 40:snap_off + 48] = struct.pack("<q", now_secs)
         mm[snap_off + 48:snap_off + 52] = struct.pack("<I", now_ns)
+        mm[snap_off + 52:snap_off + 55] = struct.pack("<hB", state["tz"], state["dst"])
         mm[snap_off + 56:snap_off + 69] = grt
         mm[snap_off + 72:snap_off + 76] = struct.pack("<I", req_id)
-        mm[snap_off + 76:snap_off + 80] = struct.pack("<i", 0)
+        mm[snap_off + 76:snap_off + 80] = struct.pack("<i", result)
         state["seq"] += 1
         mm[snap_off + 16:snap_off + 20] = struct.pack("<I", state["seq"])
         state["last_ack"] = req_id
@@ -313,8 +325,8 @@ def service_channel(snap_off, mbox_off, state):
 def clock_responder():
     t0 = time.monotonic()
     base = 20818 * 86400 + 12 * 3600 + 34 * 60 + 56
-    st_u = {"seq": 2, "last_ack": 0, "t0": t0, "base": base}
-    st_a = {"seq": 2, "last_ack": 0, "t0": t0, "base": base}
+    st_u = {"seq": 2, "last_ack": 0, "t0": t0, "base": base, "tz": 0, "dst": 0}
+    st_a = {"seq": 2, "last_ack": 0, "t0": t0, "base": base, "tz": 0, "dst": 0}
     while not stop_evt.is_set():
         service_channel(uefi_snap, uefi_mbox, st_u)
         service_channel(acpi_snap, acpi_mbox, st_a)
@@ -355,6 +367,10 @@ if proc.poll() is None:
 sent = mm[res_off + 0x1000:res_off + 0x1010]
 host_magic = sent[0:4]
 host_undist, cpu1_entered = struct.unpack_from("<II", sent, 4)
+rst_off = manifest.get("reset_mailbox_phys")
+skrs_raw = mm[rst_off:rst_off + 32] if rst_off else b"\x00" * 32
+skrs_magic = skrs_raw[0:4]
+skrs_ver, skrs_flags, skrs_epoch, skrs_reason, skrs_req, skrs_pub, skrs_host = struct.unpack_from("<HHQIIII", skrs_raw, 4)
 mm.close()
 os.close(ram_fd)
 try:
@@ -367,6 +383,7 @@ qlog = open(QLOG, "r", errors="replace").read() if os.path.exists(QLOG) else ""
 triple_fault = "triple fault" in qlog.lower()
 
 print(f"[Stage3C] Host CPU 0 sentinel={host_magic!r} undisturbed={host_undist} cpu1_entered={cpu1_entered} clock_acks={clock_acks} triple_fault={triple_fault}")
+print(f"[Stage3C] Live SKRS v1 Reset Mailbox: magic={skrs_magic!r} ver={skrs_ver} epoch={skrs_epoch} reason={skrs_reason} req={skrs_req} pub={skrs_pub} host_state={skrs_host}")
 print("=== Linux Serial Console (tail 4000 chars) ===")
 print(serial_txt[-4000:])
 
@@ -379,6 +396,7 @@ if not done:
 checks = {
     "STAGE3C_LINUX_BOOTED=1": "STAGE3C_LINUX_BOOTED=1" in serial_txt,
     "STAGE3C_APIC_ID_1_NO_CPU0": ("STAGE3C_APIC_IDS=1," in serial_txt or "STAGE3C_APIC_IDS=1,2," in serial_txt),
+    "ZERO_ACPI_WARNINGS": "ACPI Warning:" not in serial_txt,
     "STAGE3C_ACPI_TAD=ACPI000E": "ACPI000E" in serial_txt,
     "STAGE3C_ACPI_TAD_GCP_EVAL": "acpi-tad ACPI000E:00: Unsupported capabilities" in serial_txt,
     "STAGE3C_PCI_01:00.0": "0000:01:00.0" in serial_txt,
@@ -386,6 +404,11 @@ checks = {
     "STAGE3C_EFI_PRESENT=1": "STAGE3C_EFI_PRESENT=1" in serial_txt,
     "STAGE3C_EFIVAR_RT=SK3C": "STAGE3C_EFIVAR_RT=SK3C" in serial_txt,
     "STAGE3C_POWER_DOWN": "reboot: Power down" in serial_txt,
+    "STAGE3C_SKRS_V1_SHUTDOWN": (
+        skrs_magic == b"SKRS" and skrs_ver == 1 and skrs_flags == 0
+        and skrs_epoch == epoch and skrs_reason == 3
+        and skrs_req == 1 and skrs_pub == 1 and skrs_host == 0
+    ),
     "HOST_CPU0_UNDISTURBED": (host_magic == b"HOST" and host_undist == 1 and cpu1_entered == 1),
     "NO_TRIPLE_FAULT": not triple_fault,
 }
