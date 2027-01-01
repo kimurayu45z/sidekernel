@@ -10,6 +10,7 @@
 //! the Linux host module and patched EDK II `UefiPayloadPkg` are built and audited.
 
 pub mod control_plane;
+pub mod kstg_bundle;
 pub mod session_runtime;
 
 use std::collections::{BTreeMap, BTreeSet};

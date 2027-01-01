@@ -70,6 +70,36 @@ pub struct DecodedKstgFile {
     pub blobs: Vec<KstgBlob>,
 }
 
+fn covered_by_staged_ranges(ranges: &[PhysicalRange], target_start: u64, target_end: u64) -> bool {
+    if target_end <= target_start {
+        return false;
+    }
+    let mut intervals: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter(|r: &&PhysicalRange| r.kind == MemoryKind::UsableRam)
+        .filter_map(|r: &PhysicalRange| {
+            let re: u64 = r.checked_end_exclusive()?;
+            if r.base < target_end && target_start < re {
+                Some((r.base.max(target_start), re.min(target_end)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut cursor: u64 = target_start;
+    for (s, e) in intervals {
+        if s > cursor {
+            return false;
+        }
+        cursor = cursor.max(e);
+        if cursor >= target_end {
+            return true;
+        }
+    }
+    cursor >= target_end
+}
+
 fn validate_manifest_for_kstg(manifest: &StagedDispatchImage) -> Result<(), UapiError> {
     if manifest.entry_phys == 0
         || manifest.entry_phys.checked_add(1).is_none()
@@ -96,6 +126,29 @@ fn validate_manifest_for_kstg(manifest: &StagedDispatchImage) -> Result<(), Uapi
                 "KSTG manifest ranges must have MemoryKind::UsableRam",
             )));
         }
+    }
+    // R28-P2-01: Match kernel `validate_stage()` and `SimulatedKernelSession` by requiring every
+    // dispatch register to lie inside the declared staged usable ranges.
+    if !covered_by_staged_ranges(
+        &manifest.staged_ranges,
+        manifest.entry_phys,
+        manifest.entry_phys + 1,
+    ) || !covered_by_staged_ranges(
+        &manifest.staged_ranges,
+        manifest.stack_top_phys - 4096,
+        manifest.stack_top_phys,
+    ) || !covered_by_staged_ranges(
+        &manifest.staged_ranges,
+        manifest.cr3_phys,
+        manifest.cr3_phys + 4096,
+    ) || !covered_by_staged_ranges(
+        &manifest.staged_ranges,
+        manifest.hob_phys,
+        manifest.hob_phys + 64,
+    ) {
+        return Err(UapiError::OperationFailed(String::from(
+            "KSTG dispatch registers (entry/stack/cr3/hob) must lie inside manifest staged_ranges",
+        )));
     }
     Ok(())
 }
@@ -300,6 +353,11 @@ pub fn decode_kstg_file(raw: &[u8]) -> Result<DecodedKstgFile, UapiError> {
         }
 
         if (flags & SK_STAGE_BLOB_FLAG_ZERO_FILL) != 0 {
+            if file_offset != 0 {
+                return Err(UapiError::OperationFailed(format!(
+                    "KSTG zero-fill blob {idx} must have file_offset == 0 (got {file_offset:#x})"
+                )));
+            }
             blobs.push(KstgBlob::ZeroFill {
                 phys_addr,
                 byte_len,
@@ -389,5 +447,10 @@ mod tests {
         let mut encoded: Vec<u8> = encode_kstg_file(&sample_manifest(), &[]).expect("encode");
         encoded[12] = 1; // Corrupt header reserved word
         assert!(decode_kstg_file(&encoded).is_err());
+
+        // R28-P2-01: Dispatch register outside staged_ranges MUST be rejected.
+        let mut uncovered: StagedDispatchImage = sample_manifest();
+        uncovered.entry_phys = 0x5000_0000;
+        assert!(encode_kstg_file(&uncovered, &[]).is_err());
     }
 }

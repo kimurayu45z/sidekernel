@@ -83,6 +83,14 @@ Inside a disposable `--network=none` Debian Linux `6.12.123+deb13-amd64` QEMU Q3
    - Verified **live concurrent 64-bit bare-metal execution**: `SK_START` dispatched CPU 1 through `sidekernel_trampoline.S` (`0x00010000`) into 64-bit long mode using the Rust-staged 4-level 1 GiB identity page table (`0x40050000`), writing `magic="OKS9"` and `MSR_IA32_APICBASE=0x00000000fee00800` (`EN=1, EXTD=0` xAPIC) at `0x40300100` **concurrently while Linux 6.12 Host CPU 0 stayed alive and undisturbed**.
    - Verified `SK_STOP` fenced VT-d DMA to 0 pages, executed FLR on `0000:01:00.0`, halted and acknowledged CPUs 1 and 2 via SIPI return trampoline, and re-onlined both cores (`online: 0-2`); `SK_RELEASE` unbound `sidekernel-pci` and released `/proc/iomem`; `rmmod sidekernel` unloaded cleanly with `STAGE9_DMESG_FAULTS=0`.
 
+### Stage 10 Live Two-Kernel End-to-End Proof (`tools/stage10-live-uefi/`)
+
+Unifies **live Debian Linux `6.12.123+deb13-amd64` + `kernel/sidekernel.ko` (`dry_run=0`) + Intel VT-d IOMMU** on Host CPU 0 with **the real 37-module `SideKernelPayload.elf` + Authenticode-signed UEFI guest** on Partition CPUs 1 & 2 + VT-d-isolated PCIe NVMe `0000:01:00.0` (`memmap=256K$0x00010000 memmap=8M$0x00800000 memmap=512M$0x40000000`, `4,338,153`-byte Rust-bundled `"KSTG"` v1 image via `crates/backend-native/src/kstg_bundle.rs`):
+
+- Host Linux 6.12 CPU 0 leased CPUs 1 & 2, 9 `memmap=` pools, and PCIe NVMe `0000:01:00.0` (VT-d group 3, bound to `sidekernel-pci`), staged `SideKernelPayload.elf` via sealed `O_RDONLY` `memfd`, called `SK_PARK` (488 MiB 1:1 VT-d DMA + `remove_cpu(1..2)` -> `online: 0`), and dispatched `SK_START(1, 1)`.
+- In `417 ms` (concurrently with live Linux 6.12 CPU 0 running a `1 ms` `"SKCK"` / `"SKRS"` control-plane loop), `SideKernelPayload.elf` woke AP CPU 2 (`MP=2/2`), initialized VT-d-isolated PCIe NVMe `0000:01:00.0`, verified Authenticode-signed `BOOTX64.EFI` (`SecureBoot=1`, `SetupMode=0`), completed a live `gRT->GetTime()` RPC (`year=2026`, `SKCK serviced: uefi=1`), verified SMBIOS 3.0 (`_SM3_`), persisted `Sk10Live = "SK10_LIVE_OK"` into `"SKNV"` NVRAM, and triggered `gRT->ResetSystem(EfiResetShutdown)` (`"SKRS"` v1).
+- Host Linux 6.12 CPU 0 immediately fenced VT-d DMA to 0 pages, FLR'd NVMe `0000:01:00.0`, returned and re-onlined CPUs 1 & 2 (`online: 0-2`), unbound `sidekernel-pci`, released `/proc/iomem`, stamped `SKRS = Reclaimed`, and unloaded `sidekernel.ko` cleanly (`STAGE10_DMESG_FAULTS=0`, `STAGE10_ALL_PASS=1`).
+
 ### Future Bare-Metal Bring-Up Checklist
 
 Before ever loading `sidekernel.ko` on a dedicated test machine:
