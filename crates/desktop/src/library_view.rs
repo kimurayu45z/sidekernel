@@ -268,7 +268,10 @@ impl LibraryView {
             bottom_row.append(&launch_btn);
             card.append(&bottom_row);
 
-            self.flow_box.insert(&card, -1);
+            let flow_child: gtk4::FlowBoxChild = gtk4::FlowBoxChild::new();
+            flow_child.set_focusable(false);
+            flow_child.set_child(Some(&card));
+            self.flow_box.insert(&flow_child, -1);
         }
     }
 }

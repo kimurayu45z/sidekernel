@@ -23,12 +23,12 @@ use crate::state::AppState;
 /// Callback invoked when the user registers an installed OS or ISO install and requests launch.
 pub type OnProfileCreated = Rc<dyn Fn(OsProfile)>;
 
-/// Builds the clean scrollable `AdwStatusPage` setup view (ISO / Existing Installation + live rich OS icon).
+/// Builds the clean `AdwStatusPage` setup view (ISO / Existing Installation + live rich OS icon).
 pub fn build_setup_view(
     parent_window: &adw::ApplicationWindow,
     state: AppState,
     on_created: OnProfileCreated,
-) -> gtk4::ScrolledWindow {
+) -> adw::StatusPage {
     let s: Strings = state.strings();
 
     let status_page: adw::StatusPage = adw::StatusPage::builder()
@@ -44,11 +44,13 @@ pub fn build_setup_view(
     }
 
     let clamp: adw::Clamp = adw::Clamp::builder()
-        .maximum_size(460)
+        .maximum_size(480)
         .tightening_threshold(360)
         .build();
 
-    let form_box: gtk4::Box = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+    let form_box: gtk4::Box = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    form_box.set_margin_top(6);
+    form_box.set_margin_bottom(12);
 
     let selected_iso: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let use_existing_mode: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
@@ -78,6 +80,7 @@ pub fn build_setup_view(
         .build();
     iso_row.add_suffix(&iso_value_label);
     let iso_icon: gtk4::Image = gtk4::Image::from_icon_name("folder-open-symbolic");
+    iso_icon.set_margin_start(6);
     iso_row.add_suffix(&iso_icon);
     source_group.add(&iso_row);
 
@@ -138,13 +141,6 @@ pub fn build_setup_view(
 
     clamp.set_child(Some(&form_box));
     status_page.set_child(Some(&clamp));
-
-    let scroller: gtk4::ScrolledWindow = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vexpand(true)
-        .hexpand(true)
-        .child(&status_page)
-        .build();
 
     // Reactive readiness helper: Launch is enabled ONLY when a concrete valid source is selected.
     let sync_launch_ready: Rc<dyn Fn()> = {
@@ -358,7 +354,7 @@ pub fn build_setup_view(
         });
     }
 
-    scroller
+    status_page
 }
 
 fn format_recommendation_pill(rec: &ResourceAllocation, state: &AppState, s: Strings) -> String {

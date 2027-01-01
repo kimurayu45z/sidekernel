@@ -53,7 +53,10 @@ pub fn present_preferences(
     on_updated: OnPreferencesSaved,
 ) {
     let s: Strings = state.strings();
-    let dialog: adw::PreferencesDialog = adw::PreferencesDialog::new();
+    let dialog: adw::PreferencesDialog = adw::PreferencesDialog::builder()
+        .content_width(640)
+        .content_height(600)
+        .build();
 
     let target_profile: Option<OsProfile> = match target_profile_id {
         Some(ref id) => state.config.borrow().find_profile(id).cloned(),

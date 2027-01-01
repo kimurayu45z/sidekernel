@@ -864,8 +864,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             launch_cb(profile);
         })
     };
-    let setup_view: gtk4::ScrolledWindow =
-        build_setup_view(&window, state.clone(), on_profile_created);
+    let setup_view: adw::StatusPage = build_setup_view(&window, state.clone(), on_profile_created);
 
     main_stack.add_named(&setup_view, Some("setup"));
     main_stack.add_named(&library_view.root, Some("library"));
