@@ -8,9 +8,11 @@ pub mod lease;
 pub mod topology;
 
 pub use bare_metal_plan::{
-    BareMetalPreflightReport, CmdlineAudit, PlannedBareMetalMemory, PlannedRamPool,
-    audit_kernel_cmdline, build_preflight_report, discover_iommu_group_endpoints_read_only,
-    plan_bare_metal_ram_pools, read_host_e820_memmap,
+    BareMetalPreflightReport, CmdlineAudit, DESKTOP_MODE_SKFB_RING_BYTES, PAYLOAD_FIXED_LOAD_ADDR,
+    PAYLOAD_LOW_TOLUD_LOAD_ADDR, PlannedBareMetalMemory, PlannedRamPool, audit_kernel_cmdline,
+    build_preflight_report, build_preflight_report_with_options,
+    discover_iommu_group_endpoints_read_only, plan_bare_metal_ram_pools,
+    plan_bare_metal_ram_pools_with_desktop, read_elf64_entry_point, read_host_e820_memmap,
 };
 pub use discovery::{discover_host_hardware, recommend_allocation};
 pub use host_memory::{

@@ -1,10 +1,13 @@
 //! Backend-agnostic display surface, DMA-BUF metadata, IVSHMEM-free shared-memory frame ring,
 //! and software frame renderer.
 
+pub mod live_consumer;
 pub mod mock_renderer;
 pub mod ring;
 
 use serde::{Deserialize, Serialize};
+
+pub use live_consumer::{LiveSkfbConsumer, MAX_SKFB_FRAME_BYTES, SkfbPhysTransport};
 
 pub use ring::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888, FrameDescriptor, FrameLease, PublishOutcome,

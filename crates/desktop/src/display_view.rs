@@ -198,9 +198,16 @@ impl DisplayView {
         self.root.set_visible_child_name(name);
     }
 
+    /// Returns `true` when currently showing Desktop Mode (live `SKFB` viewport).
+    pub fn is_desktop_mode(&self) -> bool {
+        self.root.visible_child_name().as_deref() == Some("desktop")
+    }
+
     /// Uploads a live `SKFB` RGBA/BGRA frame to the GTK4 picture via `gdk::MemoryTexture`.
-    #[allow(dead_code)]
-    pub fn present_software_frame(&self, frame: SoftwareFrame) {
+    ///
+    /// Returns `true` strictly on the `waiting -> stream` first-frame transition so the window can
+    /// focus the viewport seamlessly (`R35-P2-03`).
+    pub fn present_software_frame(&self, frame: SoftwareFrame) -> bool {
         *self.last_frame_size.borrow_mut() = (frame.width, frame.height);
         let mem_format: gdk::MemoryFormat = match frame.format {
             sidekernel_display::PixelFormat::Rgba8888 => gdk::MemoryFormat::R8g8b8a8,
@@ -219,7 +226,9 @@ impl DisplayView {
         if !self.has_frame.get() {
             self.has_frame.set(true);
             self.desktop_stack.set_visible_child_name("stream");
+            return true;
         }
+        false
     }
 }
 

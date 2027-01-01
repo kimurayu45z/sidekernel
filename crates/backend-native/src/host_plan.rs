@@ -17,10 +17,10 @@ use sidekernel_native_uapi::{
     SK_RAM_KIND_DISPLAY_RING, SK_RAM_KIND_LOW_CONVENTIONAL, SK_RAM_KIND_USABLE,
 };
 use sidekernel_partition::{
-    ClockMemoryLayout, DeviceBar, MemoryKind, MemorySpaceKind, NVRAM_STORE_SIZE_BYTES, PAGE_SIZE,
-    PHANTOM_IOAPIC_SIZE_BYTES, PartitionCpu, PartitionPlan, PartitionPlanBuilder,
-    PciApertureWindow, PciLease, PciRootBridge, PhysicalRange, PrivateMemoryLayout,
-    SMBIOS_TABLE_SIZE_BYTES, TimerPolicy, Tpm2Interface,
+    ClockMemoryLayout, DeviceBar, DisplayRingLayout, MemoryKind, MemorySpaceKind,
+    NVRAM_STORE_SIZE_BYTES, PAGE_SIZE, PHANTOM_IOAPIC_SIZE_BYTES, PartitionCpu, PartitionPlan,
+    PartitionPlanBuilder, PciApertureWindow, PciLease, PciRootBridge, PhysicalRange,
+    PrivateMemoryLayout, SMBIOS_TABLE_SIZE_BYTES, TimerPolicy, Tpm2Interface,
 };
 use sidekernel_payload::{
     AuthenticatedNvramEntry, FirmwareProfile, FirmwareVolumePlacement, GraphicsInfoHob,
@@ -773,7 +773,7 @@ pub fn build_launch_spec_from_pools_with_options(
     let mut acpi_reclaim: Option<PhysicalRange> = None;
     let mut clock_nvs_pool: Option<PhysicalRange> = None;
     let mut clock_rt_pools: Vec<PhysicalRange> = Vec::<PhysicalRange>::new();
-    let mut display_pool: Option<PhysicalRange> = None;
+    let mut display_pools: Vec<PhysicalRange> = Vec::<PhysicalRange>::new();
 
     for hp in &registered_pools {
         match hp.range.kind {
@@ -803,7 +803,7 @@ pub fn build_launch_spec_from_pools_with_options(
                 clock_rt_pools.push(hp.range);
             }
             MemoryKind::DisplayRing => {
-                display_pool = Some(hp.range);
+                display_pools.push(hp.range);
             }
             MemoryKind::Reserved => {}
         }
@@ -876,13 +876,29 @@ pub fn build_launch_spec_from_pools_with_options(
         )));
     };
 
-    let phantom_ioapic_phys: Option<u64> = display_pool.and_then(|d: PhysicalRange| {
-        if d.length >= PHANTOM_IOAPIC_SIZE_BYTES {
-            Some(d.base)
-        } else {
-            None
+    // Separate 4 KiB Phantom IOAPIC pool from a dedicated >= 1 MiB `SKFB` DisplayRing pool.
+    let mut phantom_ioapic_phys: Option<u64> = None;
+    let mut display_ring_layout: Option<DisplayRingLayout> = None;
+    for d in &display_pools {
+        if d.length >= 0x0010_0000 && display_ring_layout.is_none() {
+            let slot_count: u32 = 3;
+            let meta_bytes: u64 = sidekernel_display::RING_PIXEL_SLOTS_OFFSET;
+            let raw_cap: u64 = d.length.saturating_sub(meta_bytes) / u64::from(slot_count);
+            let slot_capacity: u64 = raw_cap & !(PAGE_SIZE - 1);
+            if slot_capacity >= PAGE_SIZE {
+                display_ring_layout = Some(DisplayRingLayout {
+                    base: d.base,
+                    slot_count,
+                    slot_capacity,
+                });
+            }
+        } else if d.length >= PHANTOM_IOAPIC_SIZE_BYTES
+            && d.end_exclusive() <= 0x1_0000_0000
+            && phantom_ioapic_phys.is_none()
+        {
+            phantom_ioapic_phys = Some(d.base);
         }
-    });
+    }
 
     // Pick largest < 4 GiB UsableRam pool (>= 128 MiB) for firmware page tables, stack, FVs, and HOBs.
     let fw_pool: PhysicalRange = ram
@@ -922,7 +938,7 @@ pub fn build_launch_spec_from_pools_with_options(
                 uefi_snapshot_phys: uefi_snap,
                 uefi_mailbox_phys: uefi_mbox,
             }),
-            display: None,
+            display: display_ring_layout,
             reset_mailbox_phys: reset_mbox,
             nvram_store_phys: nvram_phys,
             smbios3_table_phys: smbios_phys,
@@ -1034,6 +1050,12 @@ fn compute_identity_map_gib(plan: &PartitionPlan, cpu_phys_address_bits: u8) -> 
         for bar in &dev.bars {
             max_end = max_end.max(bar.base.saturating_add(bar.length));
         }
+    }
+    if let Some(pm) = plan.private_memory
+        && let Some(disp) = pm.display
+        && let Ok(disp_range) = disp.as_physical_range()
+    {
+        max_end = max_end.max(disp_range.end_exclusive());
     }
     let cpu_max_gib: u64 = 1u64
         .checked_shl(u32::from(cpu_phys_address_bits.saturating_sub(30)))
@@ -1587,5 +1609,44 @@ apicid\t\t: 2
             staged.elf().entry_phys,
             sidekernel_resource::bare_metal_plan::PAYLOAD_FIXED_LOAD_ADDR
         );
+
+        // R35-P2-01: Verify `--desktop-mode` appends a >= 4 GiB 112 MiB SKFB DisplayRing pool
+        // that wires cleanly into `PrivateMemoryLayout::display` + `identity_map_gib` + `stage_partition_artifacts`!
+        let desktop_plan: sidekernel_resource::PlannedBareMetalMemory =
+            sidekernel_resource::plan_bare_metal_ram_pools_with_desktop(&e820, 16, true)
+                .expect("plan desktop mode");
+        assert_eq!(desktop_plan.pools.len(), 10);
+        let desktop_pools: Vec<RegisteredHostPool> =
+            parse_kernel_ram_pools_param(&desktop_plan.ram_pools_param)
+                .expect("parse desktop ram_pools");
+        let desktop_spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
+            vec![PartitionCpu {
+                linux_cpu_id: 2,
+                apic_id: 4,
+                acpi_uid: 0,
+                package_id: 0,
+                core_id: 1,
+            }],
+            HashMap::from([((0u32, 1u32), 1u32)]),
+            desktop_pools,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1,
+            opts,
+        )
+        .expect("desktop-mode spec must validate cleanly");
+        let dpm: PrivateMemoryLayout = desktop_spec.plan.private_memory.expect("pm");
+        let disp: DisplayRingLayout = dpm.display.expect("SKFB DisplayRing wired");
+        assert!(disp.base >= 0x1_0000_0000);
+        assert_eq!(disp.slot_count, 3);
+        assert!(dpm.phantom_ioapic_phys.expect("ioapic") < 0x1_0000_0000);
+        let disp_end_gib: u64 = disp
+            .as_physical_range()
+            .expect("disp range")
+            .end_exclusive()
+            .div_ceil(1u64 << 30);
+        assert!(desktop_spec.identity_map_gib >= disp_end_gib);
     }
 }

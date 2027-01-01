@@ -24,9 +24,11 @@ use sidekernel_clock::{
     SharedClockPages,
 };
 use sidekernel_core::{BackendKind, CoreError, InstanceState, InstanceStatus};
-use sidekernel_display::SharedFrameRing;
+use sidekernel_display::{
+    LiveSkfbConsumer, RING_PIXEL_SLOTS_OFFSET, SharedFrameRing, SkfbPhysTransport, SoftwareFrame,
+};
 use sidekernel_native_sys::{
-    LinuxDeviceKernelSession, MMAP_PAGE_SIZE, MmapPhysWindow, open_dev_mem,
+    LinuxDeviceKernelSession, MMAP_PAGE_SIZE, MmapPhysWindow, open_dev_mem, open_dev_mem_cached,
 };
 use sidekernel_native_uapi::{
     KernelSessionTransport, KstgBlob, SessionState, SimulatedKernelSession, SkCpu, SkId,
@@ -49,6 +51,10 @@ use crate::{
     RegisteredHostPool, StagedPartitionArtifacts, UapiLeasePlan, build_uapi_lease_plan,
     stage_partition_artifacts,
 };
+
+/// Minimum microsecond interval (~60 Hz) between live physical `SKFB` ring polls so high-rate
+/// guest frame spam can never starve the 1 ms `SKCK` clock control plane (`R35-P1-01`).
+const SKFB_LIVE_POLL_INTERVAL_US: u64 = 16_000;
 
 /// Canonical filename for a profile's persistent 256 KiB authenticated EMU NVRAM image.
 pub const PROFILE_NVRAM_FILENAME: &str = "nvram_256k.bin";
@@ -235,6 +241,33 @@ impl MappedDevMemSharedMemory {
                         ))
                     })?;
                 windows.push(win);
+            }
+            // R35-P1-01: Map the ENTIRE `SKFB` ring (`0x0000..total_len`) as one contiguous
+            // Write-Back (`WB`) cached `MmapPhysWindow` via `open_dev_mem_cached()` (without
+            // `O_SYNC`) so pixel copies achieve ~40 GB/s with zero `pread(/dev/mem)` per-page
+            // `memremap`/`memunmap` TLB shootdowns and zero PAT aliasing against the guest!
+            if let Some(disp) = layout.display {
+                let total_u64: u64 = RING_PIXEL_SLOTS_OFFSET
+                    .checked_add(u64::from(disp.slot_count).saturating_mul(disp.slot_capacity))
+                    .ok_or_else(|| {
+                        CoreError::InvalidConfig(String::from("SKFB ring total_len overflow"))
+                    })?;
+                let total_usize: usize = usize::try_from(total_u64).map_err(|_| {
+                    CoreError::InvalidConfig(String::from("SKFB ring length exceeds usize"))
+                })?;
+                let cached_mem: File = open_dev_mem_cached().map_err(|e: std::io::Error| {
+                    CoreError::InvalidConfig(format!("failed to open cached /dev/mem: {e}"))
+                })?;
+                let skfb_win: MmapPhysWindow =
+                    MmapPhysWindow::map_fd(&cached_mem, disp.base, total_usize).map_err(
+                        |e: std::io::Error| {
+                            CoreError::InvalidConfig(format!(
+                                "failed to mmap cached SKFB ring {:#x} ({total_usize} bytes): {e}",
+                                disp.base
+                            ))
+                        },
+                    )?;
+                windows.push(skfb_win);
             }
         }
         Ok(Self { dev_mem, windows })
@@ -498,6 +531,9 @@ pub struct NativePartitionSession<
     last_flushed_acpi_seq: u32,
     last_flushed_uefi_seq: u32,
     reset_page: Vec<u8>,
+    live_skfb: Option<LiveSkfbConsumer>,
+    last_skfb_poll_tick: Option<u64>,
+    latest_frame: Option<SoftwareFrame>,
     display_width: u32,
     display_height: u32,
     committed_nvram_var_count: Option<usize>,
@@ -745,7 +781,8 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             .map_err(|e| CoreError::InvalidConfig(format!("SK_STAGE failed: {e:?}")))?;
 
         // Initialize live control-plane physical pages strictly AFTER `SK_STAGE` (which zero-fills
-        // SKRS/mailboxes) and BEFORE `SK_PARK` / `SK_START`.
+        // SKRS/mailboxes/SKFB) and BEFORE `SK_PARK` / `SK_START`.
+        let mut live_skfb: Option<LiveSkfbConsumer> = None;
         if shared_mem.is_live()
             && let Some(pm) = cfg.plan.private_memory
         {
@@ -757,6 +794,17 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             }
             if let Some(rst_phys) = pm.reset_mailbox_phys {
                 shared_mem.write_phys_at(rst_phys, &reset_page)?;
+            }
+            if let Some(disp) = pm.display {
+                let consumer: LiveSkfbConsumer =
+                    LiveSkfbConsumer::new(disp.base, epoch, disp.slot_count, disp.slot_capacity)
+                        .map_err(|e| CoreError::InvalidConfig(format!("SKFB init failed: {e}")))?;
+                let mut adapter: SharedMemSkfbAdapter<'_, M> =
+                    SharedMemSkfbAdapter(&mut shared_mem);
+                consumer
+                    .init_ring(&mut adapter)
+                    .map_err(CoreError::InvalidConfig)?;
+                live_skfb = Some(consumer);
             }
         }
 
@@ -805,6 +853,9 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             last_flushed_acpi_seq,
             last_flushed_uefi_seq,
             reset_page,
+            live_skfb,
+            last_skfb_poll_tick: None,
+            latest_frame: None,
             display_width,
             display_height,
             committed_nvram_var_count: None,
@@ -824,11 +875,14 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             self.sync_live_inputs_from_phys()?;
         }
 
-        let outcome: ControlPlaneTickOutcome = self
+        let mut outcome: ControlPlaneTickOutcome = self
             .control_plane
             .tick(&mut self.clock_pages, now_ticks, &mut self.reset_page)
             .map_err(|e| CoreError::InvalidConfig(format!("control plane tick failed: {e}")))?;
 
+        // R35-P1-01: Flush time-critical `SKCK` clock snapshots and `SKRS` host state strictly
+        // BEFORE polling `SKFB` pixel slots so a guest `gRT->GetTime()` / `TAD0` RPC is never
+        // delayed behind a multi-MiB framebuffer copy!
         if self.shared_mem.is_live() {
             self.flush_live_clock_snapshots()?;
             if outcome.reset_request.is_some()
@@ -839,6 +893,28 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
                 self.shared_mem
                     .write_u32_release(rst_phys + 28, host_state)?;
             }
+            if let Some(ref mut skfb) = self.live_skfb {
+                let due: bool = match self.last_skfb_poll_tick {
+                    None => true,
+                    Some(prev) => now_ticks.saturating_sub(prev) >= SKFB_LIVE_POLL_INTERVAL_US,
+                };
+                if due {
+                    self.last_skfb_poll_tick = Some(now_ticks);
+                    let mut adapter: SharedMemSkfbAdapter<'_, M> =
+                        SharedMemSkfbAdapter(&mut self.shared_mem);
+                    if let Ok(Some(frame)) = skfb.poll_latest_frame(&mut adapter) {
+                        self.display_width = frame.width;
+                        self.display_height = frame.height;
+                        self.latest_frame = Some(frame);
+                    }
+                }
+            }
+        } else if let Some(lease) = outcome.display_frame.take() {
+            let frame: SoftwareFrame = lease.to_software_frame();
+            self.display_width = frame.width;
+            self.display_height = frame.height;
+            self.latest_frame = Some(frame);
+            let _ = self.control_plane.release_display_frame(lease);
         }
 
         if outcome.reset_request.is_some() && self.control_plane.state() == InstanceState::Stopping
@@ -1032,6 +1108,11 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         self.committed_nvram_var_count
     }
 
+    /// Takes the most recently captured `SKFB` frame snapshot, if any new frame arrived.
+    pub fn take_latest_frame(&mut self) -> Option<SoftwareFrame> {
+        self.latest_frame.take()
+    }
+
     /// Returns an `InstanceStatus` snapshot suitable for `sidekerneld` D-Bus reporting (`R32-P2-02`).
     pub fn status(&self) -> InstanceStatus {
         InstanceStatus {
@@ -1042,6 +1123,34 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             display_height: self.display_height,
             last_error: None,
         }
+    }
+}
+
+struct SharedMemSkfbAdapter<'a, M: SharedMemoryTransport>(&'a mut M);
+
+impl<M: SharedMemoryTransport> SkfbPhysTransport for SharedMemSkfbAdapter<'_, M> {
+    fn read_phys(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), String> {
+        self.0
+            .read_phys_at(phys_addr, dst)
+            .map_err(|e: CoreError| e.to_string())
+    }
+
+    fn write_phys(&mut self, phys_addr: u64, src: &[u8]) -> Result<(), String> {
+        self.0
+            .write_phys_at(phys_addr, src)
+            .map_err(|e: CoreError| e.to_string())
+    }
+
+    fn read_u32_acquire(&self, phys_addr: u64) -> Result<u32, String> {
+        self.0
+            .read_u32_acquire(phys_addr)
+            .map_err(|e: CoreError| e.to_string())
+    }
+
+    fn write_u32_release(&mut self, phys_addr: u64, value: u32) -> Result<(), String> {
+        self.0
+            .write_u32_release(phys_addr, value)
+            .map_err(|e: CoreError| e.to_string())
     }
 }
 

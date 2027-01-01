@@ -19,6 +19,7 @@ use std::time::Instant;
 use sidekernel_core::{
     BackendKind, CoreError, InstanceState, InstanceStatus, OsProfile, ShutdownMode,
 };
+use sidekernel_display::SoftwareFrame;
 use sidekernel_native_uapi::SimulatedKernelSession;
 
 use crate::control_plane::{ControlPlaneTickOutcome, ResetReason};
@@ -60,6 +61,7 @@ struct ActiveWorker {
     join_handle: Option<thread::JoinHandle<()>>,
     status: Arc<Mutex<InstanceStatus>>,
     telemetry: Arc<Mutex<WorkerTelemetry>>,
+    latest_frame: Arc<Mutex<Option<Arc<SoftwareFrame>>>>,
 }
 
 /// Shared runtime registry owned by `NativeBackend` (safe across `Clone` + `Send + Sync`).
@@ -161,6 +163,19 @@ impl NativeRuntimeRegistry {
             .map(|w: &ActiveWorker| w.profile_id.clone())
     }
 
+    /// Returns an `O(1)` shared handle (`Arc<SoftwareFrame>`) to the most recent `SKFB` frame
+    /// captured for `profile_id` without cloning the pixel buffer (`R35-P1-02`).
+    pub fn latest_frame_for(&mut self, profile_id: &str) -> Option<Arc<SoftwareFrame>> {
+        self.reap_finished();
+        if let Some(ref w) = self.active
+            && w.profile_id == profile_id
+            && let Ok(guard) = w.latest_frame.lock()
+        {
+            return guard.as_ref().map(Arc::clone);
+        }
+        None
+    }
+
     /// Returns live or archived `WorkerTelemetry` for `profile_id`.
     pub fn telemetry_for(&mut self, profile_id: &str) -> Option<WorkerTelemetry> {
         self.reap_finished();
@@ -254,6 +269,7 @@ impl NativeRuntimeRegistry {
         }));
         let telemetry: Arc<Mutex<WorkerTelemetry>> =
             Arc::new(Mutex::new(WorkerTelemetry::default()));
+        let latest_frame: Arc<Mutex<Option<Arc<SoftwareFrame>>>> = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx): (
             std_mpsc::Sender<WorkerCommand>,
             std_mpsc::Receiver<WorkerCommand>,
@@ -263,6 +279,7 @@ impl NativeRuntimeRegistry {
         let worker_profile: OsProfile = profile.clone();
         let worker_status: Arc<Mutex<InstanceStatus>> = Arc::clone(&status);
         let worker_tel: Arc<Mutex<WorkerTelemetry>> = Arc::clone(&telemetry);
+        let worker_frame: Arc<Mutex<Option<Arc<SoftwareFrame>>>> = Arc::clone(&latest_frame);
 
         let join_handle: thread::JoinHandle<()> = thread::Builder::new()
             .name(String::from("sidekernel-cp"))
@@ -280,6 +297,7 @@ impl NativeRuntimeRegistry {
                     ready_tx,
                     worker_status,
                     worker_tel,
+                    worker_frame,
                 );
             })
             .map_err(|e: std::io::Error| {
@@ -294,6 +312,7 @@ impl NativeRuntimeRegistry {
                     join_handle: Some(join_handle),
                     status,
                     telemetry,
+                    latest_frame,
                 });
                 Ok(())
             }
@@ -325,6 +344,7 @@ fn run_control_plane_worker(
     ready_tx: std_mpsc::SyncSender<Result<(), CoreError>>,
     status: Arc<Mutex<InstanceStatus>>,
     telemetry: Arc<Mutex<WorkerTelemetry>>,
+    latest_frame: Arc<Mutex<Option<Arc<SoftwareFrame>>>>,
 ) {
     let mut generation: u64 = initial_generation;
     let mut ready_notifier: Option<std_mpsc::SyncSender<Result<(), CoreError>>> = Some(ready_tx);
@@ -370,7 +390,8 @@ fn run_control_plane_worker(
             if let Some(tx) = ready_notifier.take() {
                 let _ = tx.send(Ok(()));
             }
-            let exit: SessionExit = drive_session_loop(&mut session, &cmd_rx, &status, &telemetry);
+            let exit: SessionExit =
+                drive_session_loop(&mut session, &cmd_rx, &status, &telemetry, &latest_frame);
             // R31-P2-01: Drop `session` (closing `/dev/sidekernel` & unmapping control pages)
             // strictly BEFORE publishing terminal `Stopped`/`Failed` state!
             drop(session);
@@ -425,7 +446,8 @@ fn run_control_plane_worker(
             if let Some(tx) = ready_notifier.take() {
                 let _ = tx.send(Ok(()));
             }
-            let exit: SessionExit = drive_session_loop(&mut session, &cmd_rx, &status, &telemetry);
+            let exit: SessionExit =
+                drive_session_loop(&mut session, &cmd_rx, &status, &telemetry, &latest_frame);
             // R31-P2-01: Drop `session` strictly BEFORE publishing terminal status!
             drop(session);
             match exit {
@@ -437,7 +459,11 @@ fn run_control_plane_worker(
             }
         }
 
-        // Reboot path: increment generation and re-enter launch loop cleanly.
+        // Reboot path: clear any stale pre-reboot frame (`R35-P1-02`), increment generation, and
+        // re-enter the launch loop cleanly.
+        if let Ok(mut f_slot) = latest_frame.lock() {
+            *f_slot = None;
+        }
         generation = generation.saturating_add(1).max(1);
         if let Ok(mut st) = status.lock() {
             st.state = InstanceState::Starting;
@@ -463,6 +489,7 @@ fn drive_session_loop<T, M>(
     cmd_rx: &std_mpsc::Receiver<WorkerCommand>,
     status: &Arc<Mutex<InstanceStatus>>,
     telemetry: &Arc<Mutex<WorkerTelemetry>>,
+    latest_frame: &Arc<Mutex<Option<Arc<SoftwareFrame>>>>,
 ) -> SessionExit
 where
     T: sidekernel_native_uapi::KernelSessionTransport,
@@ -527,6 +554,15 @@ where
         match session.tick(now_us) {
             Ok(outcome) => {
                 let tick_out: ControlPlaneTickOutcome = outcome;
+                if let Some(frame) = session.take_latest_frame() {
+                    if let Ok(mut st) = status.lock() {
+                        st.display_width = frame.width;
+                        st.display_height = frame.height;
+                    }
+                    if let Ok(mut f_slot) = latest_frame.lock() {
+                        *f_slot = Some(Arc::new(frame));
+                    }
+                }
                 if let Ok(mut tel) = telemetry.lock() {
                     if tick_out.uefi_clock_serviced {
                         tel.uefi_clock_serviced += 1;

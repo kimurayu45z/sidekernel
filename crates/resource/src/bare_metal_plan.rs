@@ -16,13 +16,18 @@ use crate::host_memory::{
 };
 
 const ALIGN_2M: u64 = 0x0020_0000;
-/// Fixed physical load address of the audited non-relocatable `ET_EXEC` `SideKernelPayload.elf`
-/// (`--LoadAddress 0x40000000` in `tools/edk2-builder/build-in-container.sh`) (`R34-P0-01`).
+/// Default fixed physical load address of the audited non-relocatable `ET_EXEC`
+/// `SideKernelPayload.elf` (`SIDEKERNEL_LOAD_ADDRESS=0x40000000` in `tools/edk2-builder/`).
 pub const PAYLOAD_FIXED_LOAD_ADDR: u64 = 0x4000_0000;
-const LOW4G_BLOCK_BYTES: u64 = 0x2000_0000; // 512 MiB ([0x4000_0000 .. 0x6000_0000))
+/// Alternate fixed physical load address (`0x2000_0000` = 512 MiB) used automatically on modern
+/// LGA1700 / AM5 motherboards with ReBAR / Above-4G Decoding where TOLUD is ~1.05 GiB (`< 0x6000_0000`).
+pub const PAYLOAD_LOW_TOLUD_LOAD_ADDR: u64 = 0x2000_0000;
+const LOW4G_BLOCK_BYTES: u64 = 0x2000_0000; // 512 MiB
 const LOW4G_USABLE_BYTES: u64 = 0x1E00_0000; // 480 MiB
 const HIGH_RAM_TOP_HEADROOM: u64 = 0x0100_0000; // 16 MiB headroom below top-of-RAM
 const MIN_HOST_REMAINING_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB minimum kept for Host Linux
+/// Optional `>= 4 GiB` triple-buffered 4K UHD `SKFB` DisplayRing reservation (112 MiB, `R35-P2-01`).
+pub const DESKTOP_MODE_SKFB_RING_BYTES: u64 = 112 * 1024 * 1024;
 
 const SIPI_DEFAULT_BASE: u64 = 0x0001_0000;
 const SIPI_DEFAULT_BYTES: u64 = 0x0004_0000; // 256 KiB
@@ -56,6 +61,9 @@ pub struct PlannedBareMetalMemory {
     pub pools: Vec<PlannedRamPool>,
     pub memmap_args: Vec<String>,
     pub ram_pools_param: String,
+    /// Physical load address (`0x4000_0000` default, or `0x2000_0000` on low-TOLUD motherboards)
+    /// that `SideKernelPayload.elf` must be linked against (`SIDEKERNEL_LOAD_ADDRESS`).
+    pub payload_load_addr: u64,
     pub total_guest_usable_mib: u64,
     pub host_remaining_mib: u64,
 }
@@ -86,9 +94,28 @@ pub struct BareMetalPreflightReport {
     pub tpm2_present: bool,
     pub kernel_device_ready: bool,
     pub firmware_bundle_ready: bool,
+    /// Installed `SideKernelPayload.elf` entry point (`e_entry`), if readable (`R35-P2-02`).
+    pub installed_firmware_entry: Option<u64>,
+    /// `true` when installed `SideKernelPayload.elf` matches `memory_plan.payload_load_addr` (`R35-P2-02`).
+    pub firmware_load_addr_matches: bool,
     pub memory_plan: Result<PlannedBareMetalMemory, String>,
     pub recommended_cmdline: Option<String>,
     pub recommended_modprobe_conf: Option<String>,
+}
+
+/// Reads the 64-bit ELF `e_entry` field (offset `24..32`) from an installed `SideKernelPayload.elf`
+/// without loading the entire binary (`R35-P2-02`).
+pub fn read_elf64_entry_point(path: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut f: fs::File = fs::File::open(path).ok()?;
+    let mut hdr: [u8; 64] = [0u8; 64];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 {
+        return None;
+    }
+    Some(u64::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]))
 }
 
 /// Reads raw firmware E820 entries directly from `/sys/firmware/memmap` (read-only).
@@ -217,10 +244,21 @@ fn sanitize_e820_system_ram(e820: &[E820Entry]) -> Vec<(u64, u64)> {
 }
 
 /// Computes exact, non-overlapping, E820-validated `memmap=` reservations and `sidekernel.ko`
-/// `ram_pools=` parameter for `requested_guest_ram_gib` GiB of guest RAM.
+/// `ram_pools=` parameter for `requested_guest_ram_gib` GiB of guest RAM (Direct Mode default).
 pub fn plan_bare_metal_ram_pools(
     e820: &[E820Entry],
     requested_guest_ram_gib: u64,
+) -> Result<PlannedBareMetalMemory, String> {
+    plan_bare_metal_ram_pools_with_desktop(e820, requested_guest_ram_gib, false)
+}
+
+/// Computes exact, non-overlapping, E820-validated `memmap=` reservations and `sidekernel.ko`
+/// `ram_pools=` parameter, optionally appending a `>= 4 GiB` 112 MiB `SKFB` `DisplayRing` pool
+/// inside the single high `memmap=` reservation when `desktop_mode == true` (`R35-P2-01`).
+pub fn plan_bare_metal_ram_pools_with_desktop(
+    e820: &[E820Entry],
+    requested_guest_ram_gib: u64,
+    desktop_mode: bool,
 ) -> Result<PlannedBareMetalMemory, String> {
     let sys_ram: Vec<(u64, u64)> = sanitize_e820_system_ram(e820);
     if sys_ram.is_empty() {
@@ -273,16 +311,29 @@ pub fn plan_bare_metal_ram_pools(
             })?
     };
 
-    // 3. `< 4 GiB` 512 MiB Firmware + Control-Plane + Low-4G UsableRam block anchored at
-    //    `PAYLOAD_FIXED_LOAD_ADDR` (`0x4000_0000 .. 0x6000_0000`) so the non-relocatable `ET_EXEC`
-    //    `SideKernelPayload.elf` (`--LoadAddress 0x40000000`) always lands inside `fw_pool` (`R34-P0-01`).
-    let low4g_base: u64 = PAYLOAD_FIXED_LOAD_ADDR;
-    if !range_covered(&sys_ram, low4g_base, low4g_base + LOW4G_BLOCK_BYTES) {
+    // 3. `< 4 GiB` 512 MiB Firmware + Control-Plane + Low-4G UsableRam block:
+    //    Prefer default `PAYLOAD_FIXED_LOAD_ADDR` (`0x4000_0000..0x6000_0000`), and automatically
+    //    fall back to `PAYLOAD_LOW_TOLUD_LOAD_ADDR` (`0x2000_0000..0x4000_0000`) on modern
+    //    LGA1700/AM5 motherboards with ReBAR whose TOLUD sits around ~1.05 GiB (`0x444c_9000`).
+    let low4g_base: u64 = if range_covered(
+        &sys_ram,
+        PAYLOAD_FIXED_LOAD_ADDR,
+        PAYLOAD_FIXED_LOAD_ADDR + LOW4G_BLOCK_BYTES,
+    ) {
+        PAYLOAD_FIXED_LOAD_ADDR
+    } else if range_covered(
+        &sys_ram,
+        PAYLOAD_LOW_TOLUD_LOAD_ADDR,
+        PAYLOAD_LOW_TOLUD_LOAD_ADDR + LOW4G_BLOCK_BYTES,
+    ) {
+        PAYLOAD_LOW_TOLUD_LOAD_ADDR
+    } else {
         return Err(format!(
-            "sanitized E820 System RAM does not cover required 512 MiB firmware window [{low4g_base:#010x}..{:#010x}) for ET_EXEC SideKernelPayload.elf",
-            low4g_base + LOW4G_BLOCK_BYTES
+            "sanitized E820 System RAM does not cover a 512 MiB firmware window at [{PAYLOAD_FIXED_LOAD_ADDR:#010x}..{:#010x}) or [{PAYLOAD_LOW_TOLUD_LOAD_ADDR:#010x}..{:#010x}) for ET_EXEC SideKernelPayload.elf",
+            PAYLOAD_FIXED_LOAD_ADDR + LOW4G_BLOCK_BYTES,
+            PAYLOAD_LOW_TOLUD_LOAD_ADDR + LOW4G_BLOCK_BYTES
         ));
-    }
+    };
 
     // 4. `>= 4 GiB` High UsableRam block (requested_guest_ram_gib minus 488 MiB, 2 MiB aligned).
     let clamped_gib: u64 = requested_guest_ram_gib.clamp(2, 128);
@@ -293,7 +344,14 @@ pub fn plan_bare_metal_ram_pools(
         .div_ceil(ALIGN_2M)
         .saturating_mul(ALIGN_2M);
 
-    let total_reserved_target: u64 = sipi_len + hal_len + LOW4G_BLOCK_BYTES + desired_high_bytes;
+    let skfb_ring_bytes: u64 = if desktop_mode {
+        DESKTOP_MODE_SKFB_RING_BYTES
+    } else {
+        0
+    };
+    let total_high_block_bytes: u64 = desired_high_bytes.saturating_add(skfb_ring_bytes);
+    let total_reserved_target: u64 =
+        sipi_len + hal_len + LOW4G_BLOCK_BYTES + total_high_block_bytes;
     if total_e820_ram < total_reserved_target.saturating_add(MIN_HOST_REMAINING_RAM_BYTES) {
         return Err(format!(
             "requested {} GiB guest RAM leaves less than 4 GiB for Host Linux (total E820 RAM: {} MiB)",
@@ -302,7 +360,7 @@ pub fn plan_bare_metal_ram_pools(
         ));
     }
 
-    let high_base_opt: Option<u64> = if desired_high_bytes > 0 {
+    let high_base_opt: Option<u64> = if total_high_block_bytes > 0 {
         let base: u64 = sys_ram
             .iter()
             .filter_map(|&(s, e): &(u64, u64)| {
@@ -312,7 +370,7 @@ pub fn plan_bare_metal_ram_pools(
                     return None;
                 }
                 let cand_end: u64 = ce & !(ALIGN_2M - 1);
-                let cand_base: u64 = cand_end.checked_sub(desired_high_bytes)?;
+                let cand_base: u64 = cand_end.checked_sub(total_high_block_bytes)?;
                 if cand_base >= cs {
                     Some((ce - cs, cand_base))
                 } else {
@@ -324,7 +382,7 @@ pub fn plan_bare_metal_ram_pools(
             .ok_or_else(|| {
                 format!(
                     "E820 has no contiguous >= {} MiB System RAM region above 4 GiB",
-                    desired_high_bytes / (1024 * 1024)
+                    total_high_block_bytes / (1024 * 1024)
                 )
             })?;
         Some(base)
@@ -402,6 +460,15 @@ pub fn plan_bare_metal_ram_pools(
         uapi_kind: 6, // SK_RAM_KIND_DISPLAY_RING
         role: "Phantom IOAPIC Page",
     });
+    if desktop_mode && let Some(high_base) = high_base_opt {
+        pools.push(PlannedRamPool {
+            pool_id: next_id + 5,
+            base: high_base + desired_high_bytes,
+            length: skfb_ring_bytes,
+            uapi_kind: 6, // SK_RAM_KIND_DISPLAY_RING
+            role: "SKFB Desktop Mode Ring (>=4G, 4K triple-buffered)",
+        });
+    }
 
     let mut memmap_args: Vec<String> = vec![
         format_memmap_literal(sipi_base, sipi_len),
@@ -409,7 +476,7 @@ pub fn plan_bare_metal_ram_pools(
         format_memmap_literal(low4g_base, LOW4G_BLOCK_BYTES),
     ];
     if let Some(high_base) = high_base_opt {
-        memmap_args.push(format_memmap_literal(high_base, desired_high_bytes));
+        memmap_args.push(format_memmap_literal(high_base, total_high_block_bytes));
     }
 
     let ram_pools_param: String = pools
@@ -430,6 +497,7 @@ pub fn plan_bare_metal_ram_pools(
         pools,
         memmap_args,
         ram_pools_param,
+        payload_load_addr: low4g_base,
         total_guest_usable_mib: total_guest_usable_bytes / (1024 * 1024),
         host_remaining_mib: host_remaining_bytes / (1024 * 1024),
     })
@@ -447,6 +515,37 @@ pub fn build_preflight_report(
     tpm2_present: bool,
     kernel_device_ready: bool,
     firmware_bundle_ready: bool,
+) -> BareMetalPreflightReport {
+    build_preflight_report_with_options(
+        inventory,
+        e820_res,
+        cmdline,
+        requested_guest_ram_gib,
+        requested_gpu_bdf,
+        iommu_group_endpoints,
+        tpm2_present,
+        kernel_device_ready,
+        firmware_bundle_ready,
+        None,
+        false,
+    )
+}
+
+/// Extended variant of [`build_preflight_report`] supporting optional Desktop Mode `SKFB` ring
+/// planning (`R35-P2-01`) and installed firmware ELF `e_entry` verification (`R35-P2-02`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_preflight_report_with_options(
+    inventory: &HardwareInventory,
+    e820_res: Result<Vec<E820Entry>, String>,
+    cmdline: &str,
+    requested_guest_ram_gib: Option<u64>,
+    requested_gpu_bdf: Option<&str>,
+    iommu_group_endpoints: &BTreeMap<u32, Vec<String>>,
+    tpm2_present: bool,
+    kernel_device_ready: bool,
+    firmware_bundle_ready: bool,
+    installed_firmware_entry: Option<u64>,
+    desktop_mode: bool,
 ) -> BareMetalPreflightReport {
     let mut cmdline_audit: CmdlineAudit = audit_kernel_cmdline(cmdline);
     let host_primary_gpu: Option<GpuDevice> = inventory
@@ -486,9 +585,12 @@ pub fn build_preflight_report(
     let target_ram_gib: u64 = requested_guest_ram_gib.unwrap_or(default_ram_gib);
 
     let memory_plan: Result<PlannedBareMetalMemory, String> =
-        e820_res.and_then(|e820: Vec<E820Entry>| plan_bare_metal_ram_pools(&e820, target_ram_gib));
+        e820_res.and_then(|e820: Vec<E820Entry>| {
+            plan_bare_metal_ram_pools_with_desktop(&e820, target_ram_gib, desktop_mode)
+        });
 
-    // R34-P2-02: Verify post-reboot whether EVERY planned `memmap=` argument is active in `/proc/cmdline`.
+    // R34-P2-02 & R35-P2-02: Verify post-reboot exact `memmap=` activation AND installed ELF `e_entry` alignment!
+    let mut firmware_load_addr_matches: bool = firmware_bundle_ready;
     if let Ok(ref plan) = memory_plan {
         let cmd_tokens: Vec<&str> = cmdline.split_whitespace().collect();
         cmdline_audit.planned_memmap_active = !plan.memmap_args.is_empty()
@@ -496,6 +598,10 @@ pub fn build_preflight_report(
                 .memmap_args
                 .iter()
                 .all(|arg: &String| cmd_tokens.contains(&arg.as_str()));
+        if let Some(entry) = installed_firmware_entry {
+            firmware_load_addr_matches = entry >= plan.payload_load_addr
+                && entry < plan.payload_load_addr + LOW4G_USABLE_BYTES;
+        }
     }
 
     let is_amd: bool = inventory
@@ -542,6 +648,8 @@ pub fn build_preflight_report(
         tpm2_present,
         kernel_device_ready,
         firmware_bundle_ready,
+        installed_firmware_entry,
+        firmware_load_addr_matches,
         memory_plan,
         recommended_cmdline,
         recommended_modprobe_conf,
@@ -691,17 +799,46 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlapping_non_ram_e820_carveout_in_firmware_window() {
-        let mut e820: Vec<E820Entry> = workstation_32g_e820();
-        // Inject an unsanitized AMI/AGESA BIOS Reserved hole right inside [0x4000_0000..0x6000_0000).
-        e820.push(E820Entry {
-            base: 0x4500_0000,
-            end_exclusive: 0x4510_0000,
+    fn falls_back_to_0x20000000_on_real_lga1700_low_tolud_e820_and_rejects_holes_in_both() {
+        // Real Intel i7-12700F + RTX 5070 Ti LGA1700 E820 where TOLUD = 0x444c_9000 (~1.067 GiB).
+        let lga1700_e820: Vec<E820Entry> = vec![
+            E820Entry {
+                base: 0x0,
+                end_exclusive: 0x9_E000,
+                kind: String::from("System RAM"),
+            },
+            E820Entry {
+                base: 0x10_0000,
+                end_exclusive: 0x444C_9000,
+                kind: String::from("System RAM"),
+            },
+            E820Entry {
+                base: 0x444C_9000,
+                end_exclusive: 0x481C_9000,
+                kind: String::from("Reserved"),
+            },
+            E820Entry {
+                base: 0x1_0000_0000,
+                end_exclusive: 0x8_AE00_0000,
+                kind: String::from("System RAM"),
+            },
+        ];
+        let plan: PlannedBareMetalMemory =
+            plan_bare_metal_ram_pools(&lga1700_e820, 16).expect("LGA1700 low-TOLUD plan");
+        assert_eq!(plan.payload_load_addr, PAYLOAD_LOW_TOLUD_LOAD_ADDR);
+        assert_eq!(plan.memmap_args[2], "memmap=512M$0x20000000");
+
+        // Inject a Reserved hole inside [0x2000_0000..0x4000_0000) too -> must reject cleanly!
+        let mut broken: Vec<E820Entry> = lga1700_e820;
+        broken.push(E820Entry {
+            base: 0x2500_0000,
+            end_exclusive: 0x2510_0000,
             kind: String::from("Reserved"),
         });
-        let err: String = plan_bare_metal_ram_pools(&e820, 16)
-            .expect_err("must reject Reserved hole inside 0x4000_0000..0x6000_0000");
+        let err: String = plan_bare_metal_ram_pools(&broken, 16)
+            .expect_err("must reject Reserved holes in both firmware windows");
         assert!(err.contains("0x40000000"));
+        assert!(err.contains("0x20000000"));
     }
 
     #[test]

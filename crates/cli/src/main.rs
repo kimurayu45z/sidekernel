@@ -15,8 +15,9 @@ use sidekernel_core::{
 };
 use sidekernel_protocol::{DBUS_INTERFACE_NAME, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
 use sidekernel_resource::{
-    BareMetalPreflightReport, build_preflight_report, discover_host_hardware,
-    discover_iommu_group_endpoints_read_only, read_host_e820_memmap, recommend_allocation,
+    BareMetalPreflightReport, PAYLOAD_FIXED_LOAD_ADDR, build_preflight_report_with_options,
+    discover_host_hardware, discover_iommu_group_endpoints_read_only, read_elf64_entry_point,
+    read_host_e820_memmap, recommend_allocation,
 };
 use tokio::sync::mpsc;
 
@@ -47,6 +48,9 @@ enum Commands {
         /// Optional explicit secondary GPU PCI BDF (e.g. `0000:06:00.0`).
         #[arg(long)]
         gpu: Option<String>,
+        /// Reserve an additional 112 MiB `>= 4 GiB` `SKFB` DisplayRing pool for Desktop Mode.
+        #[arg(long, default_value_t = false)]
+        desktop_mode: bool,
     },
     /// Run a headless boot/stop verification against MockBackend.
     MockBoot,
@@ -190,7 +194,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::BareMetalPlan { ram_gib, gpu } => {
+        Commands::BareMetalPlan {
+            ram_gib,
+            gpu,
+            desktop_mode,
+        } => {
             let inv: HardwareInventory = discover_host_hardware();
             let e820_res = read_host_e820_memmap(Path::new("/sys"));
             let cmdline: String = fs::read_to_string("/proc/cmdline").unwrap_or_default();
@@ -199,9 +207,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tpm2_present: bool = Path::new("/sys/firmware/acpi/tables/TPM2").exists()
                 || Path::new("/sys/class/tpm/tpm0").exists();
             let kdev_ready: bool = Path::new("/dev/sidekernel").exists();
-            let fw_ready: bool = discover_sidekernel_firmware().is_some();
+            let fw_bundle = discover_sidekernel_firmware();
+            let fw_ready: bool = fw_bundle.is_some();
+            let installed_fw_entry: Option<u64> = fw_bundle
+                .as_ref()
+                .and_then(|b| read_elf64_entry_point(&b.payload_elf_path));
 
-            let report: BareMetalPreflightReport = build_preflight_report(
+            let report: BareMetalPreflightReport = build_preflight_report_with_options(
                 &inv,
                 e820_res,
                 &cmdline,
@@ -211,6 +223,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tpm2_present,
                 kdev_ready,
                 fw_ready,
+                installed_fw_entry,
+                desktop_mode,
             );
             print_bare_metal_plan(&report);
         }
@@ -351,10 +365,22 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
         r.cmdline_audit.planned_memmap_active
     );
     println!("  {} TPM 2.0 device detected", check_tag(r.tpm2_present));
-    println!(
-        "  {} Firmware bundle (/usr/share/sidekernel/firmware)",
-        check_tag(r.firmware_bundle_ready)
-    );
+    let fw_ok: bool = r.firmware_bundle_ready && r.firmware_load_addr_matches;
+    match (r.firmware_bundle_ready, r.installed_firmware_entry) {
+        (true, Some(entry)) if !r.firmware_load_addr_matches => {
+            println!(
+                "  {} Firmware bundle (/usr/share/sidekernel/firmware: entry={:#010x} mismatches planned load address!)",
+                check_tag(false),
+                entry
+            );
+        }
+        _ => {
+            println!(
+                "  {} Firmware bundle (/usr/share/sidekernel/firmware)",
+                check_tag(fw_ok)
+            );
+        }
+    }
     println!(
         "  {} Kernel module loaded (/dev/sidekernel)",
         check_tag(r.kernel_device_ready)
@@ -404,8 +430,8 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
     match &r.memory_plan {
         Ok(plan) => {
             println!(
-                "Planned Physical RAM Pools ({} MiB guest usable, {} MiB kept for Host Linux):",
-                plan.total_guest_usable_mib, plan.host_remaining_mib
+                "Planned Physical RAM Pools ({} MiB guest usable, {} MiB kept for Host Linux, ELF load={:#010x}):",
+                plan.total_guest_usable_mib, plan.host_remaining_mib, plan.payload_load_addr
             );
             for p in &plan.pools {
                 println!(
@@ -416,6 +442,16 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
                     p.length / 1024,
                     p.uapi_kind,
                     p.role
+                );
+            }
+            if plan.payload_load_addr != PAYLOAD_FIXED_LOAD_ADDR {
+                println!();
+                println!(
+                    "NOTE: Motherboard TOLUD is below 1.5 GiB; build SideKernelPayload.elf with:"
+                );
+                println!(
+                    "   SIDEKERNEL_LOAD_ADDRESS={:#010x} (see tools/edk2-builder/build-in-container.sh)",
+                    plan.payload_load_addr
                 );
             }
             if let Some(ref cmdline) = r.recommended_cmdline {

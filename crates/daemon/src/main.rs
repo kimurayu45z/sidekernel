@@ -24,6 +24,8 @@ use sidekernel_core::{
     BackendKind, BootProgress, ExecutionBackend, HardwareInventory, InstanceState, InstanceStatus,
     OsProfile, ShutdownMode,
 };
+use sidekernel_display::{DRM_FORMAT_XRGB8888, MAX_SKFB_FRAME_BYTES, PixelFormat, SoftwareFrame};
+use sidekernel_native_sys::create_sealed_readonly_memfd;
 use sidekernel_protocol::{DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
 use sidekernel_resource::discover_host_hardware;
 use tokio::sync::mpsc;
@@ -196,6 +198,75 @@ impl ManagerService {
             .as_ref()
             .and_then(|nb: &NativeBackend| nb.active_profile_id())
             .unwrap_or_default()
+    }
+
+    /// Lightweight metadata query for the latest `SKFB` frame (`sequence == 0` when none yet).
+    async fn latest_frame_meta(&self, profile_id: String) -> (u64, u32, u32, u32, u32) {
+        let Some(ref nb) = self.native_backend else {
+            return (0, 0, 0, 0, 0);
+        };
+        match nb.latest_frame_for(&profile_id) {
+            Some(frame) => {
+                let fourcc: u32 = pixel_format_to_fourcc(frame.format);
+                (
+                    frame.sequence,
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    fourcc,
+                )
+            }
+            None => (0, 0, 0, 0, 0),
+        }
+    }
+
+    /// Exports the latest `SKFB` frame strictly newer than `after_sequence` as an immutable
+    /// sealed `O_RDONLY` `memfd` transferred via D-Bus `SCM_RIGHTS` (zero huge D-Bus arrays).
+    async fn acquire_latest_frame_fd(
+        &self,
+        profile_id: String,
+        after_sequence: u64,
+    ) -> Result<(u64, u32, u32, u32, u32, zbus::OwnedFd), zbus::fdo::Error> {
+        let Some(ref nb) = self.native_backend else {
+            return Err(zbus::fdo::Error::Failed(String::from(
+                "display stream requires NativeBackend",
+            )));
+        };
+        let frame: Arc<SoftwareFrame> = nb
+            .latest_frame_for(&profile_id)
+            .ok_or_else(|| zbus::fdo::Error::Failed(String::from("no SKFB frame available yet")))?;
+        if frame.sequence == 0 || frame.sequence <= after_sequence {
+            return Err(zbus::fdo::Error::Failed(String::from(
+                "no newer SKFB frame available",
+            )));
+        }
+        if frame.pixels.len() > MAX_SKFB_FRAME_BYTES {
+            return Err(zbus::fdo::Error::Failed(format!(
+                "SKFB frame byte size {} exceeds cap {MAX_SKFB_FRAME_BYTES}",
+                frame.pixels.len()
+            )));
+        }
+        let ro_fd: std::os::fd::OwnedFd =
+            create_sealed_readonly_memfd("sidekernel-frame", &frame.pixels).map_err(|e| {
+                zbus::fdo::Error::Failed(format!("failed to create sealed frame memfd: {e}"))
+            })?;
+        let fourcc: u32 = pixel_format_to_fourcc(frame.format);
+        Ok((
+            frame.sequence,
+            frame.width,
+            frame.height,
+            frame.stride,
+            fourcc,
+            zbus::OwnedFd::from(ro_fd),
+        ))
+    }
+}
+
+fn pixel_format_to_fourcc(fmt: PixelFormat) -> u32 {
+    match fmt {
+        PixelFormat::Bgrx8888 => DRM_FORMAT_XRGB8888,
+        PixelFormat::Bgra8888 => u32::from_le_bytes(*b"AR24"),
+        PixelFormat::Rgba8888 => u32::from_le_bytes(*b"AB24"),
     }
 }
 
@@ -474,6 +545,15 @@ mod tests {
         assert!(!svc.live_hardware_allowed().await);
         assert!(!svc.firmware_bundle_ready().await);
         assert!(svc.active_profile_id().await.is_empty());
+        assert_eq!(
+            svc.latest_frame_meta(String::from("win11-main")).await,
+            (0, 0, 0, 0, 0)
+        );
+        assert!(
+            svc.acquire_latest_frame_fd(String::from("win11-main"), 0)
+                .await
+                .is_err()
+        );
         assert!(!svc.profile_nvram_exists(String::from("win11-main")).await);
         assert_eq!(
             svc.instance_state(String::from("win11-main")).await,

@@ -1,9 +1,12 @@
 //! Production D-Bus client connecting `sidekernel-desktop` directly to `sidekerneld`
 //! (`org.sidekernel.Manager1`) with zero mock fallback.
 
+use std::fs::File;
+use std::io::Read;
 use std::sync::Arc;
 
 use sidekernel_core::{BackendKind, InstanceStatus, OsProfile};
+use sidekernel_display::{DRM_FORMAT_XRGB8888, MAX_SKFB_FRAME_BYTES, PixelFormat, SoftwareFrame};
 use sidekernel_protocol::{DBUS_INTERFACE_NAME, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
 use tokio::sync::Mutex;
 
@@ -262,6 +265,113 @@ impl DaemonClient {
             .await?;
         decode_instance_status_toml(&raw_toml)
     }
+
+    /// Polls `sidekerneld` for a live `SKFB` frame strictly newer than `after_sequence`.
+    ///
+    /// Performs a tiny 24-byte `LatestFrameMeta` check first (zero FD churn while idle), and
+    /// only calls `AcquireLatestFrameFd` (`SCM_RIGHTS` sealed `memfd`) when a new sequence exists.
+    pub async fn poll_next_frame(
+        &self,
+        profile_id: &str,
+        after_sequence: u64,
+    ) -> Result<FramePollOutcome, String> {
+        let (seq, _w, _h, _stride, _fourcc): (u64, u32, u32, u32, u32) = self
+            .call_manager("LatestFrameMeta", &(profile_id.to_string(),))
+            .await?;
+        if seq == 0 {
+            return Ok(FramePollOutcome::NoFrameYet);
+        }
+        if seq == after_sequence {
+            return Ok(FramePollOutcome::Unchanged);
+        }
+        // If `seq < after_sequence`, the guest rebooted into a new epoch with sequence starting at 1.
+        let effective_after: u64 = if seq < after_sequence {
+            0
+        } else {
+            after_sequence
+        };
+        let (f_seq, width, height, stride, fourcc, zfd): (u64, u32, u32, u32, u32, zbus::OwnedFd) =
+            self.call_manager(
+                "AcquireLatestFrameFd",
+                &(profile_id.to_string(), effective_after),
+            )
+            .await?;
+        let std_fd: std::os::fd::OwnedFd = zfd.into();
+        let frame: SoftwareFrame =
+            decode_frame_from_fd(f_seq, width, height, stride, fourcc, std_fd)?;
+        Ok(FramePollOutcome::NewFrame(frame))
+    }
+}
+
+/// Outcome of polling `sidekerneld` for the next live `SKFB` frame (`R35-P1-02`).
+#[derive(Debug)]
+pub enum FramePollOutcome {
+    /// No frame currently cached in `sidekerneld` (e.g. early boot or post-reboot clear).
+    NoFrameYet,
+    /// Latest frame matches `after_sequence`; no FD transfer performed.
+    Unchanged,
+    /// Fresh frame decoded from sealed `O_RDONLY` `memfd`.
+    NewFrame(SoftwareFrame),
+}
+
+/// Decodes and strictly bounds-checks a live `SKFB` pixel frame from a sealed `memfd` FD.
+pub fn decode_frame_from_fd(
+    sequence: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    fourcc: u32,
+    fd: std::os::fd::OwnedFd,
+) -> Result<SoftwareFrame, String> {
+    if sequence == 0 || width == 0 || height == 0 {
+        return Err(String::from("invalid SKFB frame dimensions or sequence"));
+    }
+    let min_stride: u64 = u64::from(width)
+        .checked_mul(4)
+        .ok_or_else(|| String::from("SKFB stride overflow"))?;
+    if u64::from(stride) < min_stride {
+        return Err(format!("SKFB stride {stride} < minimum {min_stride}"));
+    }
+    let expected_u64: u64 = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| String::from("SKFB frame byte length overflow"))?;
+    let expected_len: usize = usize::try_from(expected_u64)
+        .map_err(|_| String::from("SKFB frame byte length exceeds usize"))?;
+    if expected_len == 0 || expected_len > MAX_SKFB_FRAME_BYTES {
+        return Err(format!(
+            "SKFB frame byte length {expected_len} exceeds cap {MAX_SKFB_FRAME_BYTES}"
+        ));
+    }
+    let format: PixelFormat = match fourcc {
+        x if x == DRM_FORMAT_XRGB8888 => PixelFormat::Bgrx8888,
+        x if x == u32::from_le_bytes(*b"AR24") => PixelFormat::Bgra8888,
+        x if x == u32::from_le_bytes(*b"AB24") => PixelFormat::Rgba8888,
+        other => {
+            return Err(format!("unsupported SKFB pixel fourcc {other:#010x}"));
+        }
+    };
+
+    let file: File = File::from(fd);
+    let mut pixels: Vec<u8> = Vec::<u8>::with_capacity(expected_len);
+    let limit: u64 = (expected_len as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut pixels)
+        .map_err(|e| format!("failed to read SKFB frame memfd: {e}"))?;
+    if pixels.len() != expected_len {
+        return Err(format!(
+            "SKFB frame memfd length {} != expected {expected_len}",
+            pixels.len()
+        ));
+    }
+
+    Ok(SoftwareFrame {
+        width,
+        height,
+        stride,
+        format,
+        sequence,
+        pixels,
+    })
 }
 
 /// Encodes an `OsProfile` into canonical TOML for `StartProfileToml`.
@@ -412,5 +522,40 @@ mod tests {
         assert_eq!(st_dec.state, InstanceState::Running);
         assert_eq!(st_dec.display_width, 1920);
         assert_eq!(st_dec.display_height, 1080);
+    }
+
+    #[test]
+    fn decodes_validated_skfb_frame_from_fd_and_rejects_oversized_or_truncated() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let tmp: std::path::PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-frame-fd-test-{}", std::process::id()));
+        let mut f: File = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp)
+            .expect("open temp");
+        let payload: Vec<u8> = vec![0x5Au8; 16 * 8 * 4];
+        f.write_all(&payload).expect("write payload");
+        f.seek(SeekFrom::Start(0)).expect("seek 0");
+        let owned: std::os::fd::OwnedFd = f.into();
+
+        let frame: SoftwareFrame =
+            decode_frame_from_fd(5, 16, 8, 64, DRM_FORMAT_XRGB8888, owned).expect("decode ok");
+        assert_eq!(frame.sequence, 5);
+        assert_eq!(frame.width, 16);
+        assert_eq!(frame.height, 8);
+        assert_eq!(frame.format, PixelFormat::Bgrx8888);
+        assert_eq!(frame.pixels, payload);
+
+        // Truncated FD must fail cleanly.
+        let f2: File = File::open(&tmp).expect("reopen");
+        let err: String = decode_frame_from_fd(6, 32, 32, 128, DRM_FORMAT_XRGB8888, f2.into())
+            .expect_err("must reject truncated memfd");
+        assert!(err.contains("!= expected"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

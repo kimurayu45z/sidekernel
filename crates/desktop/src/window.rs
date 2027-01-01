@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::APP_ID;
 use crate::boot_view::BootView;
-use crate::dbus_client::{DaemonReadiness, ReadinessIssue};
+use crate::dbus_client::{DaemonReadiness, FramePollOutcome, ReadinessIssue};
 use crate::display_view::DisplayView;
 use crate::i18n::{Strings, state_label};
 use crate::library_view::{LibraryCallbacks, LibraryView};
@@ -29,6 +29,7 @@ use crate::state::{AppState, idle_view_name};
 
 type LaunchResult = Result<(), String>;
 type StatusPollItem = (String, Result<InstanceStatus, String>);
+type FramePollItem = (String, Result<FramePollOutcome, String>);
 type RebootResult = Result<(), String>;
 
 fn banner_message_for_issue(s: Strings, issue: ReadinessIssue) -> &'static str {
@@ -931,6 +932,76 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 let tx_clone: mpsc::Sender<StatusPollItem> = st_tx.clone();
                 state_poll.runtime.spawn(async move {
                     let res: Result<InstanceStatus, String> = daemon.instance_status(&pid).await;
+                    let _ = tx_clone.send((pid, res)).await;
+                });
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // Authoritative `sidekerneld` live Desktop Mode `SKFB` frame consumer (~30 FPS while running
+    // in Desktop Mode): receives sealed `O_RDONLY` `memfd` frames via D-Bus `SCM_RIGHTS` with
+    // zero mock fallback and zero backpressure pile-up.
+    {
+        let state_frame: AppState = state.clone();
+        let stack_frame: gtk4::Stack = main_stack.clone();
+        let disp_frame: DisplayView = display_view.clone();
+        let frame_in_flight: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let last_seq_for_pid: Rc<RefCell<(String, u64)>> =
+            Rc::new(RefCell::new((String::new(), 0)));
+        let (fr_tx, mut fr_rx): (mpsc::Sender<FramePollItem>, mpsc::Receiver<FramePollItem>) =
+            mpsc::channel(2);
+
+        glib::timeout_add_local(Duration::from_millis(33), move || -> glib::ControlFlow {
+            while let Ok((polled_pid, res)) = fr_rx.try_recv() {
+                frame_in_flight.set(false);
+                let cur_pid: Option<String> = state_frame.active_profile_id.borrow().clone();
+                if cur_pid.as_deref() != Some(polled_pid.as_str()) {
+                    continue;
+                }
+                match res {
+                    Ok(FramePollOutcome::NoFrameYet) => {
+                        // R35-P1-02: Clear cached sequence so post-reboot seq=1 is never skipped!
+                        let mut prev = last_seq_for_pid.borrow_mut();
+                        if prev.0 == polled_pid {
+                            prev.1 = 0;
+                        }
+                    }
+                    Ok(FramePollOutcome::Unchanged) => {}
+                    Ok(FramePollOutcome::NewFrame(frame)) => {
+                        *last_seq_for_pid.borrow_mut() = (polled_pid, frame.sequence);
+                        let first_frame: bool = disp_frame.present_software_frame(frame);
+                        // R35-P2-03: Focus viewport automatically upon first Desktop Mode frame arrival.
+                        if first_frame
+                            && stack_frame.visible_child_name().as_deref() == Some("display")
+                        {
+                            disp_frame.grab_focus_viewport();
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let cur_state: InstanceState = *state_frame.active_state.borrow();
+            if cur_state != InstanceState::Running {
+                let mut prev = last_seq_for_pid.borrow_mut();
+                if prev.1 != 0 {
+                    prev.1 = 0;
+                }
+            } else if disp_frame.is_desktop_mode()
+                && !frame_in_flight.get()
+                && let Some(pid) = state_frame.active_profile_id.borrow().clone()
+            {
+                let after_seq: u64 = {
+                    let prev = last_seq_for_pid.borrow();
+                    if prev.0 == pid { prev.1 } else { 0 }
+                };
+                frame_in_flight.set(true);
+                let daemon = state_frame.daemon.clone();
+                let tx_clone: mpsc::Sender<FramePollItem> = fr_tx.clone();
+                state_frame.runtime.spawn(async move {
+                    let res: Result<FramePollOutcome, String> =
+                        daemon.poll_next_frame(&pid, after_seq).await;
                     let _ = tx_clone.send((pid, res)).await;
                 });
             }

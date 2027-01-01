@@ -272,9 +272,10 @@ pub fn build_partition_kstg_image(
             }
         }
         if let Some(disp) = pm.display {
+            // R35-P2-01: Zero-fill all 4 SKFB control/descriptor pages (16 KiB = 0x4000).
             blobs.push(KstgBlob::ZeroFill {
                 phys_addr: disp.base,
-                byte_len: PAGE_SIZE,
+                byte_len: sidekernel_partition::DisplayRingLayout::CONTROL_PAGES_BYTES,
             });
         }
         if let Some(ioapic_phys) = pm.phantom_ioapic_phys {
@@ -661,7 +662,7 @@ mod tests {
             b,
             KstgBlob::ZeroFill {
                 phys_addr: 0x5F20_0000,
-                byte_len: 4096
+                byte_len: 16384
             }
         )));
     }

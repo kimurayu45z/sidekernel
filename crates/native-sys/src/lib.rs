@@ -36,6 +36,16 @@ pub fn open_dev_mem() -> io::Result<File> {
     open_dev_mem_path(Path::new(DEFAULT_DEV_MEM_PATH))
 }
 
+/// Opens `/dev/mem` WITHOUT `O_SYNC` (`O_RDWR | O_CLOEXEC`) so `mmap()` on `< __pa(high_memory)`
+/// DRAM pools (such as the `SKFB` framebuffer ring) uses normal Write-Back (`WB`) PAT caching
+/// (~40 GB/s bandwidth, zero PAT aliasing against the guest) (`R35-P1-01`).
+pub fn open_dev_mem_cached() -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(DEFAULT_DEV_MEM_PATH)
+}
+
 /// Opens an explicit physical-memory backing file (`O_RDWR | O_SYNC | O_CLOEXEC`).
 pub fn open_dev_mem_path(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -137,7 +147,8 @@ impl MmapPhysWindow {
         }
     }
 
-    /// Volatile byte read with trailing `Acquire` fence.
+    /// Volatile bulk byte read using aligned 64-bit `u64` loads for the body (byte loop only for
+    /// unaligned head/tail < 8 bytes) followed by an `Acquire` fence (`R35-P1-01`).
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> io::Result<()> {
         let end: usize = offset.checked_add(dst.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "read_bytes offset overflow")
@@ -148,17 +159,41 @@ impl MmapPhysWindow {
                 "read_bytes out of mapping bounds",
             ));
         }
-        for (i, slot) in dst.iter_mut().enumerate() {
-            // SAFETY: `offset + i < self.len`, within our uniquely mapped region.
+        let mut idx: usize = 0;
+        let len: usize = dst.len();
+        // Unaligned head up to 8-byte boundary inside mapping (`self.ptr` is 4 KiB aligned).
+        while idx < len && !(offset + idx).is_multiple_of(8) {
+            // SAFETY: `offset + idx < self.len`, within our uniquely mapped region.
             #[allow(unsafe_code)]
-            let b: u8 = unsafe { ptr::read_volatile(self.ptr.as_ptr().add(offset + i)) };
-            *slot = b;
+            let b: u8 = unsafe { ptr::read_volatile(self.ptr.as_ptr().add(offset + idx)) };
+            dst[idx] = b;
+            idx += 1;
+        }
+        // Aligned 64-bit bulk loop.
+        while idx + 8 <= len {
+            // SAFETY: `self.ptr` is 4 KiB aligned, `offset + idx` is 8-byte aligned, and
+            // `offset + idx + 8 <= self.len`.
+            #[allow(unsafe_code)]
+            let word: u64 =
+                unsafe { ptr::read_volatile(self.ptr.as_ptr().add(offset + idx).cast::<u64>()) };
+            dst[idx..idx + 8].copy_from_slice(&word.to_ne_bytes());
+            idx += 8;
+        }
+        // Unaligned tail (< 8 bytes).
+        while idx < len {
+            // SAFETY: `offset + idx < self.len`, within our uniquely mapped region.
+            #[allow(unsafe_code)]
+            let b: u8 = unsafe { ptr::read_volatile(self.ptr.as_ptr().add(offset + idx)) };
+            dst[idx] = b;
+            idx += 1;
         }
         fence(Ordering::Acquire);
         Ok(())
     }
 
-    /// Volatile byte write with leading `Release` fence and trailing `SeqCst` fence.
+    /// Volatile bulk byte write using aligned 64-bit `u64` stores for the body (byte loop only
+    /// for unaligned head/tail < 8 bytes) with leading `Release` and trailing `SeqCst` fences
+    /// (`R35-P1-01`).
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> io::Result<()> {
         let end: usize = offset.checked_add(src.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "write_bytes offset overflow")
@@ -170,12 +205,42 @@ impl MmapPhysWindow {
             ));
         }
         fence(Ordering::Release);
-        for (i, &b) in src.iter().enumerate() {
-            // SAFETY: `offset + i < self.len`, within our uniquely mapped writable region.
+        let mut idx: usize = 0;
+        let len: usize = src.len();
+        while idx < len && !(offset + idx).is_multiple_of(8) {
+            // SAFETY: `offset + idx < self.len`, within our uniquely mapped writable region.
             #[allow(unsafe_code)]
             unsafe {
-                ptr::write_volatile(self.ptr.as_ptr().add(offset + i), b);
+                ptr::write_volatile(self.ptr.as_ptr().add(offset + idx), src[idx]);
             }
+            idx += 1;
+        }
+        while idx + 8 <= len {
+            let word: u64 = u64::from_ne_bytes([
+                src[idx],
+                src[idx + 1],
+                src[idx + 2],
+                src[idx + 3],
+                src[idx + 4],
+                src[idx + 5],
+                src[idx + 6],
+                src[idx + 7],
+            ]);
+            // SAFETY: `self.ptr` is 4 KiB aligned, `offset + idx` is 8-byte aligned, and
+            // `offset + idx + 8 <= self.len`.
+            #[allow(unsafe_code)]
+            unsafe {
+                ptr::write_volatile(self.ptr.as_ptr().add(offset + idx).cast::<u64>(), word);
+            }
+            idx += 8;
+        }
+        while idx < len {
+            // SAFETY: `offset + idx < self.len`, within our uniquely mapped writable region.
+            #[allow(unsafe_code)]
+            unsafe {
+                ptr::write_volatile(self.ptr.as_ptr().add(offset + idx), src[idx]);
+            }
+            idx += 1;
         }
         fence(Ordering::SeqCst);
         Ok(())

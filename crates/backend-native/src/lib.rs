@@ -1208,6 +1208,18 @@ impl NativeBackend {
             .and_then(|mut reg| reg.active_profile_id())
     }
 
+    /// Returns an `O(1)` shared handle to the most recent `SKFB` display frame captured for
+    /// `profile_id` without cloning pixel data (`R35-P1-02`).
+    pub fn latest_frame_for(
+        &self,
+        profile_id: &str,
+    ) -> Option<Arc<sidekernel_display::SoftwareFrame>> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.latest_frame_for(profile_id))
+    }
+
     /// Resolves the per-profile persistent 256 KiB NVRAM store path when `state_dir` is configured.
     pub fn nvram_store_for_profile(
         &self,
