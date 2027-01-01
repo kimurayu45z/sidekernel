@@ -4,6 +4,7 @@
  * x2APIC -> xAPIC step-down (Stage 8A), directed physical INIT-SIPI-SIPI dispatch,
  * and unconditional halt-before-return / quarantine logic (R26-P0-04, R26-P1-03).
  */
+#include <linux/build_bug.h>
 #include <linux/cacheflush.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
@@ -12,6 +13,7 @@
 #include <linux/smp.h>
 
 #include <asm/apicdef.h>
+#include <asm/cpufeature.h>
 #include <asm/msr.h>
 #include <asm/processor.h>
 #include <asm/special_insns.h>
@@ -26,8 +28,38 @@
 #define SK_ICR_SIPI_BASE        0x00004600U
 #define SK_TRAMP_ACK_TIMEOUT_US 200000U
 
+#ifndef MSR_PM_ENABLE
+#define MSR_PM_ENABLE           0x00000770U
+#endif
+#ifndef MSR_HWP_CAPABILITIES
+#define MSR_HWP_CAPABILITIES    0x00000771U
+#endif
+#ifndef MSR_HWP_REQUEST
+#define MSR_HWP_REQUEST         0x00000774U
+#endif
+#ifndef MSR_AMD_CPPC_CAP1
+#define MSR_AMD_CPPC_CAP1       0xC00102B0U
+#endif
+#ifndef MSR_AMD_CPPC_ENABLE
+#define MSR_AMD_CPPC_ENABLE     0xC00102B1U
+#endif
+#ifndef MSR_AMD_CPPC_REQ
+#define MSR_AMD_CPPC_REQ        0xC00102B3U
+#endif
+
+/* Balance-performance EPP (0x60): fast <1 ms boost under load without burning idle PL1/PL2. */
+#define SK_GUEST_DEFAULT_EPP    0x60U
+
+static_assert(sizeof(struct sk_tramp_params) == 0x40U);
+static_assert(offsetof(struct sk_tramp_params, mode) == 0x30U);
+static_assert(offsetof(struct sk_tramp_params, perf_msr_addr) == 0x34U);
+static_assert(offsetof(struct sk_tramp_params, perf_msr_val) == 0x38U);
+
 struct sk_cpu_probe_arg {
 	u64 apic_base;
+	u32 perf_msr_addr;
+	u64 saved_perf_msr_val;
+	u64 guest_perf_msr_val;
 	int status;
 };
 
@@ -64,7 +96,14 @@ int sk_hw_cpu_record(struct sk_hw_session *hw, u32 linux_cpu, u32 apic_id)
 	return 0;
 }
 
-/* Read-only probe executed non-preemptibly on each target CPU via `smp_call_function_single`. */
+/*
+ * Read-only probe executed non-preemptibly on each target CPU via `smp_call_function_single`.
+ *
+ * Stage 17: Snapshots active Intel HWP (`0x774`) or AMD Zen CPPC (`0xC00102B3`) strictly via
+ * `rdmsrl_safe()` so `sidekernel_trampoline.S` unlocks full core-local autonomous Turbo after
+ * Linux `remove_cpu()` (`intel_pstate_hwp_offline` / `amd_pstate_epp_offline` caps MAX_PERF to
+ * lowest 800 MHz!) and restores the exact host MSR value on return.
+ */
 static void sk_cpu_local_probe_fn(void *info)
 {
 	struct sk_cpu_probe_arg *arg = info;
@@ -74,6 +113,62 @@ static void sk_cpu_local_probe_fn(void *info)
 		return;
 	}
 	rdmsrl(MSR_IA32_APICBASE, arg->apic_base);
+	arg->perf_msr_addr = 0;
+	arg->saved_perf_msr_val = 0;
+	arg->guest_perf_msr_val = 0;
+
+	if (boot_cpu_data.x86_vendor == X86_VENDOR_INTEL &&
+	    this_cpu_has(X86_FEATURE_HWP)) {
+		u64 pm_en = 0, caps = 0, saved_req = 0;
+
+		if (rdmsrl_safe(MSR_PM_ENABLE, &pm_en) == 0 && (pm_en & 1ULL) &&
+		    rdmsrl_safe(MSR_HWP_CAPABILITIES, &caps) == 0 &&
+		    rdmsrl_safe(MSR_HWP_REQUEST, &saved_req) == 0) {
+			u8 highest = (u8)(caps & 0xFFULL);
+			u8 lowest = (u8)((caps >> 24) & 0xFFULL);
+
+			if (highest != 0) {
+				u64 guest_req;
+
+				if (lowest == 0 || lowest > highest)
+					lowest = 1;
+				/*
+				 * Bits [63:32] = 0 guarantees Package_Control (bit 42) = 0 and
+				 * zero reserved-bit #GP(0): core-local autonomous [lowest..highest].
+				 */
+				guest_req = (u64)lowest | ((u64)highest << 8);
+				if (this_cpu_has(X86_FEATURE_HWP_EPP))
+					guest_req |= ((u64)SK_GUEST_DEFAULT_EPP << 24);
+				arg->perf_msr_addr = MSR_HWP_REQUEST;
+				arg->saved_perf_msr_val = saved_req;
+				arg->guest_perf_msr_val = guest_req;
+			}
+		}
+	} else if (boot_cpu_data.x86_vendor == X86_VENDOR_AMD &&
+		   this_cpu_has(X86_FEATURE_CPPC)) {
+		u64 en = 0, caps = 0, saved_req = 0;
+
+		if (rdmsrl_safe(MSR_AMD_CPPC_ENABLE, &en) == 0 && (en & 1ULL) &&
+		    rdmsrl_safe(MSR_AMD_CPPC_CAP1, &caps) == 0 &&
+		    rdmsrl_safe(MSR_AMD_CPPC_REQ, &saved_req) == 0) {
+			u8 lowest = (u8)(caps & 0xFFULL);
+			u8 highest = (u8)((caps >> 24) & 0xFFULL);
+
+			if (highest != 0) {
+				u64 guest_req;
+
+				if (lowest == 0 || lowest > highest)
+					lowest = 1;
+				/* AMD CPPC_REQ byte order: [7:0]=max, [15:8]=min, [23:16]=des(0), [31:24]=epp. */
+				guest_req = (u64)highest | ((u64)lowest << 8) |
+					    ((u64)SK_GUEST_DEFAULT_EPP << 24);
+				arg->perf_msr_addr = MSR_AMD_CPPC_REQ;
+				arg->saved_perf_msr_val = saved_req;
+				arg->guest_perf_msr_val = guest_req;
+			}
+		}
+	}
+
 	arg->status = 0;
 }
 
@@ -124,6 +219,9 @@ int sk_hw_cpu_preflight_all(struct sk_hw_session *hw)
 			return arg.status;
 
 		st->saved_apic_base_msr = arg.apic_base;
+		st->perf_msr_addr = arg.perf_msr_addr;
+		st->saved_perf_msr_val = arg.saved_perf_msr_val;
+		st->guest_perf_msr_val = arg.guest_perf_msr_val;
 		st->stepped_down_x2apic = false;
 	}
 
@@ -255,31 +353,36 @@ int sk_hw_cpu_dispatch_bsp(struct sk_hw_session *hw, u32 bsp_linux_cpu, u32 bsp_
 		return -EFAULT;
 
 	/*
-	 * Step 1: Step down EVERY offlined Partition AP from x2APIC -> xAPIC FIRST
-	 * (Stage 8A invariant: hardware INIT does NOT clear IA32_APIC_BASE.EXTD).
+	 * Step 1: Prepare EVERY offlined Partition AP before BSP dispatch:
+	 * - Step down x2APIC -> xAPIC when host ran in x2APIC (Stage 8A).
+	 * - Unlock core-local autonomous HWP/CPPC frequency range after Linux `remove_cpu()`
+	 *   even on xAPIC-mode hosts (Stage 17: INIT# preserves HWP/CPPC MSRs!).
 	 */
 	for (i = 0; i < hw->cpu_state_count; i++) {
 		struct sk_hw_cpu_state *st = &hw->cpu_states[i];
 
 		if (st->apic_id == bsp_apic_id)
 			continue;
-		if (!(st->saved_apic_base_msr & X2APIC_ENABLE))
+		if (!(st->saved_apic_base_msr & X2APIC_ENABLE) && st->perf_msr_addr == 0)
 			continue;
 
 		memset(&params, 0, sizeof(params));
 		params.generation = hw->sm.generation;
 		params.apic_id = st->apic_id;
 		params.mode = SK_TRAMP_MODE_AP_STEPDOWN;
+		params.perf_msr_addr = st->perf_msr_addr;
+		params.perf_msr_val = st->guest_perf_msr_val;
 
 		rc = sk_run_trampoline_on_cpu(sipi_phys, &params, st->apic_id, true);
 		if (rc) {
 			st->quarantined = true;
 			return rc;
 		}
-		st->stepped_down_x2apic = true;
+		if (st->saved_apic_base_msr & X2APIC_ENABLE)
+			st->stepped_down_x2apic = true;
 	}
 
-	/* Step 2: Dispatch Partition BSP (also steps down x2APIC -> xAPIC inside trampoline). */
+	/* Step 2: Dispatch Partition BSP (steps down x2APIC + unlocks core-local HWP/CPPC). */
 	memset(&params, 0, sizeof(params));
 	params.entry_phys = hw->sm.staged.entry_phys;
 	params.hob_phys = hw->sm.staged.hob_phys;
@@ -288,6 +391,13 @@ int sk_hw_cpu_dispatch_bsp(struct sk_hw_session *hw, u32 bsp_linux_cpu, u32 bsp_
 	params.generation = hw->sm.generation;
 	params.apic_id = bsp_apic_id;
 	params.mode = SK_TRAMP_MODE_BSP_BOOT;
+	for (i = 0; i < hw->cpu_state_count; i++) {
+		if (hw->cpu_states[i].apic_id == bsp_apic_id) {
+			params.perf_msr_addr = hw->cpu_states[i].perf_msr_addr;
+			params.perf_msr_val = hw->cpu_states[i].guest_perf_msr_val;
+			break;
+		}
+	}
 
 	rc = sk_run_trampoline_on_cpu(sipi_phys, &params, bsp_apic_id, true);
 	if (rc == 0) {
@@ -349,6 +459,8 @@ int sk_hw_cpu_stop_and_return(struct sk_hw_session *hw, struct sk_effect_result 
 		params.mode = (st->saved_apic_base_msr & X2APIC_ENABLE)
 			? SK_TRAMP_MODE_RETURN_X2APIC
 			: SK_TRAMP_MODE_RETURN_XAPIC;
+		params.perf_msr_addr = st->perf_msr_addr;
+		params.perf_msr_val = st->saved_perf_msr_val;
 
 		rc = sk_run_trampoline_on_cpu(sipi_phys, &params, st->apic_id, true);
 		if (rc) {

@@ -182,6 +182,21 @@ pub fn parse_proc_cpuinfo_partition_cpus(
     cpuinfo: &str,
     requested_cpus: u32,
 ) -> Result<ParsedHostCpus, CoreError> {
+    parse_proc_cpuinfo_partition_cpus_with_hybrid(cpuinfo, requested_cpus, None)
+}
+
+/// Hybrid-aware variant of [`parse_proc_cpuinfo_partition_cpus`].
+///
+/// When `p_core_cpus` is `Some` and non-empty (e.g. parsed from `/sys/devices/cpu_core/cpus` on
+/// Intel Alder Lake / Raptor Lake / Arrow Lake hybrid CPUs), whole physical Performance cores are
+/// allocated exclusively in Tier 1 so Windows receives homogeneous high-boost P-cores while Host
+/// Linux retains CPU 0 + E-cores. Tier 2 (non-P-core / E-core) is entered ONLY if `tier1_p_cores`
+/// is empty or completely exhausted and `requested_cpus` still requires additional threads.
+pub fn parse_proc_cpuinfo_partition_cpus_with_hybrid(
+    cpuinfo: &str,
+    requested_cpus: u32,
+    p_core_cpus: Option<&BTreeSet<u32>>,
+) -> Result<ParsedHostCpus, CoreError> {
     #[derive(Default)]
     struct RawCpu {
         processor: Option<u32>,
@@ -262,27 +277,77 @@ pub fn parse_proc_cpuinfo_partition_cpus(
             .push((cpu_id, apic_id));
     }
 
+    type CoreThreads = ((u32, u32), Vec<(u32, u32)>);
+    let p_set_opt: Option<&BTreeSet<u32>> =
+        p_core_cpus.filter(|set: &&BTreeSet<u32>| !set.is_empty());
+    let mut tier1_p_cores: Vec<CoreThreads> = Vec::<CoreThreads>::new();
+    let mut tier2_other_cores: Vec<CoreThreads> = Vec::<CoreThreads>::new();
+
+    for ((pkg, core), mut threads) in by_core {
+        threads.sort_unstable_by_key(|&(cpu, _): &(u32, u32)| cpu);
+        let is_p_core: bool = p_set_opt.is_some_and(|pset: &BTreeSet<u32>| {
+            !threads.is_empty()
+                && threads
+                    .iter()
+                    .all(|&(cpu, _): &(u32, u32)| pset.contains(&cpu))
+        });
+        if is_p_core {
+            tier1_p_cores.push(((pkg, core), threads));
+        } else {
+            tier2_other_cores.push(((pkg, core), threads));
+        }
+    }
+
     let target: usize = usize::try_from(requested_cpus.max(1)).unwrap_or(1);
     let mut selected: Vec<PartitionCpu> = Vec::<PartitionCpu>::new();
     let mut next_uid: u32 = 0;
 
-    for ((pkg, core), mut threads) in by_core {
-        threads.sort_unstable_by_key(|&(cpu, _)| cpu);
+    let mut tier1_exhausted: bool = true;
+    for ((pkg, core), threads) in &tier1_p_cores {
         if !selected.is_empty() && selected.len() + threads.len() > target {
+            tier1_exhausted = false;
             break;
         }
-        for (cpu_id, apic_id) in threads {
+        for &(cpu_id, apic_id) in threads {
             selected.push(PartitionCpu {
                 linux_cpu_id: cpu_id,
                 apic_id,
                 acpi_uid: next_uid,
-                package_id: pkg,
-                core_id: core,
+                package_id: *pkg,
+                core_id: *core,
             });
             next_uid += 1;
         }
         if selected.len() >= target {
+            tier1_exhausted = false;
             break;
+        }
+    }
+
+    if selected.len() < target && tier1_exhausted {
+        if !tier1_p_cores.is_empty() && !tier2_other_cores.is_empty() {
+            eprintln!(
+                "[sidekernel-cpu] WARN: requested {requested_cpus} CPUs exceeds available non-BSP P-core threads ({}); spilling into mixed P+E cores",
+                selected.len()
+            );
+        }
+        for ((pkg, core), threads) in &tier2_other_cores {
+            if !selected.is_empty() && selected.len() + threads.len() > target {
+                break;
+            }
+            for &(cpu_id, apic_id) in threads {
+                selected.push(PartitionCpu {
+                    linux_cpu_id: cpu_id,
+                    apic_id,
+                    acpi_uid: next_uid,
+                    package_id: *pkg,
+                    core_id: *core,
+                });
+                next_uid += 1;
+            }
+            if selected.len() >= target {
+                break;
+            }
         }
     }
 
@@ -656,8 +721,20 @@ pub fn discover_live_launch_spec(
 
     let cpuinfo: String = fs::read_to_string("/proc/cpuinfo")
         .map_err(|e| CoreError::InvalidConfig(format!("failed to read /proc/cpuinfo: {e}")))?;
+    let host_p_cores: BTreeSet<u32> = fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .map(|s: String| sidekernel_core::parse_linux_cpulist(&s))
+        .unwrap_or_default();
+    let p_cores_opt: Option<&BTreeSet<u32>> = if host_p_cores.is_empty() {
+        None
+    } else {
+        Some(&host_p_cores)
+    };
     let (cpus, host_core_thread_counts): ParsedHostCpus =
-        parse_proc_cpuinfo_partition_cpus(&cpuinfo, profile.resources.cpu_count)?;
+        parse_proc_cpuinfo_partition_cpus_with_hybrid(
+            &cpuinfo,
+            profile.resources.cpu_count,
+            p_cores_opt,
+        )?;
     let cpu_phys_address_bits: u8 = parse_proc_cpuinfo_phys_bits(&cpuinfo);
 
     let mut ecam_by_seg: BTreeMap<u16, u64> = fs::read("/sys/firmware/acpi/tables/MCFG")
@@ -1827,5 +1904,95 @@ apicid\t\t: 2
                     .expect("multi-slot ET_EXEC ELF must stage cleanly");
             assert_eq!(slot_staged.elf().entry_phys, expected_load_addr);
         }
+    }
+
+    #[test]
+    fn hybrid_p_core_selector_prefers_homogeneous_p_cores_on_alder_and_arrow_lake() {
+        // 1. Intel Alder Lake i7-12700F topology: CPUs 0..=15 are 8 SMT P-cores (core_id 0..7),
+        //    CPUs 16..=19 are 4 non-SMT E-cores (core_id 8..11).
+        let mut alder_cpuinfo: String = String::new();
+        for p_core in 0u32..8 {
+            for smt in 0u32..2 {
+                let cpu: u32 = p_core * 2 + smt;
+                alder_cpuinfo.push_str(&format!(
+                    "processor\t: {cpu}\nphysical id\t: 0\ncore id\t\t: {p_core}\napicid\t\t: {cpu}\n\n"
+                ));
+            }
+        }
+        for e_idx in 0u32..4 {
+            let cpu: u32 = 16 + e_idx;
+            let core: u32 = 8 + e_idx;
+            alder_cpuinfo.push_str(&format!(
+                "processor\t: {cpu}\nphysical id\t: 0\ncore id\t\t: {core}\napicid\t\t: {cpu}\n\n"
+            ));
+        }
+        let alder_p: BTreeSet<u32> = sidekernel_resource::parse_linux_cpulist("0-15");
+
+        // Request 10 threads -> 5 whole P-cores (2..=11), zero E-cores.
+        let (sel10, _): ParsedHostCpus =
+            parse_proc_cpuinfo_partition_cpus_with_hybrid(&alder_cpuinfo, 10, Some(&alder_p))
+                .expect("alder 10");
+        let ids10: Vec<u32> = sel10
+            .iter()
+            .map(|c: &PartitionCpu| c.linux_cpu_id)
+            .collect();
+        assert_eq!(ids10, vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+        // Odd request (9 threads) MUST NOT spill into a lone E-core while P-cores remain!
+        let (sel9, _): ParsedHostCpus =
+            parse_proc_cpuinfo_partition_cpus_with_hybrid(&alder_cpuinfo, 9, Some(&alder_p))
+                .expect("alder 9");
+        let ids9: Vec<u32> = sel9.iter().map(|c: &PartitionCpu| c.linux_cpu_id).collect();
+        assert_eq!(ids9, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // Request 16 threads exceeds all 14 non-BSP P-threads -> takes all 14 P-threads + 2 E-cores.
+        let (sel16, _): ParsedHostCpus =
+            parse_proc_cpuinfo_partition_cpus_with_hybrid(&alder_cpuinfo, 16, Some(&alder_p))
+                .expect("alder 16");
+        let ids16: Vec<u32> = sel16
+            .iter()
+            .map(|c: &PartitionCpu| c.linux_cpu_id)
+            .collect();
+        assert_eq!(
+            ids16,
+            vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        );
+
+        // 2. Intel Arrow Lake interleaved topology: P-cores at CPUs {0-1, 6-7, 12-15},
+        //    interleaved E-cores at CPUs {2-5, 8-11}.
+        let mut arrow_cpuinfo: String = String::new();
+        let arrow_layout: [(u32, u32); 16] = [
+            (0, 0),
+            (1, 0), // P0 (host BSP)
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (5, 4), // E0..E3 interleaved!
+            (6, 5),
+            (7, 5), // P1
+            (8, 6),
+            (9, 7),
+            (10, 8),
+            (11, 9), // E4..E7 interleaved!
+            (12, 10),
+            (13, 10), // P2
+            (14, 11),
+            (15, 11), // P3
+        ];
+        for (cpu, core) in arrow_layout {
+            arrow_cpuinfo.push_str(&format!(
+                "processor\t: {cpu}\nphysical id\t: 0\ncore id\t\t: {core}\napicid\t\t: {cpu}\n\n"
+            ));
+        }
+        let arrow_p: BTreeSet<u32> = sidekernel_resource::parse_linux_cpulist("0-1,6-7,12-15");
+        let (arrow_sel, _): ParsedHostCpus =
+            parse_proc_cpuinfo_partition_cpus_with_hybrid(&arrow_cpuinfo, 6, Some(&arrow_p))
+                .expect("arrow 6");
+        let arrow_ids: Vec<u32> = arrow_sel
+            .iter()
+            .map(|c: &PartitionCpu| c.linux_cpu_id)
+            .collect();
+        // MUST skip interleaved E-cores 2..5 and 8..11 and assign strictly P-cores!
+        assert_eq!(arrow_ids, vec![6, 7, 12, 13, 14, 15]);
     }
 }

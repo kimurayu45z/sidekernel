@@ -24,6 +24,12 @@ pub const IAPC_BOOT_ARCH_BASE: u16 = (1 << 2) | (1 << 4);
 /// IA-PC Boot Architecture Flag bit 5: `CMOS_RTC_NOT_PRESENT`.
 pub const IAPC_BOOT_ARCH_CMOS_ABSENT: u16 = 1 << 5;
 
+/// ACPI 6.4 §5.2.9 (Table 5.34): `P_LVL2_LAT > 100` declares legacy FADT C2 unsupported.
+pub const FADT_P_LVL2_LAT_UNSUPPORTED: u16 = 101;
+
+/// ACPI 6.4 §5.2.9 (Table 5.34): `P_LVL3_LAT > 1000` declares legacy FADT C3 unsupported.
+pub const FADT_P_LVL3_LAT_UNSUPPORTED: u16 = 1001;
+
 /// Serializes an ACPI 6.4 FADT (`FACP`) pointing to `dsdt_phys_addr`.
 pub fn build_fadt(dsdt_phys_addr: u64, timer: TimerPolicy) -> Result<Vec<u8>, AcpiError> {
     let mut body: Vec<u8> = vec![0u8; FADT_LEN - SDT_HEADER_LEN];
@@ -36,6 +42,13 @@ pub fn build_fadt(dsdt_phys_addr: u64, timer: TimerPolicy) -> Result<Vec<u8>, Ac
 
     // Offset 45: Preferred_PM_Profile = 1 (Desktop).
     body[45 - SDT_HEADER_LEN] = 1u8;
+
+    // Stage 17 (ACPI 6.4 §5.2.9): Explicitly declare legacy FADT C2/C3 unsupported so Windows
+    // `intelppm.sys` / `amdppm.sys` never contend with Host Linux over chipset C-states.
+    body[96 - SDT_HEADER_LEN..98 - SDT_HEADER_LEN]
+        .copy_from_slice(&FADT_P_LVL2_LAT_UNSUPPORTED.to_le_bytes());
+    body[98 - SDT_HEADER_LEN..100 - SDT_HEADER_LEN]
+        .copy_from_slice(&FADT_P_LVL3_LAT_UNSUPPORTED.to_le_bytes());
 
     // Offset 109..111: IAPC_BOOT_ARCH (`0x0034` when CMOS RTC absent).
     let iapc_boot_arch: u16 = if timer.cmos_rtc_absent {

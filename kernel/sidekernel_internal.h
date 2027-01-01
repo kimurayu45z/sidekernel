@@ -31,15 +31,16 @@
 #define SK_TRAMP_MODE_RETURN_XAPIC  3U
 
 struct sk_tramp_params {
-	__u64 entry_phys;
-	__u64 hob_phys;
-	__u64 stack_top_phys;
-	__u64 cr3_phys;
-	__u64 generation;
-	__u32 apic_id;
-	__u32 entered_flag;
-	__u32 mode;
-	__u32 reserved;
+	__u64 entry_phys;      /* +0x00 */
+	__u64 hob_phys;        /* +0x08 */
+	__u64 stack_top_phys;  /* +0x10 */
+	__u64 cr3_phys;        /* +0x18 */
+	__u64 generation;      /* +0x20 */
+	__u32 apic_id;         /* +0x28 */
+	__u32 entered_flag;    /* +0x2C */
+	__u32 mode;            /* +0x30 */
+	__u32 perf_msr_addr;   /* +0x34: 0=skip; 0x774=Intel HWP_REQ; 0xC00102B3=AMD CPPC_REQ */
+	__u64 perf_msr_val;    /* +0x38: core-local autonomous value for WRMSR (total 0x40) */
 } __packed;
 
 struct sk_hw_mem_region {
@@ -64,6 +65,9 @@ struct sk_hw_cpu_state {
 	u32 linux_cpu;
 	u32 apic_id;
 	u64 saved_apic_base_msr;
+	u32 perf_msr_addr;
+	u64 saved_perf_msr_val;
+	u64 guest_perf_msr_val;
 	bool stepped_down_x2apic;
 	bool offlined;
 	bool quarantined;

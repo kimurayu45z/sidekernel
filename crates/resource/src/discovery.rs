@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use sidekernel_core::parse_linux_cpulist;
 use sidekernel_core::{
     CpuTopology, DetectedOs, GpuDevice, HardwareInventory, NetworkControllerDevice,
     NetworkControllerKind, ResourceAllocation, StorageDevice, StorageTransport,
@@ -36,8 +37,20 @@ pub fn recommend_allocation(
     detected_os: &DetectedOs,
 ) -> ResourceAllocation {
     // Always keep at least half the CPUs (and at least 2 threads including CPU 0) for Linux.
+    // On hybrid P+E CPUs, keep the recommendation strictly inside homogeneous non-BSP P-cores
+    // while reserving at least 2 P-cores (plus all E-cores) for Host Linux whenever possible.
     let half_cpus: u32 = inventory.cpu.logical_cpus / 2;
-    let cpu_count: u32 = half_cpus.clamp(2, inventory.cpu.logical_cpus.saturating_sub(2).max(2));
+    let max_safe_cpus: u32 = inventory.cpu.logical_cpus.saturating_sub(2).max(2);
+    let cpu_count: u32 = if inventory.cpu.performance_logical_cpus > 0
+        && inventory.cpu.efficiency_logical_cpus > 0
+    {
+        let p_cpus: u32 = inventory.cpu.performance_logical_cpus;
+        let host_p_reserve: u32 = if p_cpus >= 8 { 4 } else { 2 };
+        let max_guest_p: u32 = p_cpus.saturating_sub(host_p_reserve).max(2);
+        half_cpus.min(max_guest_p).clamp(2, max_safe_cpus)
+    } else {
+        half_cpus.clamp(2, max_safe_cpus)
+    };
 
     // Keep at least 8 GiB for host Linux when possible; allocate half of host RAM (min 4 GiB).
     let target_mem: u64 = inventory.total_memory_mib / 2;
@@ -125,6 +138,17 @@ fn discover_cpu_topology() -> CpuTopology {
     };
 
     let iommu_enabled: bool = check_iommu_groups_present();
+    let performance_logical_cpus: u32 = fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .map(|s: String| parse_linux_cpulist(&s).len() as u32)
+        .unwrap_or(0);
+    let efficiency_logical_cpus: u32 = fs::read_to_string("/sys/devices/cpu_atom/cpus")
+        .map(|s: String| parse_linux_cpulist(&s).len() as u32)
+        .unwrap_or(0);
+    let scaling_driver: Option<String> =
+        fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
+            .ok()
+            .map(|s: String| s.trim().to_string())
+            .filter(|s: &String| !s.is_empty());
 
     CpuTopology {
         model_name,
@@ -132,6 +156,9 @@ fn discover_cpu_topology() -> CpuTopology {
         physical_cores: final_physical,
         hardware_virt_supported,
         iommu_enabled,
+        performance_logical_cpus,
+        efficiency_logical_cpus,
+        scaling_driver,
     }
 }
 
@@ -919,6 +946,9 @@ mod tests {
                 physical_cores: 12,
                 hardware_virt_supported: true,
                 iommu_enabled: true,
+                performance_logical_cpus: 16,
+                efficiency_logical_cpus: 4,
+                scaling_driver: Some(String::from("intel_pstate")),
             },
             total_memory_mib: 32_768,
             available_memory_mib: 24_000,
@@ -1021,5 +1051,41 @@ wlp6s0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
 0x0000000088000000 0x000000008807ffff 0x0000000000046200
 ";
         assert_eq!(parse_pci_option_rom_bar_size(res), 512 * 1024);
+    }
+
+    #[test]
+    fn parses_linux_cpulist_and_caps_hybrid_recommendation_inside_p_cores() {
+        use std::collections::BTreeSet;
+        let alder_p: BTreeSet<u32> = parse_linux_cpulist("0-15\n");
+        assert_eq!(alder_p.len(), 16);
+        assert!(alder_p.contains(&0) && alder_p.contains(&15) && !alder_p.contains(&16));
+
+        // Arrow Lake interleaved P-core ranges + malformed tokens safely skipped.
+        let arrow_p: BTreeSet<u32> = parse_linux_cpulist("0-1, 6-7, 12-15, 20-18, 99999, bogus");
+        let expected: BTreeSet<u32> = [0, 1, 6, 7, 12, 13, 14, 15].into_iter().collect();
+        assert_eq!(arrow_p, expected);
+
+        // Hybrid 4P+8E laptop (8 P-threads, 8 E-threads, 16 logical): cap inside non-BSP P-cores (4)
+        // instead of blindly recommending 8 threads which would mix P+E cores.
+        let laptop: HardwareInventory = HardwareInventory {
+            cpu: CpuTopology {
+                model_name: String::from("Intel(R) Core(TM) Ultra 7 155H"),
+                logical_cpus: 16,
+                physical_cores: 12,
+                hardware_virt_supported: true,
+                iommu_enabled: true,
+                performance_logical_cpus: 8,
+                efficiency_logical_cpus: 8,
+                scaling_driver: Some(String::from("intel_pstate")),
+            },
+            total_memory_mib: 32_768,
+            available_memory_mib: 24_000,
+            gpus: Vec::new(),
+            storage_devices: Vec::new(),
+            usb_controllers: Vec::new(),
+            network_controllers: Vec::new(),
+        };
+        let rec: ResourceAllocation = recommend_allocation(&laptop, &DetectedOs::Windows);
+        assert_eq!(rec.cpu_count, 4);
     }
 }

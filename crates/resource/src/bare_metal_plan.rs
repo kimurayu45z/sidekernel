@@ -98,6 +98,9 @@ pub struct CmdlineAudit {
 pub struct BareMetalPreflightReport {
     pub cpu_model: String,
     pub logical_cpus: u32,
+    pub performance_logical_cpus: u32,
+    pub efficiency_logical_cpus: u32,
+    pub scaling_driver: Option<String>,
     pub total_memory_mib: u64,
     pub iommu_enabled: bool,
     pub cmdline_audit: CmdlineAudit,
@@ -700,6 +703,9 @@ pub fn build_preflight_report_with_options(
     BareMetalPreflightReport {
         cpu_model: inventory.cpu.model_name.clone(),
         logical_cpus: inventory.cpu.logical_cpus,
+        performance_logical_cpus: inventory.cpu.performance_logical_cpus,
+        efficiency_logical_cpus: inventory.cpu.efficiency_logical_cpus,
+        scaling_driver: inventory.cpu.scaling_driver.clone(),
         total_memory_mib: inventory.total_memory_mib,
         iommu_enabled: inventory.cpu.iommu_enabled,
         cmdline_audit,
@@ -967,6 +973,9 @@ mod tests {
                 logical_cpus: 20,
                 hardware_virt_supported: true,
                 iommu_enabled: true,
+                performance_logical_cpus: 16,
+                efficiency_logical_cpus: 4,
+                scaling_driver: Some(String::from("intel_pstate")),
             },
             total_memory_mib: 32_768,
             available_memory_mib: 26_000,
@@ -1028,6 +1037,9 @@ mod tests {
             true,
         );
 
+        assert_eq!(report.performance_logical_cpus, 16);
+        assert_eq!(report.efficiency_logical_cpus, 4);
+        assert_eq!(report.scaling_driver.as_deref(), Some("intel_pstate"));
         assert!(report.cmdline_audit.has_iommu_on);
         assert!(report.cmdline_audit.has_intremap_off);
         assert!(report.cmdline_audit.has_iomem_relaxed);

@@ -15,7 +15,7 @@ pub use bare_metal_plan::{
     plan_bare_metal_ram_pools, plan_bare_metal_ram_pools_with_desktop, read_elf64_entry_point,
     read_host_e820_memmap,
 };
-pub use discovery::{discover_host_hardware, recommend_allocation};
+pub use discovery::{discover_host_hardware, parse_linux_cpulist, recommend_allocation};
 pub use host_memory::{
     BareMetalLowMemoryPlan, CONSERVATIVE_EBDA_FLOOR, E820Entry, MIN_HOST_ZONE_DMA_BYTES,
     MIN_SAFE_SIPI_WINDOW_BASE, MIN_SIPI_WINDOW_BYTES, MIN_WINDOWS_HAL_LOW_RAM_BYTES,

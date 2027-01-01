@@ -100,6 +100,15 @@ sk_tramp_xapic_svr:
 	movl $LAPIC_SVR_PHYS, %edi
 	movl $0x000001FF, (%edi)
 
+	/* Stage 17: Unlock core-local Intel HWP (0x774) or AMD CPPC (0xC00102B3) if populated. */
+	movl (0x0800 + 0x34)(%ebx), %ecx
+	testl %ecx, %ecx
+	jz sk_tramp_guest_perf_done
+	movl (0x0800 + 0x38)(%ebx), %eax
+	movl (0x0800 + 0x3C)(%ebx), %edx
+	wrmsr
+sk_tramp_guest_perf_done:
+
 	/* Signal completion/entry to host (`params.entered_flag = 1`) */
 	movl $1, (0x0800 + 0x2C)(%ebx)
 
@@ -143,14 +152,21 @@ sk_tramp_lm64_jmp:
 	.word 0x0008
 
 sk_tramp_return_xapic:
-	/* Mode 3 (`SK_TRAMP_MODE_RETURN_XAPIC`): halt & acknowledge cleanly before add_cpu() */
+	/* Mode 3 (`SK_TRAMP_MODE_RETURN_XAPIC`): restore HWP/CPPC, halt & ack before add_cpu() */
 	movl $LAPIC_SVR_PHYS, %edi
 	movl $0x000001FF, (%edi)
+	movl (0x0800 + 0x34)(%ebx), %ecx
+	testl %ecx, %ecx
+	jz sk_tramp_ret_xapic_done
+	movl (0x0800 + 0x38)(%ebx), %eax
+	movl (0x0800 + 0x3C)(%ebx), %edx
+	wrmsr
+sk_tramp_ret_xapic_done:
 	movl $1, (0x0800 + 0x2C)(%ebx)
 	jmp sk_tramp_park32
 
 sk_tramp_restore_x2apic:
-	/* Mode 2 (`SK_TRAMP_MODE_RETURN_X2APIC`): restore x2APIC EN|EXTD before Linux add_cpu() */
+	/* Mode 2 (`SK_TRAMP_MODE_RETURN_X2APIC`): restore x2APIC + HWP/CPPC before add_cpu() */
 	movl $MSR_IA32_APICBASE, %ecx
 	rdmsr
 	orl  $(APIC_EN_BIT | APIC_EXTD_BIT), %eax
@@ -159,6 +175,13 @@ sk_tramp_restore_x2apic:
 	movl $0x000001FF, %eax
 	xorl %edx, %edx
 	wrmsr
+	movl (0x0800 + 0x34)(%ebx), %ecx
+	testl %ecx, %ecx
+	jz sk_tramp_ret_x2apic_done
+	movl (0x0800 + 0x38)(%ebx), %eax
+	movl (0x0800 + 0x3C)(%ebx), %edx
+	wrmsr
+sk_tramp_ret_x2apic_done:
 	movl $1, (0x0800 + 0x2C)(%ebx)
 
 sk_tramp_park32:

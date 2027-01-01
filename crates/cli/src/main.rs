@@ -127,10 +127,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Hardware => {
             let inv: HardwareInventory = discover_host_hardware();
             println!("CPU: {}", inv.cpu.model_name);
+            let hybrid_tag: String =
+                if inv.cpu.performance_logical_cpus > 0 && inv.cpu.efficiency_logical_cpus > 0 {
+                    format!(
+                        " (Hybrid: {} P-threads / {} E-threads)",
+                        inv.cpu.performance_logical_cpus, inv.cpu.efficiency_logical_cpus
+                    )
+                } else {
+                    String::new()
+                };
             println!(
-                "  Cores/Threads: {} / {} | VT-x/AMD-V: {} | IOMMU: {}",
+                "  Cores/Threads: {} / {}{} | Scaling: {} | VT-x/AMD-V: {} | IOMMU: {}",
                 inv.cpu.physical_cores,
                 inv.cpu.logical_cpus,
+                hybrid_tag,
+                inv.cpu.scaling_driver.as_deref().unwrap_or("unknown"),
                 inv.cpu.hardware_virt_supported,
                 inv.cpu.iommu_enabled
             );
@@ -380,10 +391,27 @@ fn check_tag(ok: bool) -> &'static str {
 fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
     println!("SideKernel Read-Only Bare-Metal Preflight Plan");
     println!("==============================================");
+    let cpu_hybrid_note: String = if r.performance_logical_cpus > 0 && r.efficiency_logical_cpus > 0
+    {
+        format!(
+            ", hybrid {} P-threads / {} E-threads — guest gets homogeneous P-cores first",
+            r.performance_logical_cpus, r.efficiency_logical_cpus
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "Host CPU: {} ({} logical CPUs)",
-        r.cpu_model, r.logical_cpus
+        "Host CPU: {} ({} logical CPUs{})",
+        r.cpu_model, r.logical_cpus, cpu_hybrid_note
     );
+    if let Some(ref drv) = r.scaling_driver {
+        let pstate_note: &str = if drv.contains("intel_pstate") || drv.contains("amd-pstate") {
+            " (sidekernel.ko unlocks per-core HWP/CPPC autonomous Turbo after cpu_down)"
+        } else {
+            ""
+        };
+        println!("CPU Freq: {drv}{pstate_note}");
+    }
     println!(
         "Host RAM: {} MiB ({} GiB)",
         r.total_memory_mib,

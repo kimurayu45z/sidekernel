@@ -10,6 +10,12 @@ This guide defines the staged, lowest-risk bring-up sequence for testing SideKer
 - **Isolated PCIe NIC** (Ethernet or Wi-Fi not owning Host Linux's active default route).
 - **VT-d / AMD-Vi enabled** in motherboard UEFI Setup.
 
+## CPU Power, Frequency Scaling & Hybrid Core Coexistence
+
+- **Per-core autonomous Turbo across `cpu_down`**: On Linux `intel_pstate` and `amd-pstate-epp`, CPU hot-unplug clamps both `MIN_PERF` and `MAX_PERF` to the lowest P-state (e.g., 800 MHz), and hardware `INIT#` preserves HWP/CPPC MSRs. `sidekernel.ko` probes core-local HWP (`MSR_IA32_HWP_REQUEST = 0x774`) or AMD Zen CPPC (`MSR_AMD_CPPC_REQ = 0xC00102B3`) before unplug, restores full autonomous `[lowest..highest]` boost with `Package_Control = 0` inside the SIPI trampoline on guest launch, and restores Linux's exact saved MSR before `add_cpu()` on stop.
+- **No shared package/C-state contention**: Synthetic ACPI `FADT` sets `HW_REDUCED_ACPI`, `P_LVL2_LAT = 101`, and `P_LVL3_LAT = 1001` (ACPI 6.4 §5.2.9), while DSDT `ACPI0007` omits `_CST`/`_CPC`/`_PSS` so Windows never races Host Linux on package-wide P-state registers or legacy I/O C-state ports.
+- **Hybrid P-Core preference**: On Intel hybrid CPUs (Alder Lake / Raptor Lake / Arrow Lake), `sidekerneld` reads `/sys/devices/cpu_core/cpus` and allocates whole homogeneous P-cores to the second OS first, leaving Host Linux with CPU 0 + E-cores.
+
 ## Stage A — Read-Only Preflight & Bootloader Setup
 
 1. Run the strictly read-only preflight planner (mutates nothing):

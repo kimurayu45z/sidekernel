@@ -216,7 +216,9 @@ mod tests {
         PCI_OSC_UUID_BYTES, PCIE_NATIVE_CONTROL_MASK, encode_eisa_id, encode_pci_osc_method,
         encode_pci_root_crs_bytes, encode_pkg_length, encode_skfb_device, encode_tad_device_v2,
     };
-    use crate::fadt::{FADT_FLAGS_HW_REDUCED, FADT_LEN};
+    use crate::fadt::{
+        FADT_FLAGS_HW_REDUCED, FADT_LEN, FADT_P_LVL2_LAT_UNSUPPORTED, FADT_P_LVL3_LAT_UNSUPPORTED,
+    };
 
     fn sample_plan(with_tpm: bool) -> PartitionPlan {
         let ram_high: PhysicalRange =
@@ -371,6 +373,14 @@ mod tests {
         assert_eq!(fadt.bytes.len(), FADT_LEN);
         assert_eq!(fadt.bytes[8], 6);
         assert_eq!(fadt.bytes[131], 4);
+        assert_eq!(
+            u16::from_le_bytes([fadt.bytes[96], fadt.bytes[97]]),
+            FADT_P_LVL2_LAT_UNSUPPORTED
+        );
+        assert_eq!(
+            u16::from_le_bytes([fadt.bytes[98], fadt.bytes[99]]),
+            FADT_P_LVL3_LAT_UNSUPPORTED
+        );
         assert_eq!(
             u16::from_le_bytes([fadt.bytes[109], fadt.bytes[110]]),
             0x0034

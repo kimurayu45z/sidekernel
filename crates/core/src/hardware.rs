@@ -1,6 +1,38 @@
 //! Host hardware inventory domain types (backend-agnostic, read-only representation).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
+
+/// Parses a Linux sysfs CPU list (e.g. `"0-15"`, `"0-1,6-7,12-15"`, `"16"`) into a sorted set
+/// of logical CPU IDs, rejecting inverted ranges (`a > b`) and IDs above `4096`.
+pub fn parse_linux_cpulist(raw: &str) -> BTreeSet<u32> {
+    const MAX_LOGICAL_CPU_ID: u32 = 4096;
+    let mut out: BTreeSet<u32> = BTreeSet::<u32>::new();
+    for token in raw.trim().split(',') {
+        let item: &str = token.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = item.split_once('-') {
+            let (Ok(start), Ok(end)): (Result<u32, _>, Result<u32, _>) =
+                (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
+            else {
+                continue;
+            };
+            if start <= end && end <= MAX_LOGICAL_CPU_ID {
+                for cpu_id in start..=end {
+                    out.insert(cpu_id);
+                }
+            }
+        } else if let Ok(cpu_id) = item.parse::<u32>()
+            && cpu_id <= MAX_LOGICAL_CPU_ID
+        {
+            out.insert(cpu_id);
+        }
+    }
+    out
+}
 
 /// Summary of host CPU topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +47,15 @@ pub struct CpuTopology {
     pub hardware_virt_supported: bool,
     /// Whether an IOMMU (VT-d / AMD-Vi) is active with populated groups.
     pub iommu_enabled: bool,
+    /// Logical CPUs on Performance cores (`/sys/devices/cpu_core/cpus`), `0` on homogeneous CPUs.
+    #[serde(default)]
+    pub performance_logical_cpus: u32,
+    /// Logical CPUs on Efficiency cores (`/sys/devices/cpu_atom/cpus`), `0` on homogeneous CPUs.
+    #[serde(default)]
+    pub efficiency_logical_cpus: u32,
+    /// Active Linux cpufreq scaling driver (e.g. `"intel_pstate"`, `"amd-pstate-epp"`), if any.
+    #[serde(default)]
+    pub scaling_driver: Option<String>,
 }
 
 /// Physical PCI GPU detected on the host.
