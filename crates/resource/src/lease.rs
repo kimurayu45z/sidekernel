@@ -180,6 +180,7 @@ mod tests {
             cpu_count: 4,
             memory_mib: 8_192,
             gpu_pci_address: Some(String::from("0000:01:00.0")),
+            extra_pci_addresses: Vec::new(),
             secure_boot: true,
             tpm2_enabled: true,
         };
@@ -189,6 +190,7 @@ mod tests {
             cpu_count: 4,
             memory_mib: 8_192,
             gpu_pci_address: Some(String::from("0000:02:00.0")),
+            extra_pci_addresses: Vec::new(),
             secure_boot: true,
             tpm2_enabled: true,
         };

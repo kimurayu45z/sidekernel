@@ -1581,14 +1581,20 @@ fn pull_clock_mailbox_acquire<M: SharedMemoryTransport>(
     Ok(())
 }
 
-/// Acquire-first read of the guest-owned `"SKRS"` v1 fields (`+0..28`): observes `PublishedId`
-/// (`+24..28`) BEFORE reading `Magic`/`Epoch`/`ReasonCode`/`RequestId`, without touching host-owned
-/// `HostState` (`+28..32`).
+/// Acquire-first read of the guest-owned `"SKRS"` v1 fields (`+0..28`) AND the ACPI 6.4
+/// `SystemMemory` `FADT.RESET_REG` (`+0x40`) / `FADT.SLEEP_CONTROL_REG` (`+0x44`) doorbells
+/// (`R41-P0-04`), without touching host-owned `HostState` (`+28..32`).
 fn pull_skrs_mailbox_acquire<M: SharedMemoryTransport>(
     shared_mem: &M,
     rst_phys: u64,
     dst: &mut [u8],
 ) -> Result<(), CoreError> {
+    if dst.len() >= 0x48 {
+        let fadt_reset_word: u32 = shared_mem.read_u32_acquire(rst_phys + 0x40)?;
+        let fadt_sleep_word: u32 = shared_mem.read_u32_acquire(rst_phys + 0x44)?;
+        dst[0x40..0x44].copy_from_slice(&fadt_reset_word.to_le_bytes());
+        dst[0x44..0x48].copy_from_slice(&fadt_sleep_word.to_le_bytes());
+    }
     let pub_id: u32 = shared_mem.read_u32_acquire(rst_phys + 24)?;
     if pub_id == 0 {
         dst[24..28].copy_from_slice(&0u32.to_le_bytes());

@@ -57,15 +57,17 @@ This guide defines the staged, lowest-risk bring-up sequence for testing SideKer
 
 ## Stage E — Physical TPM 2.0 CRB Bring-Up Audit
 
-1. Enable `tpm2_enabled = true` on the profile (verify Host Linux does not actively depend on `/dev/tpm0` for LUKS/systemd-cryptenroll unlock while running).
-2. Confirm `HostDriverUnbindGuard` cleanly detaches `tpm_crb`, Windows Device Manager shows **Trusted Platform Module 2.0** healthy, and `tpm.msc` reports `The TPM is ready for use`.
-3. Note: Because host BIOS already executed `TPM2_Startup` at cold power-on, verify PCR/attestation behavior under your target Windows 11 apps and kernel-level anti-cheat clients directly on hardware.
+1. Check `sidekernelctl bare-metal-plan`: verify the host ACPI `TPM2` table reports `StartMethod=7, ControlArea=0xFED40040` (pure MMIO PTP CRB). Boards using ACPI-Start fTPM (`StartMethod=2/8`) or non-`0xFED40040` NVS control areas are skipped safely rather than hanging `Tcg2Dxe`.
+2. Enable `tpm2_enabled = true` on the profile (verify Host Linux does not actively rely on runtime `/dev/tpm0` PCR7 unsealing while running).
+3. Confirm `HostDriverUnbindGuard` cleanly detaches `/sys/class/tpm/tpm*` (`tpm_crb_acpi` / `tpm_crb`), Windows Device Manager shows **Trusted Platform Module 2.0** healthy, and `tpm.msc` reports `The TPM is ready for use`.
+4. **Single-TPM SRTM PCR[0..7] note**: Because the host motherboard BIOS already executed `TPM2_Startup(TPM_SU_CLEAR)` and extended hardware PCR[0..7] at cold boot (and SRTM PCRs 0–7 cannot be reset without a platform reset), `SideKernelPayload`'s `Tcg2Dxe` appends guest measurements on top of Host Linux's PCR[0..7]. Windows 11 TPM 2.0 hardware/EK checks and kernel-level anti-cheat TPM requirements work cleanly, whereas BitLocker PCR7 WBCL log-replay auto-unlock will note the shared PCR7 base.
+5. **Windows 11 VBS / HVCI (`hvix64.exe`) note**: Leased P-cores enter Windows with real `CPUID.VMX=1`, `CPUID.HYPERVISOR=0`, and `CR4.VMXE=0` (even when Arch Linux auto-loads `kvm_intel` with `enable_virt_at_load=Y`), plus ACPI `WSMT` (`ProtectionFlags=0x07`). If VBS/HVCI is active and you force-stop without clean OS shutdown, Intel hardware blocks `INIT#` while in VMX root mode and `sidekernel.ko` safely transitions the slot to `QUARANTINED` (IOMMU DMA fenced) until host reboot.
 
 ## Stage F — Windows 11 Installation & Daily Direct Mode Use
 
-1. Attach the dedicated unmounted NVMe SSD and boot your Windows 11 installation media (or existing Windows 11 NVMe installation).
+1. Attach the dedicated unmounted NVMe SSD and boot your Windows 11 installation media (flashed to a physical USB drive on your leased xHCI controller, or an existing Windows 11 NVMe installation — bare-metal `NativeBackend` has no virtual CD-ROM for `.iso` files).
 2. Install official GPU, chipset, and network drivers inside Windows 11.
-3. To close Windows 11 cleanly: select **Start -> Shut down** inside Windows (`SKRS` mailbox triggers ordered DMA fence -> FLR -> CPU re-online -> atomic 256 KiB NVRAM persist), or use the SideKernel GNOME header power menu / `sidekernelctl stop`.
+3. To close or restart Windows 11 cleanly: select **Start -> Shut down** or **Restart** inside Windows (both UEFI `RT->ResetSystem` `SKRS` and zero-port-I/O ACPI `SystemMemory` `FADT.RESET_REG` / `SLEEP_CONTROL_REG` / `\_S5_` route directly to `sidekerneld` with zero `0xCF9` whole-machine resets), or use the SideKernel GNOME header power menu / `sidekernelctl stop`.
 
 ## Emergency Recovery / Rollback
 

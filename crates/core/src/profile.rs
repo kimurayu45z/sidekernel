@@ -136,6 +136,10 @@ pub struct ResourceAllocation {
     pub memory_mib: u64,
     /// Optional PCI address of a dedicated physical GPU.
     pub gpu_pci_address: Option<String>,
+    /// Optional additional dedicated PCIe endpoint BDFs (e.g. isolated USB xHCI controller, NIC)
+    /// leased exclusively to the second OS (`R41-P1-04`).
+    #[serde(default)]
+    pub extra_pci_addresses: Vec<String>,
     /// Enable UEFI Secure Boot verification in the isolated EDK II payload.
     pub secure_boot: bool,
     /// Enable dedicated physical TPM 2.0 ownership.

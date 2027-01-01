@@ -22,6 +22,16 @@ pub const RESET_ABI_VERSION: u16 = 1;
 pub const RESET_MAILBOX_SIZE: usize = 32;
 /// Dedicated 4 KiB physical page size for the reset mailbox.
 pub const RESET_PAGE_SIZE: usize = 4096;
+/// Byte offset in the `SKRS` page for the 8-bit `SystemMemory` `FADT.RESET_REG` doorbell (`R41-P0-04`).
+pub const FADT_RESET_DOORBELL_OFFSET: usize = 0x40;
+/// Doorbell value written by Windows/Linux ACPI `RESET_REG` to request partition cold reboot.
+pub const FADT_RESET_DOORBELL_VALUE: u8 = 0x01;
+/// Byte offset in the `SKRS` page for the 8-bit `SystemMemory` `FADT.SLEEP_CONTROL_REG` (`R41-P0-04`).
+pub const FADT_SLEEP_CONTROL_OFFSET: usize = 0x44;
+/// ACPI 6.4 §7.4.2.5 `SLEEP_CONTROL_REG` bit 5 (`SLP_EN = 0x20`).
+pub const FADT_SLEEP_CONTROL_SLP_EN_BIT: u8 = 1 << 5;
+/// Byte offset in the `SKRS` page for `FADT.SLEEP_STATUS_REG`.
+pub const FADT_SLEEP_STATUS_OFFSET: usize = 0x48;
 
 /// Guest reset/shutdown reason matching `SIDEKERNEL_RESET_REASON_*` in `SideKernelResetAbi.h`.
 #[repr(u32)]
@@ -192,30 +202,51 @@ impl ResetMailboxWatcher {
         let request_id: u32 = u32::from_le_bytes([page[20], page[21], page[22], page[23]]);
         let published_id: u32 = u32::from_le_bytes([page[24], page[25], page[26], page[27]]);
 
-        if request_id == 0 && published_id == 0 {
-            return Ok(None);
-        }
-        // Torn/in-flight write: wait until guest finishes publishing PublishedId == RequestId.
-        if request_id == 0 || published_id != request_id {
-            return Ok(None);
-        }
-        if request_id <= self.last_observed_request_id {
-            return Ok(None);
-        }
-        let reason: ResetReason = match ResetReason::from_u32(reason_raw) {
-            Some(r) if r != ResetReason::None => r,
-            _ => return Err(ResetMailboxError::InvalidReason(reason_raw)),
-        };
+        if request_id > 0
+            && published_id == request_id
+            && request_id > self.last_observed_request_id
+        {
+            let reason: ResetReason = match ResetReason::from_u32(reason_raw) {
+                Some(r) if r != ResetReason::None => r,
+                _ => return Err(ResetMailboxError::InvalidReason(reason_raw)),
+            };
 
-        self.last_observed_request_id = request_id;
-        self.host_state = ResetHostState::Observed;
-        page[28..32].copy_from_slice(&(ResetHostState::Observed as u32).to_le_bytes());
+            self.last_observed_request_id = request_id;
+            self.host_state = ResetHostState::Observed;
+            page[28..32].copy_from_slice(&(ResetHostState::Observed as u32).to_le_bytes());
 
-        Ok(Some(ObservedResetRequest {
-            epoch,
-            reason,
-            request_id,
-        }))
+            return Ok(Some(ObservedResetRequest {
+                epoch,
+                reason,
+                request_id,
+            }));
+        }
+
+        // R41-P0-04: Also observe zero-port-I/O ACPI 6.4 `SystemMemory` `FADT.RESET_REG` (+0x40)
+        // and `FADT.SLEEP_CONTROL_REG` (+0x44, bit 5 `SLP_EN`) doorbells when idle.
+        if self.host_state == ResetHostState::Idle && page.len() >= FADT_SLEEP_STATUS_OFFSET + 4 {
+            let acpi_reason: Option<ResetReason> =
+                if page[FADT_RESET_DOORBELL_OFFSET] == FADT_RESET_DOORBELL_VALUE {
+                    Some(ResetReason::Cold)
+                } else if (page[FADT_SLEEP_CONTROL_OFFSET] & FADT_SLEEP_CONTROL_SLP_EN_BIT) != 0 {
+                    Some(ResetReason::Shutdown)
+                } else {
+                    None
+                };
+            if let Some(reason) = acpi_reason {
+                let synth_id: u32 = self.last_observed_request_id.saturating_add(1);
+                self.last_observed_request_id = synth_id;
+                self.host_state = ResetHostState::Observed;
+                page[28..32].copy_from_slice(&(ResetHostState::Observed as u32).to_le_bytes());
+                return Ok(Some(ObservedResetRequest {
+                    epoch,
+                    reason,
+                    request_id: synth_id,
+                }));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Stamps `HostState = Reclaimed (3)` ONLY after host DMA fencing and CPU teardown have completed.
@@ -747,5 +778,35 @@ mod tests {
             ]),
             ResetHostState::Reclaimed as u32
         );
+    }
+
+    #[test]
+    fn r41_p0_04_observes_acpi_system_memory_fadt_reset_and_s5_sleep_doorbells() {
+        let mut page: Vec<u8> = vec![0u8; RESET_PAGE_SIZE];
+        ResetMailboxWatcher::init_page(&mut page, 77).expect("init");
+        let mut w_reset: ResetMailboxWatcher = ResetMailboxWatcher::new(77).expect("w_reset");
+        assert!(w_reset.poll(&mut page).expect("idle poll").is_none());
+
+        // Guest OS writes FADT.RESET_REG = 0x01 at +0x40 -> triggers ResetReason::Cold!
+        page[FADT_RESET_DOORBELL_OFFSET] = FADT_RESET_DOORBELL_VALUE;
+        let obs_reset: ObservedResetRequest = w_reset
+            .poll(&mut page)
+            .expect("poll reset")
+            .expect("observed reset");
+        assert_eq!(obs_reset.reason, ResetReason::Cold);
+        assert_eq!(w_reset.host_state(), ResetHostState::Observed);
+        // Subsequent polls remain idempotent.
+        assert!(w_reset.poll(&mut page).expect("poll 2").is_none());
+
+        // Guest OS writes FADT.SLEEP_CONTROL_REG = (5 << 2) | SLP_EN (0x34) at +0x44 -> Shutdown!
+        ResetMailboxWatcher::init_page(&mut page, 78).expect("init 78");
+        let mut w_sleep: ResetMailboxWatcher = ResetMailboxWatcher::new(78).expect("w_sleep");
+        page[FADT_SLEEP_CONTROL_OFFSET] = (5u8 << 2) | FADT_SLEEP_CONTROL_SLP_EN_BIT;
+        let obs_sleep: ObservedResetRequest = w_sleep
+            .poll(&mut page)
+            .expect("poll sleep")
+            .expect("observed sleep");
+        assert_eq!(obs_sleep.reason, ResetReason::Shutdown);
+        assert_eq!(w_sleep.host_state(), ResetHostState::Observed);
     }
 }

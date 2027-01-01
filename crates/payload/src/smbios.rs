@@ -14,6 +14,8 @@
 //! with zero port I/O or MSR accesses.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 
 use sidekernel_partition::{MemoryKind, PartitionPlan, SMBIOS_TABLE_SIZE_BYTES};
 
@@ -63,8 +65,16 @@ pub struct SmbiosHardwareIdentity {
     pub cpu_manufacturer: String,
     pub cpu_version: String,
     pub cpu_max_mhz: u16,
+    /// Raw 8-byte DMTF Type 4 `Processor ID` (`{ CPUID(1).EAX, CPUID(1).EDX }`, `R41-P1-02`).
+    pub cpu_processor_id: [u8; 8],
+    /// DMTF Type 4 `Processor Family 2` code (e.g. `0x00CD` Intel Core i7, `0x006B` AMD Zen).
+    pub cpu_family2: u16,
     pub memory_manufacturer: String,
     pub memory_speed_mts: u16,
+    /// DMTF Type 17 `Memory Type` byte (e.g. `0x1A` DDR4, `0x22` DDR5, `R41-P1-02`).
+    pub memory_type: u8,
+    /// DMTF Type 17 `Part Number` string (forwarded from host populated DIMM when available).
+    pub memory_part_number: String,
 }
 
 impl Default for SmbiosHardwareIdentity {
@@ -101,9 +111,155 @@ impl SmbiosHardwareIdentity {
             cpu_manufacturer: String::from("GenuineIntel"),
             cpu_version: String::from("x86-64 Partition Processor"),
             cpu_max_mhz: 4900,
+            cpu_processor_id: [0x55, 0x06, 0x09, 0x00, 0xFF, 0xFB, 0xEB, 0xBF],
+            cpu_family2: 0x00C6, // DMTF DSP0134: Intel Core i7 (overridden by host DMI Type 4)
             memory_manufacturer: String::from("DDR5-SDRAM"),
             memory_speed_mts: 4800,
+            memory_type: 0x22,
+            memory_part_number: String::from("SK-DIMM-01"),
         }
+    }
+
+    /// Reads genuine host motherboard/BIOS/CPU/DIMM identity from `/sys/firmware/dmi/tables`
+    /// (preferred SMBIOS 3.0 binary tables), falling back to `/sys/class/dmi/id/*` and
+    /// `/proc/cpuinfo` when SMBIOS 2.x or unprivileged sysfs is encountered (`R41-P1-01`).
+    pub fn from_host_dmi_paths(dmi_tables_dir: &Path, dmi_id_dir: &Path, cpuinfo: &str) -> Self {
+        let ep_path = dmi_tables_dir.join("smbios_entry_point");
+        let dmi_path = dmi_tables_dir.join("DMI");
+        let mut id: Self = if let (Ok(ep), Ok(dmi)) = (fs::read(&ep_path), fs::read(&dmi_path)) {
+            Self::from_host_smbios3_tables(&ep, &dmi)
+                .unwrap_or_else(|_| Self::default_bare_metal_fallback())
+        } else {
+            Self::default_bare_metal_fallback()
+        };
+
+        // Supplement any missing strings from `/sys/class/dmi/id/*` (handles SMBIOS 2.x `_SM_`
+        // hosts or unprivileged preflight environments where binary `/sys/firmware/dmi/tables/DMI`
+        // is root-only).
+        let read_dmi_file = |name: &str| -> Option<String> {
+            fs::read_to_string(dmi_id_dir.join(name))
+                .ok()
+                .map(|s: String| sanitize_ascii(&s))
+                .filter(|s: &String| !s.is_empty())
+        };
+        let fill_if_default = |dst: &mut String, default_val: &str, cand: Option<String>| {
+            if *dst == default_val
+                && let Some(val) = cand
+            {
+                *dst = val;
+            }
+        };
+        let fallback: Self = Self::default_bare_metal_fallback();
+        fill_if_default(
+            &mut id.bios_vendor,
+            &fallback.bios_vendor,
+            read_dmi_file("bios_vendor"),
+        );
+        fill_if_default(
+            &mut id.bios_version,
+            &fallback.bios_version,
+            read_dmi_file("bios_version"),
+        );
+        fill_if_default(
+            &mut id.bios_release_date,
+            &fallback.bios_release_date,
+            read_dmi_file("bios_date"),
+        );
+        fill_if_default(
+            &mut id.sys_manufacturer,
+            &fallback.sys_manufacturer,
+            read_dmi_file("sys_vendor"),
+        );
+        fill_if_default(
+            &mut id.sys_product_name,
+            &fallback.sys_product_name,
+            read_dmi_file("product_name"),
+        );
+        fill_if_default(
+            &mut id.sys_version,
+            &fallback.sys_version,
+            read_dmi_file("product_version"),
+        );
+        fill_if_default(
+            &mut id.sys_serial_number,
+            &fallback.sys_serial_number,
+            read_dmi_file("product_serial"),
+        );
+        fill_if_default(
+            &mut id.sys_sku,
+            &fallback.sys_sku,
+            read_dmi_file("product_sku"),
+        );
+        fill_if_default(
+            &mut id.sys_family,
+            &fallback.sys_family,
+            read_dmi_file("product_family"),
+        );
+        fill_if_default(
+            &mut id.board_manufacturer,
+            &fallback.board_manufacturer,
+            read_dmi_file("board_vendor"),
+        );
+        fill_if_default(
+            &mut id.board_product,
+            &fallback.board_product,
+            read_dmi_file("board_name"),
+        );
+        fill_if_default(
+            &mut id.board_version,
+            &fallback.board_version,
+            read_dmi_file("board_version"),
+        );
+        fill_if_default(
+            &mut id.board_serial,
+            &fallback.board_serial,
+            read_dmi_file("board_serial"),
+        );
+        fill_if_default(
+            &mut id.chassis_manufacturer,
+            &fallback.chassis_manufacturer,
+            read_dmi_file("chassis_vendor"),
+        );
+        fill_if_default(
+            &mut id.chassis_version,
+            &fallback.chassis_version,
+            read_dmi_file("chassis_version"),
+        );
+        fill_if_default(
+            &mut id.chassis_serial,
+            &fallback.chassis_serial,
+            read_dmi_file("chassis_serial"),
+        );
+
+        if let Some(uuid_str) = read_dmi_file("product_uuid")
+            && id.sys_uuid == fallback.sys_uuid
+            && let Some(parsed_uuid) = parse_dmi_uuid_bytes(&uuid_str)
+        {
+            id.sys_uuid = parsed_uuid;
+        }
+
+        // Supplement CPU vendor/model from `/proc/cpuinfo` if host DMI Type 4 wasn't readable.
+        for line in cpuinfo.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let key: &str = k.trim();
+                let val: String = sanitize_ascii(v);
+                if key == "vendor_id"
+                    && !val.is_empty()
+                    && id.cpu_manufacturer == fallback.cpu_manufacturer
+                {
+                    id.cpu_manufacturer = val.clone();
+                    if val == "AuthenticAMD" && id.cpu_family2 == fallback.cpu_family2 {
+                        id.cpu_family2 = 0x006B; // AMD Zen family
+                    }
+                } else if key == "model name"
+                    && !val.is_empty()
+                    && id.cpu_version == fallback.cpu_version
+                {
+                    id.cpu_version = val;
+                }
+            }
+        }
+        id
     }
 
     /// Parses genuine host SMBIOS 3.0 bytes (e.g. `/sys/firmware/dmi/tables/smbios_entry_point`
@@ -186,6 +342,20 @@ impl SmbiosHardwareIdentity {
                 4 if rec.formatted.len() >= 22 => {
                     assign_sanitized(&mut id.cpu_manufacturer, rec.string_at(rec.formatted[7]));
                     assign_sanitized(&mut id.cpu_version, rec.string_at(rec.formatted[16]));
+                    let mut proc_id: [u8; 8] = [0u8; 8];
+                    proc_id.copy_from_slice(&rec.formatted[8..16]);
+                    if proc_id.iter().any(|b: &u8| *b != 0) {
+                        id.cpu_processor_id = proc_id;
+                    }
+                    let fam1: u8 = rec.formatted[6];
+                    if fam1 == 0xFE && rec.formatted.len() >= 42 {
+                        let fam2: u16 = u16::from_le_bytes([rec.formatted[40], rec.formatted[41]]);
+                        if fam2 != 0 {
+                            id.cpu_family2 = fam2;
+                        }
+                    } else if fam1 != 0 && fam1 != 0xFE {
+                        id.cpu_family2 = u16::from(fam1);
+                    }
                     let max_mhz: u16 = u16::from_le_bytes([rec.formatted[20], rec.formatted[21]]);
                     if max_mhz > 0 {
                         id.cpu_max_mhz = max_mhz;
@@ -196,6 +366,9 @@ impl SmbiosHardwareIdentity {
                     // overwrite populated DIMM manufacturer/speed strings.
                     let dimm_size: u16 = u16::from_le_bytes([rec.formatted[12], rec.formatted[13]]);
                     if dimm_size != 0 {
+                        if rec.formatted[18] != 0 {
+                            id.memory_type = rec.formatted[18];
+                        }
                         let speed: u16 = u16::from_le_bytes([rec.formatted[21], rec.formatted[22]]);
                         if speed > 0 {
                             id.memory_speed_mts = speed;
@@ -204,6 +377,12 @@ impl SmbiosHardwareIdentity {
                             &mut id.memory_manufacturer,
                             rec.string_at(rec.formatted[23]),
                         );
+                        if rec.formatted.len() >= 27 {
+                            assign_sanitized(
+                                &mut id.memory_part_number,
+                                rec.string_at(rec.formatted[26]),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -211,6 +390,28 @@ impl SmbiosHardwareIdentity {
         }
         Ok(id)
     }
+}
+
+fn parse_dmi_uuid_bytes(uuid_str: &str) -> Option<[u8; 16]> {
+    let hex_only: String = uuid_str
+        .chars()
+        .filter(|c: &char| c.is_ascii_hexdigit())
+        .collect();
+    if hex_only.len() != 32 {
+        return None;
+    }
+    let mut raw: [u8; 16] = [0u8; 16];
+    for (idx, slot) in raw.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex_only[idx * 2..idx * 2 + 2], 16).ok()?;
+    }
+    // SMBIOS 2.6+ stores time_low (4B), time_mid (2B), time_hi_and_version (2B) little-endian.
+    raw[0..4].reverse();
+    raw[4..6].reverse();
+    raw[6..8].reverse();
+    if raw.iter().all(|b: &u8| *b == 0 || *b == 0xFF) {
+        return None;
+    }
+    Some(raw)
 }
 
 fn sanitize_ascii(s: &str) -> String {
@@ -267,8 +468,18 @@ pub fn build_smbios3_region(
         .checked_add(SMBIOS3_TABLE_OFFSET_IN_REGION)
         .ok_or_else(|| PayloadError::HobError(String::from("SMBIOS 3.0 table address overflow")))?;
 
-    let cpu_count: u16 = u16::try_from(plan.cpus.len()).unwrap_or(u16::MAX).max(1);
-    let cpu_count_u8: u8 = u8::try_from(cpu_count).unwrap_or(0xFF);
+    let thread_count: u16 = u16::try_from(plan.cpus.len()).unwrap_or(u16::MAX).max(1);
+    let thread_count_u8: u8 = u8::try_from(thread_count).unwrap_or(0xFF);
+    let distinct_cores: BTreeSet<(u32, u32)> = plan
+        .cpus
+        .iter()
+        .map(|c| (c.package_id, c.core_id))
+        .collect();
+    let core_count: u16 = u16::try_from(distinct_cores.len())
+        .unwrap_or(thread_count)
+        .max(1)
+        .min(thread_count);
+    let core_count_u8: u8 = u8::try_from(core_count).unwrap_or(0xFF);
     let usable_ram_bytes: u64 = plan
         .ram
         .iter()
@@ -395,6 +606,7 @@ pub fn build_smbios3_region(
     t4[5] = 0x03; // Processor Type: Central Processor
     t4[6] = 0xFE; // Processor Family: Use Family2
     t4[7] = 2; // Processor Manufacturer
+    t4[8..16].copy_from_slice(&identity.cpu_processor_id); // Processor ID ({CPUID(1).EAX, EDX})
     t4[16] = 3; // Processor Version
     t4[17] = 0x8C; // Voltage (1.2V)
     t4[18..20].copy_from_slice(&100u16.to_le_bytes()); // External Clock (100 MHz)
@@ -405,16 +617,21 @@ pub fn build_smbios3_region(
     t4[26..28].copy_from_slice(&0xFFFFu16.to_le_bytes()); // L1 Cache Handle: Not Provided
     t4[28..30].copy_from_slice(&0xFFFFu16.to_le_bytes()); // L2 Cache Handle: Not Provided
     t4[30..32].copy_from_slice(&0xFFFFu16.to_le_bytes()); // L3 Cache Handle: Not Provided
-    t4[35] = cpu_count_u8; // Core Count
-    t4[36] = cpu_count_u8; // Core Enabled
-    t4[37] = cpu_count_u8; // Thread Count
-    // Processor Characteristics: 64-bit Capable (bit 2) | Multi-Core (bit 3) | Execute Protection (bit 5) | Enhanced Virt (bit 6)
-    let cpu_chars: u16 = (1u16 << 2) | (1u16 << 3) | (1u16 << 5) | (1u16 << 6);
+    t4[35] = core_count_u8; // Core Count (distinct physical cores)
+    t4[36] = core_count_u8; // Core Enabled
+    t4[37] = thread_count_u8; // Thread Count (logical SMT threads)
+    // Processor Characteristics: 64-bit Capable (bit 2) | Multi-Core (bit 3) | Hardware Thread (bit 4 if SMT) | Execute Protection (bit 5) | Enhanced Virt (bit 6)
+    let smt_bit: u16 = if thread_count > core_count {
+        1u16 << 4
+    } else {
+        0u16
+    };
+    let cpu_chars: u16 = (1u16 << 2) | (1u16 << 3) | smt_bit | (1u16 << 5) | (1u16 << 6);
     t4[38..40].copy_from_slice(&cpu_chars.to_le_bytes());
-    t4[40..42].copy_from_slice(&0x00CDu16.to_le_bytes()); // Processor Family 2: Core i7 / modern x86-64
-    t4[42..44].copy_from_slice(&cpu_count.to_le_bytes()); // Core Count 2
-    t4[44..46].copy_from_slice(&cpu_count.to_le_bytes()); // Core Enabled 2
-    t4[46..48].copy_from_slice(&cpu_count.to_le_bytes()); // Thread Count 2
+    t4[40..42].copy_from_slice(&identity.cpu_family2.to_le_bytes()); // Processor Family 2
+    t4[42..44].copy_from_slice(&core_count.to_le_bytes()); // Core Count 2
+    t4[44..46].copy_from_slice(&core_count.to_le_bytes()); // Core Enabled 2
+    t4[46..48].copy_from_slice(&thread_count.to_le_bytes()); // Thread Count 2
     push_structure(
         &mut table,
         &t4,
@@ -454,15 +671,21 @@ pub fn build_smbios3_region(
     t17[15] = 0x00; // Device Set
     t17[16] = 1; // Device Locator
     t17[17] = 2; // Bank Locator
-    t17[18] = 0x22; // Memory Type: DDR5
+    t17[18] = identity.memory_type; // Memory Type (e.g. DDR4=0x1A, DDR5=0x22)
     t17[19..21].copy_from_slice(&0x0080u16.to_le_bytes()); // Type Detail: Synchronous
     t17[21..23].copy_from_slice(&identity.memory_speed_mts.to_le_bytes()); // Speed (MT/s)
     t17[23] = 3; // Manufacturer
+    t17[26] = 4; // Part Number
     t17[32..34].copy_from_slice(&identity.memory_speed_mts.to_le_bytes()); // Configured Memory Speed
     push_structure(
         &mut table,
         &t17,
-        &["DIMM_A1", "BANK 0", &identity.memory_manufacturer],
+        &[
+            "DIMM_A1",
+            "BANK 0",
+            &identity.memory_manufacturer,
+            &identity.memory_part_number,
+        ],
     );
 
     // 8. Type 19: Memory Array Mapped Address (31 bytes formatted)
@@ -819,5 +1042,65 @@ mod tests {
         assert_eq!(parsed.sys_product_name, "ROG STRIX Z690-F GAMING WIFI");
         assert_eq!(parsed.board_product, "PRIME Z690-A");
         assert_eq!(parsed.cpu_version, "12th Gen Intel(R) Core(TM) i7-12700F");
+        assert_eq!(parsed.cpu_processor_id, custom.cpu_processor_id);
+        assert_eq!(parsed.cpu_family2, custom.cpu_family2);
+        assert_eq!(parsed.memory_type, custom.memory_type);
+        assert_eq!(parsed.memory_part_number, custom.memory_part_number);
+    }
+
+    #[test]
+    fn r41_p1_02_smbios_type4_distinguishes_smt_cores_from_threads_and_reads_sys_class_dmi_id() {
+        // 1 physical core with 2 SMT threads (same package_id=0, core_id=1) -> Core Count=1, Thread Count=2!
+        let mut plan: PartitionPlan = sample_plan();
+        plan.cpus[1].core_id = 1;
+        let custom: SmbiosHardwareIdentity = SmbiosHardwareIdentity {
+            cpu_processor_id: [0x72, 0x06, 0x09, 0x00, 0xFF, 0xFB, 0xEB, 0xBF],
+            cpu_family2: 0x006B, // AMD Zen
+            memory_type: 0x1A,   // DDR4
+            memory_part_number: String::from("CMK32GX4M2D3600C18"),
+            ..SmbiosHardwareIdentity::default()
+        };
+        let region: Vec<u8> = build_smbios3_region(0x7F18_0000, &plan, &custom).expect("smbios");
+        let records: Vec<RawSmbiosRecord<'_>> =
+            parse_smbios_structures(&region[SMBIOS3_TABLE_OFFSET_IN_REGION as usize..])
+                .expect("parse");
+        let t4: &RawSmbiosRecord<'_> = records
+            .iter()
+            .find(|r: &&RawSmbiosRecord<'_>| r.rec_type == 4)
+            .expect("Type 4");
+        assert_eq!(&t4.formatted[8..16], &custom.cpu_processor_id);
+        assert_eq!(t4.formatted[35], 1); // Core Count = 1
+        assert_eq!(t4.formatted[37], 2); // Thread Count = 2
+        assert_eq!(
+            u16::from_le_bytes([t4.formatted[40], t4.formatted[41]]),
+            0x006B
+        );
+
+        let t17: &RawSmbiosRecord<'_> = records
+            .iter()
+            .find(|r: &&RawSmbiosRecord<'_>| r.rec_type == 17)
+            .expect("Type 17");
+        assert_eq!(t17.formatted[18], 0x1A); // DDR4
+        assert_eq!(t17.string_at(t17.formatted[26]), Some("CMK32GX4M2D3600C18"));
+
+        // Verify `/sys/class/dmi/id/*` + `/proc/cpuinfo` fallback reader (`R41-P1-01`).
+        let tmp: std::path::PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-dmi-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dmi_id: std::path::PathBuf = tmp.join("id");
+        fs::create_dir_all(&dmi_id).expect("mkdir dmi/id");
+        fs::write(dmi_id.join("bios_vendor"), "American Megatrends Inc.\n").expect("bios_vendor");
+        fs::write(dmi_id.join("board_name"), "PRIME Z690-A\n").expect("board_name");
+        let id: SmbiosHardwareIdentity = SmbiosHardwareIdentity::from_host_dmi_paths(
+            &tmp.join("missing_tables"),
+            &dmi_id,
+            "vendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9 9950X\n",
+        );
+        assert_eq!(id.bios_vendor, "American Megatrends Inc.");
+        assert_eq!(id.board_product, "PRIME Z690-A");
+        assert_eq!(id.cpu_manufacturer, "AuthenticAMD");
+        assert_eq!(id.cpu_version, "AMD Ryzen 9 9950X");
+        assert_eq!(id.cpu_family2, 0x006B);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

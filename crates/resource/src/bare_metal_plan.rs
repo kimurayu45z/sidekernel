@@ -9,7 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use sidekernel_core::{
-    GpuDevice, HardwareInventory, NetworkControllerDevice, StorageDevice, UsbControllerDevice,
+    GpuDevice, HardwareInventory, HostAcpiTpm2Info, NetworkControllerDevice, StorageDevice,
+    UsbControllerDevice,
 };
 
 use crate::host_memory::{
@@ -114,6 +115,8 @@ pub struct BareMetalPreflightReport {
     pub recommended_network_controller: Option<NetworkControllerDevice>,
     pub recommended_pci_bdfs: Vec<String>,
     pub tpm2_present: bool,
+    /// Parsed host `/sys/firmware/acpi/tables/TPM2` metadata, when readable (`R41-P0-03`).
+    pub host_tpm2_info: Option<HostAcpiTpm2Info>,
     pub kernel_device_ready: bool,
     pub firmware_bundle_ready: bool,
     /// Installed `SideKernelPayload.elf` entry point (`e_entry`), if readable (`R35-P2-02`).
@@ -719,6 +722,9 @@ pub fn build_preflight_report_with_options(
         recommended_network_controller,
         recommended_pci_bdfs,
         tpm2_present,
+        host_tpm2_info: fs::read("/sys/firmware/acpi/tables/TPM2")
+            .ok()
+            .and_then(|raw: Vec<u8>| sidekernel_core::parse_acpi_tpm2_table(&raw)),
         kernel_device_ready,
         firmware_bundle_ready,
         installed_firmware_entry,

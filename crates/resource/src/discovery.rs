@@ -65,6 +65,7 @@ pub fn recommend_allocation(
         cpu_count,
         memory_mib: rounded_mib,
         gpu_pci_address,
+        extra_pci_addresses: Vec::<String>::new(),
         secure_boot: matches!(detected_os, DetectedOs::Windows),
         tpm2_enabled: detected_os.prefers_tpm2(),
     }

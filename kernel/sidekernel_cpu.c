@@ -108,10 +108,14 @@ static void sk_cpu_local_probe_fn(void *info)
 {
 	struct sk_cpu_probe_arg *arg = info;
 
-	if (native_read_cr4() & X86_CR4_VMXE) {
-		arg->status = -EBUSY;
-		return;
-	}
+	/*
+	 * R41-P0-02: Do NOT reject CR4.VMXE here prior to remove_cpu(). On default Arch Linux
+	 * (`kvm_intel` auto-loaded with `kvm.enable_virt_at_load=Y`), every online CPU has
+	 * CR4.VMXE=1 even when zero VMs are running. Linux `remove_cpu()` tears down
+	 * `CPUHP_AP_KVM_ONLINE` (`kvm_offline_cpu()` -> `VMXOFF` + `CR4.VMXE=0`) automatically,
+	 * and if any CPU ever remained in VMX root mode, hardware-blocked `INIT#` fails closed
+	 * via `sk_run_trampoline_on_cpu()`'s `entered_flag` timeout.
+	 */
 	rdmsrl(MSR_IA32_APICBASE, arg->apic_base);
 	arg->perf_msr_addr = 0;
 	arg->saved_perf_msr_val = 0;

@@ -344,6 +344,7 @@ mod tests {
                 cpu_count: 8,
                 memory_mib: 16_384,
                 gpu_pci_address: None,
+                extra_pci_addresses: Vec::new(),
                 secure_boot: true,
                 tpm2_enabled: true,
             },

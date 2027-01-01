@@ -14,8 +14,9 @@ pub use backend::{
 pub use config::{AppConfig, CloseBehavior, ConfigStore, LanguagePreference};
 pub use error::CoreError;
 pub use hardware::{
-    CpuTopology, GpuDevice, HardwareInventory, NetworkControllerDevice, NetworkControllerKind,
-    StorageDevice, StorageTransport, UsbControllerDevice, parse_linux_cpulist,
+    CpuTopology, GpuDevice, HardwareInventory, HostAcpiTpm2Info, NetworkControllerDevice,
+    NetworkControllerKind, StorageDevice, StorageTransport, UsbControllerDevice,
+    parse_acpi_tpm2_table, parse_linux_cpulist,
 };
 pub use profile::{
     AudioSettings, BootSource, DetectedOs, DisplayMode, DisplaySettings, OsProfile,

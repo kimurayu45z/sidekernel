@@ -386,13 +386,47 @@ pub fn parse_acpi_mcfg_ecam_bases(mcfg: &[u8]) -> BTreeMap<u16, u64> {
     out
 }
 
-/// Parses `/proc/iomem` lines for `"PCI MMCONFIG <seg>"` fallback ECAM addresses.
+/// Scans an ACPI tables directory (e.g. `/sys/firmware/acpi/tables`) for `MCFG` and all
+/// numbered `MCFG1`, `MCFG2`, ... tables exposed by multi-MCFG motherboards (`R41-P0-01`).
+pub fn discover_acpi_mcfg_ecam_bases_from_dir(acpi_tables_dir: &Path) -> BTreeMap<u16, u64> {
+    let mut out: BTreeMap<u16, u64> = BTreeMap::<u16, u64>::new();
+    let Ok(entries) = fs::read_dir(acpi_tables_dir) else {
+        return out;
+    };
+    let mut matching_paths: Vec<PathBuf> = Vec::<PathBuf>::new();
+    for entry in entries.flatten() {
+        let name: String = entry.file_name().to_string_lossy().to_string();
+        let is_mcfg: bool = name == "MCFG"
+            || name.strip_prefix("MCFG").is_some_and(|suffix: &str| {
+                !suffix.is_empty() && suffix.bytes().all(|b: u8| b.is_ascii_digit())
+            });
+        if is_mcfg && entry.path().is_file() {
+            matching_paths.push(entry.path());
+        }
+    }
+    matching_paths.sort();
+    for path in matching_paths {
+        if let Ok(raw) = fs::read(&path) {
+            for (seg, base) in parse_acpi_mcfg_ecam_bases(&raw) {
+                out.entry(seg).or_insert(base);
+            }
+        }
+    }
+    out
+}
+
+/// Parses `/proc/iomem` lines for `"PCI MMCONFIG <seg>"` or Linux 6.13+ `"PCI ECAM <seg>"`
+/// fallback ECAM addresses (`R41-P0-01`).
 pub fn parse_iomem_mmconfig_bases(iomem: &str) -> BTreeMap<u16, u64> {
     let mut out: BTreeMap<u16, u64> = BTreeMap::<u16, u64>::new();
     for line in iomem.lines() {
-        if !line.contains("PCI MMCONFIG") {
+        let marker: &str = if line.contains("PCI MMCONFIG") {
+            "MMCONFIG"
+        } else if line.contains("PCI ECAM") {
+            "ECAM"
+        } else {
             continue;
-        }
+        };
         let Some((range_part, label_part)) = line.split_once(':') else {
             continue;
         };
@@ -404,7 +438,7 @@ pub fn parse_iomem_mmconfig_bases(iomem: &str) -> BTreeMap<u16, u64> {
         };
         let seg: u16 = label_part
             .split_whitespace()
-            .skip_while(|t: &&str| *t != "MMCONFIG")
+            .skip_while(|t: &&str| *t != marker)
             .nth(1)
             .and_then(|s: &str| u16::from_str_radix(s, 16).ok())
             .unwrap_or(0);
@@ -737,9 +771,8 @@ pub fn discover_live_launch_spec(
         )?;
     let cpu_phys_address_bits: u8 = parse_proc_cpuinfo_phys_bits(&cpuinfo);
 
-    let mut ecam_by_seg: BTreeMap<u16, u64> = fs::read("/sys/firmware/acpi/tables/MCFG")
-        .map(|raw: Vec<u8>| parse_acpi_mcfg_ecam_bases(&raw))
-        .unwrap_or_default();
+    let mut ecam_by_seg: BTreeMap<u16, u64> =
+        discover_acpi_mcfg_ecam_bases_from_dir(Path::new("/sys/firmware/acpi/tables"));
     if ecam_by_seg.is_empty()
         && let Ok(iomem) = fs::read_to_string("/proc/iomem")
     {
@@ -764,13 +797,26 @@ pub fn discover_live_launch_spec(
     if let Some(ref gpu) = profile.resources.gpu_pci_address {
         push_unique_bdf(gpu);
     }
-    // R33-P1-03: Automatically resolve the owning PCIe storage controller for `/dev/...` boot disks
-    // so `sidekerneld` requires zero static `--pci` CLI flags when launched from `sidekernel-desktop`!
+    for extra_profile_bdf in &profile.resources.extra_pci_addresses {
+        push_unique_bdf(extra_profile_bdf);
+    }
+    // R33-P1-03 & R41-P1-04: Automatically resolve the owning PCIe storage controller for
+    // `/dev/...` boot disks, and fail fast if `BootSource::InstallIso` points to a host `.iso`
+    // file (zero-hypervisor bare-metal partitions have no virtual CD-ROM drive!).
     let boot_disk_path: &str = match &profile.boot_source {
         BootSource::ExistingDisk { disk_path, .. } => disk_path.as_str(),
         BootSource::InstallIso {
-            target_disk_path, ..
-        } => target_disk_path.as_str(),
+            iso_path,
+            target_disk_path,
+            ..
+        } => {
+            if !iso_path.trim().is_empty() && !iso_path.starts_with("/dev/") {
+                return Err(CoreError::InvalidConfig(format!(
+                    "bare-metal NativeBackend cannot attach host ISO file '{iso_path}' as a virtual CD-ROM (no hypervisor); flash the ISO to a physical USB drive on a leased xHCI controller or prepare a dedicated EFI SSD and use ExistingDisk"
+                )));
+            }
+            target_disk_path.as_str()
+        }
     };
     if let Some(storage_bdf) = resolve_pci_bdf_for_block_device(boot_disk_path, Path::new("/sys")) {
         push_unique_bdf(&storage_bdf);
@@ -785,19 +831,44 @@ pub fn discover_live_launch_spec(
         discover_pci_leases_from_sysfs(&expanded_pci_bdfs, &ecam_by_seg)?;
 
     let tpm: Option<Tpm2Interface> = if profile.resources.tpm2_enabled {
-        let has_acpi_tpm2: bool = Path::new("/sys/firmware/acpi/tables/TPM2").exists();
-        let has_iomem_crb: bool = fs::read_to_string("/proc/iomem")
-            .map(|s: String| s.contains("fed40000"))
-            .unwrap_or(false);
-        if has_acpi_tpm2 || has_iomem_crb {
-            Some(Tpm2Interface {
-                control_area_address: 0xFED4_0040,
-                start_method: 7, // CRB
-                mmio_base: 0xFED4_0000,
-                mmio_length: 0x5000,
-            })
+        let acpi_tpm2_path: &Path = Path::new("/sys/firmware/acpi/tables/TPM2");
+        if let Ok(raw_tpm2) = fs::read(acpi_tpm2_path) {
+            match sidekernel_core::parse_acpi_tpm2_table(&raw_tpm2) {
+                Some(info) if info.is_pure_mmio_crb() => Some(Tpm2Interface {
+                    control_area_address: info.control_area_address,
+                    start_method: info.start_method,
+                    mmio_base: 0xFED4_0000,
+                    mmio_length: 0x5000,
+                }),
+                Some(info) => {
+                    eprintln!(
+                        "[sidekernel-tpm] WARN: host ACPI TPM2 uses StartMethod={} ControlArea={:#x} (requires pure MMIO CRB StartMethod=7 at 0xFED40040); skipping physical TPM2 handoff",
+                        info.start_method, info.control_area_address
+                    );
+                    None
+                }
+                None => {
+                    eprintln!(
+                        "[sidekernel-tpm] WARN: failed to parse /sys/firmware/acpi/tables/TPM2; skipping physical TPM2 handoff"
+                    );
+                    None
+                }
+            }
         } else {
-            None
+            // Fallback for synthetic/QEMU environments exposing raw CRB MMIO in /proc/iomem without sysfs ACPI TPM2.
+            let has_iomem_crb: bool = fs::read_to_string("/proc/iomem")
+                .map(|s: String| s.contains("fed40000"))
+                .unwrap_or(false);
+            if has_iomem_crb {
+                Some(Tpm2Interface {
+                    control_area_address: 0xFED4_0040,
+                    start_method: 7, // CRB
+                    mmio_base: 0xFED4_0000,
+                    mmio_length: 0x5000,
+                })
+            } else {
+                None
+            }
         }
     } else {
         None
@@ -834,7 +905,7 @@ pub fn discover_live_launch_spec(
         bochs_display_bdf,
     };
 
-    build_launch_spec_from_pools_with_options(
+    let mut spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
         cpus,
         host_core_thread_counts,
         registered_pools,
@@ -844,7 +915,15 @@ pub fn discover_live_launch_spec(
         extra_kstg_blobs,
         generation,
         opts,
-    )
+    )?;
+    // R41-P1-01: Forward genuine host motherboard/BIOS/CPU/DIMM identity from `/sys/firmware/dmi`
+    // (or `/sys/class/dmi/id` + `/proc/cpuinfo` fallback) while keeping core/RAM counts partition-scoped.
+    spec.smbios_identity = SmbiosHardwareIdentity::from_host_dmi_paths(
+        Path::new("/sys/firmware/dmi/tables"),
+        Path::new("/sys/class/dmi/id"),
+        &cpuinfo,
+    );
+    Ok(spec)
 }
 
 /// Pure-software synthesizer assembling a validated `NativeLaunchSpec` with default options.
@@ -1567,6 +1646,32 @@ apicid\t\t: 2
             parse_iomem_mmconfig_bases(iomem).get(&0),
             Some(&0xB000_0000)
         );
+        // R41-P0-01: Linux 6.13+ renamed `PCI MMCONFIG` to `PCI ECAM` in `/proc/iomem`.
+        let iomem_ecam: &str = "c0000000-cfffffff : PCI ECAM 0000 [bus 00-ff]\n";
+        assert_eq!(
+            parse_iomem_mmconfig_bases(iomem_ecam).get(&0),
+            Some(&0xC000_0000)
+        );
+
+        // R41-P0-01: Multi-MCFG motherboard (`MCFG1` + `MCFG2` without bare `MCFG`).
+        let mcfg_dir: PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-mcfg-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&mcfg_dir);
+        fs::create_dir_all(&mcfg_dir).expect("mkdir mcfg_dir");
+        let mut mcfg1: Vec<u8> = vec![0u8; 60];
+        mcfg1[0..4].copy_from_slice(b"MCFG");
+        mcfg1[44..52].copy_from_slice(&0xC000_0000u64.to_le_bytes());
+        mcfg1[52..54].copy_from_slice(&0u16.to_le_bytes());
+        let mut mcfg2: Vec<u8> = vec![0u8; 60];
+        mcfg2[0..4].copy_from_slice(b"MCFG");
+        mcfg2[44..52].copy_from_slice(&0xD000_0000u64.to_le_bytes());
+        mcfg2[52..54].copy_from_slice(&1u16.to_le_bytes());
+        fs::write(mcfg_dir.join("MCFG1"), &mcfg1).expect("write MCFG1");
+        fs::write(mcfg_dir.join("MCFG2"), &mcfg2).expect("write MCFG2");
+        let dir_bases: BTreeMap<u16, u64> = discover_acpi_mcfg_ecam_bases_from_dir(&mcfg_dir);
+        assert_eq!(dir_bases.get(&0), Some(&0xC000_0000));
+        assert_eq!(dir_bases.get(&1), Some(&0xD000_0000));
+        let _ = fs::remove_dir_all(&mcfg_dir);
 
         let res: &str = "0x00000000fe600000 0x00000000fe603fff 0x0000000000140204\n\
                          0x0000000200000000 0x000000020fffffff 0x000000000014220c\n";

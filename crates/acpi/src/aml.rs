@@ -770,8 +770,28 @@ pub fn build_dsdt(plan: &PartitionPlan) -> Result<Vec<u8>, AcpiError> {
         sb_body.extend_from_slice(&encode_device(name, &pci_body)?);
     }
 
-    let scope_aml: Vec<u8> = encode_scope(b"\\_SB_", &sb_body)?;
-    finalize_sdt(*b"DSDT", 2, &scope_aml)
+    let mut dsdt_body: Vec<u8> = encode_scope(b"\\_SB_", &sb_body)?;
+
+    // R41-P0-04: Expose root-scope `Name (\_S5_, Package (4) { 5, 5, 0, 0 })` when the SKRS
+    // reset/sleep mailbox page is configured so Windows `acpi.sys` & Linux ACPICA route S5
+    // Soft Off directly to the `SystemMemory` `FADT.SLEEP_CONTROL_REG` doorbell (zero port I/O).
+    if plan
+        .private_memory
+        .and_then(|pm| pm.reset_mailbox_phys)
+        .is_some()
+    {
+        const S5_PACKAGE_AML: [u8; 14] = [
+            0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
+            0x12, 0x08, 0x04, // PackageOp, PkgLen=8, NumElements=4
+            0x0A, 0x05, // BytePrefix 5 (SLP_TYPa)
+            0x0A, 0x05, // BytePrefix 5 (SLP_TYPb)
+            0x00, // ZeroOp (Reserved)
+            0x00, // ZeroOp (Reserved)
+        ];
+        dsdt_body.extend_from_slice(&S5_PACKAGE_AML);
+    }
+
+    finalize_sdt(*b"DSDT", 2, &dsdt_body)
 }
 
 fn encode_tpm_device(tpm: Tpm2Interface) -> Result<Vec<u8>, AcpiError> {

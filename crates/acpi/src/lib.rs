@@ -14,6 +14,7 @@ pub mod sdt;
 pub mod tpm2;
 #[cfg(test)]
 mod vm_tests;
+pub mod wsmt;
 
 pub use bundle::{AcpiBundle, AcpiError, PlacedTable, build_acpi_bundle};
 pub use sdt::{acpi_checksum, verify_acpi_checksum};

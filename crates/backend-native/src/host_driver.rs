@@ -132,11 +132,77 @@ impl HostDriverUnbindGuard {
             }
         }
 
-        // 3. Detach host `tpm_crb` driver if the partition leases physical TPM 2.0 CRB MMIO.
+        // 3. Detach ALL host TPM drivers (e.g. Linux 6.12+/6.13+ `tpm_crb_acpi`, `tpm_crb`,
+        //    `tpm_tis`) dynamically via `/sys/class/tpm/tpm*` and fail closed if any bound host
+        //    TPM driver cannot be cleanly detached (`R41-P0-03`).
         if plan.tpm.is_some() {
-            let tpm_driver_dirs: [PathBuf; 2] = [
+            let mut unbound_tpm_pairs: BTreeSet<(PathBuf, String)> =
+                BTreeSet::<(PathBuf, String)>::new();
+
+            let class_tpm_dir: PathBuf = sysfs_root.join("class/tpm");
+            if let Ok(entries) = fs::read_dir(&class_tpm_dir) {
+                let mut tpm_names: Vec<String> = entries
+                    .flatten()
+                    .map(|e: fs::DirEntry| e.file_name().to_string_lossy().to_string())
+                    .filter(|n: &String| n.starts_with("tpm"))
+                    .collect();
+                tpm_names.sort();
+
+                for tpm_name in tpm_names {
+                    let dev_link: PathBuf = class_tpm_dir.join(&tpm_name).join("device");
+                    let drv_link: PathBuf = dev_link.join("driver");
+                    if !drv_link.exists() {
+                        continue;
+                    }
+                    let dev_canon: PathBuf = fs::canonicalize(&dev_link)
+                        .or_else(|_| fs::read_link(&dev_link))
+                        .map_err(|e: std::io::Error| {
+                            CoreError::InvalidConfig(format!(
+                                "failed to resolve TPM device symlink {} for {tpm_name}: {e}",
+                                dev_link.display()
+                            ))
+                        })?;
+                    let dev_id: String = dev_canon
+                        .file_name()
+                        .and_then(|s: &std::ffi::OsStr| s.to_str())
+                        .ok_or_else(|| {
+                            CoreError::InvalidConfig(format!(
+                                "invalid TPM device path {}",
+                                dev_canon.display()
+                            ))
+                        })?
+                        .to_string();
+                    let drv_dir: PathBuf = resolve_tpm_driver_dir(sysfs_root, &drv_link)?;
+                    let unbind_path: PathBuf = drv_dir.join("unbind");
+                    if !unbind_path.exists() {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "host TPM {tpm_name} ({dev_id}) is bound to {} which exposes no sysfs unbind control; refusing concurrent TPM MMIO access",
+                            drv_dir.display()
+                        )));
+                    }
+                    if unbound_tpm_pairs.insert((drv_dir.clone(), dev_id.clone())) {
+                        fs::write(&unbind_path, dev_id.as_bytes()).map_err(
+                            |e: std::io::Error| {
+                                CoreError::InvalidConfig(format!(
+                                    "failed to unbind host TPM driver for {dev_id} at {}: {e}",
+                                    unbind_path.display()
+                                ))
+                            },
+                        )?;
+                        guard.unbound.push(UnboundDriverRecord {
+                            driver_dir: drv_dir,
+                            device_id: dev_id,
+                        });
+                    }
+                }
+            }
+
+            // Legacy / synthetic fallback scan for direct bus driver directories without class/tpm.
+            let tpm_driver_dirs: [PathBuf; 4] = [
                 sysfs_root.join("bus/acpi/drivers/tpm_crb"),
                 sysfs_root.join("bus/platform/drivers/tpm_crb"),
+                sysfs_root.join("bus/platform/drivers/tpm_crb_acpi"),
+                sysfs_root.join("bus/acpi/drivers/tpm_crb_acpi"),
             ];
             for drv_dir in tpm_driver_dirs {
                 let unbind_path: PathBuf = drv_dir.join("unbind");
@@ -154,17 +220,22 @@ impl HostDriverUnbindGuard {
                     }
                 }
                 dev_ids.sort();
+                let canon_drv: PathBuf = fs::canonicalize(&drv_dir).unwrap_or(drv_dir);
                 for dev_id in dev_ids {
-                    fs::write(&unbind_path, dev_id.as_bytes()).map_err(|e: std::io::Error| {
-                        CoreError::InvalidConfig(format!(
-                            "failed to unbind host tpm_crb device {dev_id} at {}: {e}",
-                            unbind_path.display()
-                        ))
-                    })?;
-                    guard.unbound.push(UnboundDriverRecord {
-                        driver_dir: drv_dir.clone(),
-                        device_id: dev_id,
-                    });
+                    if unbound_tpm_pairs.insert((canon_drv.clone(), dev_id.clone())) {
+                        fs::write(&unbind_path, dev_id.as_bytes()).map_err(
+                            |e: std::io::Error| {
+                                CoreError::InvalidConfig(format!(
+                                    "failed to unbind host TPM driver device {dev_id} at {}: {e}",
+                                    unbind_path.display()
+                                ))
+                            },
+                        )?;
+                        guard.unbound.push(UnboundDriverRecord {
+                            driver_dir: canon_drv.clone(),
+                            device_id: dev_id,
+                        });
+                    }
                 }
             }
         }
@@ -202,6 +273,32 @@ impl Drop for HostDriverUnbindGuard {
     fn drop(&mut self) {
         self.rebind_all();
     }
+}
+
+fn resolve_tpm_driver_dir(sysfs_root: &Path, drv_link: &Path) -> Result<PathBuf, CoreError> {
+    if let Ok(canon) = fs::canonicalize(drv_link) {
+        return Ok(canon);
+    }
+    let link_target: PathBuf = fs::read_link(drv_link).map_err(|e: std::io::Error| {
+        CoreError::InvalidConfig(format!(
+            "failed to read TPM driver symlink {}: {e}",
+            drv_link.display()
+        ))
+    })?;
+    let drv_name: &str = link_target
+        .file_name()
+        .and_then(|s: &std::ffi::OsStr| s.to_str())
+        .ok_or_else(|| {
+            CoreError::InvalidConfig(format!(
+                "invalid TPM driver symlink target {}",
+                link_target.display()
+            ))
+        })?;
+    let platform_dir: PathBuf = sysfs_root.join("bus/platform/drivers").join(drv_name);
+    if platform_dir.is_dir() {
+        return Ok(platform_dir);
+    }
+    Ok(sysfs_root.join("bus/acpi/drivers").join(drv_name))
 }
 
 fn resolve_driver_dir(
@@ -578,5 +675,57 @@ mod tests {
         assert!(dev_path_belongs_to_disk("/dev/sda2", "sda"));
         assert!(!dev_path_belongs_to_disk("/dev/sdaa", "sda"));
         assert!(!dev_path_belongs_to_disk("/dev/sdaa1", "sda"));
+    }
+
+    #[test]
+    fn unbinds_linux_6_13_tpm_crb_acpi_via_class_tpm_and_fails_closed_without_unbind() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-hostdrv-tpmacpi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sys: PathBuf = root.join("sys");
+        let pci_dev: PathBuf = sys.join("bus/pci/devices/0000:01:00.0");
+        let tpm_dev_real: PathBuf = sys.join("devices/platform/MSFT0101:00");
+        let tpm_drv: PathBuf = sys.join("bus/platform/drivers/tpm_crb_acpi");
+        let class_tpm0: PathBuf = sys.join("class/tpm/tpm0");
+        fs::create_dir_all(&pci_dev).expect("mkdir pci");
+        fs::create_dir_all(&tpm_dev_real).expect("mkdir tpm dev");
+        fs::create_dir_all(&tpm_drv).expect("mkdir tpm_crb_acpi");
+        fs::create_dir_all(&class_tpm0).expect("mkdir class/tpm/tpm0");
+        fs::write(pci_dev.join("boot_vga"), "0\n").expect("boot_vga");
+        fs::write(tpm_drv.join("unbind"), "").expect("tpm unbind");
+        fs::write(tpm_drv.join("bind"), "").expect("tpm bind");
+        symlink(&tpm_drv, tpm_dev_real.join("driver")).expect("symlink tpm driver");
+        symlink(&tpm_dev_real, class_tpm0.join("device")).expect("symlink class/tpm/tpm0/device");
+
+        let mounts: PathBuf = root.join("mounts");
+        let swaps: PathBuf = root.join("swaps");
+        fs::write(&mounts, "").expect("mounts");
+        fs::write(&swaps, "").expect("swaps");
+
+        let plan: PartitionPlan = test_plan((0, 1, 0), true);
+        {
+            let guard: HostDriverUnbindGuard =
+                HostDriverUnbindGuard::acquire_for_plan_in(&sys, &mounts, &swaps, &plan)
+                    .expect("acquire tpm_crb_acpi guard");
+            assert_eq!(guard.unbound_records().len(), 1);
+            assert_eq!(guard.unbound_records()[0].device_id, "MSFT0101:00");
+            assert_eq!(
+                fs::read_to_string(tpm_drv.join("unbind")).expect("read unbind"),
+                "MSFT0101:00"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(tpm_drv.join("bind")).expect("read bind"),
+            "MSFT0101:00"
+        );
+
+        // Removing `unbind` control file MUST fail closed instead of silently leaking TPM access!
+        fs::remove_file(tpm_drv.join("unbind")).expect("rm unbind");
+        let err: CoreError =
+            HostDriverUnbindGuard::acquire_for_plan_in(&sys, &mounts, &swaps, &plan)
+                .expect_err("must fail closed when bound TPM driver lacks unbind");
+        assert!(err.to_string().contains("no sysfs unbind control"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

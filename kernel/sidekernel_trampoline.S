@@ -129,8 +129,9 @@ sk_tramp_guest_perf_done:
 	movl (0x0800 + 0x18)(%ebx), %eax
 	movl %eax, %cr3
 
-	/* Enable PAE + OSFXSR + OSXMMEXCPT (never CR4.VMXE!) */
+	/* Enable PAE + OSFXSR + OSXMMEXCPT and explicitly clear CR4.VMXE (bit 13, R41-P0-02). */
 	movl %cr4, %eax
+	andl $0xFFFFDFFF, %eax
 	orl  $0x00000620, %eax
 	movl %eax, %cr4
 

@@ -10,6 +10,7 @@ use crate::mcfg::build_mcfg;
 use crate::rsdp::{RSDP_V2_LEN, build_rsdp, verify_rsdp};
 use crate::sdt::{build_xsdt, verify_acpi_checksum};
 use crate::tpm2::build_tpm2;
+use crate::wsmt::build_wsmt;
 
 /// Errors produced during ACPI table generation or verification.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -119,7 +120,8 @@ pub fn build_acpi_bundle(plan: &PartitionPlan) -> Result<AcpiBundle, AcpiError> 
     });
 
     // 2. FADT (`FACP`).
-    let fadt_bytes: Vec<u8> = build_fadt(dsdt_phys, plan.timer)?;
+    let reset_mailbox_phys: Option<u64> = plan.private_memory.and_then(|pm| pm.reset_mailbox_phys);
+    let fadt_bytes: Vec<u8> = build_fadt(dsdt_phys, plan.timer, reset_mailbox_phys)?;
     let fadt_phys: u64 = place_table(&mut cursor, fadt_bytes.len())?;
     xsdt_entries.push(fadt_phys);
     tables.push(PlacedTable {
@@ -171,6 +173,16 @@ pub fn build_acpi_bundle(plan: &PartitionPlan) -> Result<AcpiBundle, AcpiError> 
         });
     }
 
+    // 5b. WSMT (Windows SMM Security Mitigations Table, rev 1, 40 bytes, R41-P2-01).
+    let wsmt_bytes: Vec<u8> = build_wsmt()?;
+    let wsmt_phys: u64 = place_table(&mut cursor, wsmt_bytes.len())?;
+    xsdt_entries.push(wsmt_phys);
+    tables.push(PlacedTable {
+        signature: *b"WSMT",
+        phys_addr: wsmt_phys,
+        bytes: wsmt_bytes,
+    });
+
     // 6. XSDT.
     let xsdt_bytes: Vec<u8> = build_xsdt(&xsdt_entries)?;
     let xsdt_phys_addr: u64 = place_table(&mut cursor, xsdt_bytes.len())?;
@@ -217,8 +229,11 @@ mod tests {
         encode_pci_root_crs_bytes, encode_pkg_length, encode_skfb_device, encode_tad_device_v2,
     };
     use crate::fadt::{
-        FADT_FLAGS_HW_REDUCED, FADT_LEN, FADT_P_LVL2_LAT_UNSUPPORTED, FADT_P_LVL3_LAT_UNSUPPORTED,
+        FADT_FLAG_RESET_REG_SUP, FADT_FLAGS_HW_REDUCED, FADT_LEN, FADT_P_LVL2_LAT_UNSUPPORTED,
+        FADT_P_LVL3_LAT_UNSUPPORTED, FADT_RESET_DOORBELL_OFFSET, FADT_RESET_DOORBELL_VALUE,
+        FADT_SLEEP_CONTROL_OFFSET, FADT_SLEEP_STATUS_OFFSET,
     };
+    use crate::wsmt::{WSMT_LEN, WSMT_PROTECTION_FLAGS_ALL};
 
     fn sample_plan(with_tpm: bool) -> PartitionPlan {
         let ram_high: PhysicalRange =
@@ -408,9 +423,64 @@ mod tests {
         assert_eq!(mcfg.bytes[44 + 16 + 10], 8);
         assert_eq!(mcfg.bytes[44 + 16 + 11], 8);
 
+        let wsmt: &PlacedTable = bundle.find_table(b"WSMT").expect("WSMT present");
+        assert_eq!(wsmt.bytes.len(), WSMT_LEN);
+        assert_eq!(
+            u32::from_le_bytes([
+                wsmt.bytes[36],
+                wsmt.bytes[37],
+                wsmt.bytes[38],
+                wsmt.bytes[39]
+            ]),
+            WSMT_PROTECTION_FLAGS_ALL
+        );
+
         let mut corrupted: AcpiBundle = bundle.clone();
         corrupted.tables[0].bytes[12] ^= 0x01;
         assert!(!corrupted.verify_all_checksums());
+
+        // R41-P0-04: Verify SystemMemory FADT RESET_REG / SLEEP_CONTROL_REG / SLEEP_STATUS_REG
+        // and root-scope DSDT `\_S5_` package when `reset_mailbox_phys` is populated.
+        let mut reset_plan: PartitionPlan = sample_plan(true);
+        let mut pm: PrivateMemoryLayout = reset_plan.private_memory.expect("pm");
+        let rst_phys: u64 = 0x7F10_4000;
+        pm.reset_mailbox_phys = Some(rst_phys);
+        reset_plan.private_memory = Some(pm);
+        let reset_bundle: AcpiBundle = build_acpi_bundle(&reset_plan).expect("reset acpi bundle");
+        assert!(reset_bundle.verify_all_checksums());
+        let rfadt: &PlacedTable = reset_bundle.find_table(b"FACP").expect("FADT");
+        assert_eq!(
+            u32::from_le_bytes([
+                rfadt.bytes[112],
+                rfadt.bytes[113],
+                rfadt.bytes[114],
+                rfadt.bytes[115]
+            ]),
+            FADT_FLAGS_HW_REDUCED | FADT_FLAG_RESET_REG_SUP
+        );
+        // RESET_REG GAS at 116..128: SystemMemory (0), 8-bit, AccessSize=1, Address=rst+0x40
+        assert_eq!(&rfadt.bytes[116..120], &[0x00, 8, 0, 1]);
+        assert_eq!(
+            u64::from_le_bytes(rfadt.bytes[120..128].try_into().expect("8B")),
+            rst_phys + FADT_RESET_DOORBELL_OFFSET
+        );
+        assert_eq!(rfadt.bytes[128], FADT_RESET_DOORBELL_VALUE);
+        // SLEEP_CONTROL_REG at 244..256 and SLEEP_STATUS_REG at 256..268
+        assert_eq!(&rfadt.bytes[244..248], &[0x00, 8, 0, 1]);
+        assert_eq!(
+            u64::from_le_bytes(rfadt.bytes[248..256].try_into().expect("8B")),
+            rst_phys + FADT_SLEEP_CONTROL_OFFSET
+        );
+        assert_eq!(&rfadt.bytes[256..260], &[0x00, 8, 0, 1]);
+        assert_eq!(
+            u64::from_le_bytes(rfadt.bytes[260..268].try_into().expect("8B")),
+            rst_phys + FADT_SLEEP_STATUS_OFFSET
+        );
+        let rdsdt: &PlacedTable = reset_bundle.find_table(b"DSDT").expect("DSDT");
+        assert!(rdsdt.bytes.windows(14).any(|w: &[u8]| w
+            == [
+                0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00
+            ]));
     }
 
     #[test]

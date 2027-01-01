@@ -441,7 +441,27 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
         r.cmdline_audit.memmap_arg_count,
         r.cmdline_audit.planned_memmap_active
     );
-    println!("  {} TPM 2.0 device detected", check_tag(r.tpm2_present));
+    match r.host_tpm2_info {
+        Some(info) if info.is_pure_mmio_crb() => {
+            println!(
+                "  {} TPM 2.0 pure MMIO CRB (StartMethod={}, ControlArea={:#010x}; note: guest extends shared PCR[0..7])",
+                check_tag(true),
+                info.start_method,
+                info.control_area_address
+            );
+        }
+        Some(info) => {
+            println!(
+                "  {} TPM 2.0 ACPI table uses StartMethod={}, ControlArea={:#010x} (requires StartMethod=7 at 0xFED40040 for direct CRB handoff)",
+                check_tag(false),
+                info.start_method,
+                info.control_area_address
+            );
+        }
+        None => {
+            println!("  {} TPM 2.0 device detected", check_tag(r.tpm2_present));
+        }
+    }
     let fw_ok: bool = r.firmware_bundle_ready && r.firmware_load_addr_matches;
     match (r.firmware_bundle_ready, r.installed_firmware_entry) {
         (true, Some(entry)) if !r.firmware_load_addr_matches => {

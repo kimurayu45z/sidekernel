@@ -34,6 +34,52 @@ pub fn parse_linux_cpulist(raw: &str) -> BTreeSet<u32> {
     out
 }
 
+/// Parsed host ACPI `TPM2` table metadata (TCG ACPI Specification v1.4, `R41-P0-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAcpiTpm2Info {
+    /// Physical address of the TPM 2.0 Control Area (`bytes 40..48`).
+    pub control_area_address: u64,
+    /// TCG Start Method (`bytes 48..52`): `7` = pure MMIO Command Response Buffer (CRB).
+    pub start_method: u32,
+    /// Declared ACPI table length in bytes (`>= 52`).
+    pub table_length: u32,
+}
+
+impl HostAcpiTpm2Info {
+    /// Returns `true` strictly when the host TPM 2.0 uses pure MMIO PTP CRB at `0xFED4_0040`
+    /// (`StartMethod == 7`), which is directly compatible with SideKernel's ACPI `TPM2` + `Tcg2Dxe`.
+    pub fn is_pure_mmio_crb(&self) -> bool {
+        self.start_method == 7 && self.control_area_address == 0xFED4_0040
+    }
+}
+
+/// Parses and checksum-verifies a binary ACPI `TPM2` table (e.g. `/sys/firmware/acpi/tables/TPM2`).
+pub fn parse_acpi_tpm2_table(raw: &[u8]) -> Option<HostAcpiTpm2Info> {
+    if raw.len() < 52 || &raw[0..4] != b"TPM2" {
+        return None;
+    }
+    let table_length: u32 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let len_usize: usize = usize::try_from(table_length).ok()?;
+    if len_usize < 52 || len_usize > raw.len() {
+        return None;
+    }
+    let checksum: u8 = raw[..len_usize]
+        .iter()
+        .fold(0u8, |acc: u8, b: &u8| acc.wrapping_add(*b));
+    if checksum != 0 {
+        return None;
+    }
+    let control_area_address: u64 = u64::from_le_bytes([
+        raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
+    ]);
+    let start_method: u32 = u32::from_le_bytes([raw[48], raw[49], raw[50], raw[51]]);
+    Some(HostAcpiTpm2Info {
+        control_area_address,
+        start_method,
+        table_length,
+    })
+}
+
 /// Summary of host CPU topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuTopology {
