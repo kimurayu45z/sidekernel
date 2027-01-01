@@ -1,19 +1,27 @@
-//! `sidekernelctl` — unprivileged CLI for hardware inspection, configuration, and mock tests.
+//! `sidekernelctl` — unprivileged CLI for hardware inspection, configuration, mock tests,
+//! and D-Bus control of `sidekerneld` (`org.sidekernel.Manager1`).
 
+use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use sidekernel_backend_mock::{MockBackend, MockBackendConfig};
 use sidekernel_core::{
     AppConfig, BootProgress, BootSource, ConfigStore, DetectedOs, ExecutionBackend, GpuDevice,
-    HardwareInventory, OsProfile, ResourceAllocation, ShutdownMode, StorageDevice,
+    HardwareInventory, InstanceStatus, OsProfile, ResourceAllocation, ShutdownMode, StorageDevice,
 };
+use sidekernel_protocol::{DBUS_INTERFACE_NAME, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
 use sidekernel_resource::{discover_host_hardware, recommend_allocation};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
 #[command(name = "sidekernelctl", about = "SideKernel command-line controller")]
 struct Cli {
+    /// Connect to the system D-Bus instead of the session D-Bus for daemon commands.
+    #[arg(long, global = true, default_value_t = false)]
+    system_bus: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -28,6 +36,66 @@ enum Commands {
     Profiles,
     /// Run a headless boot/stop verification against MockBackend.
     MockBoot,
+    /// Query live `sidekerneld` backend, firmware, and `/dev/sidekernel` readiness over D-Bus.
+    DaemonStatus,
+    /// Start an OS profile TOML file through `sidekerneld` over D-Bus.
+    Start {
+        /// Path to an `OsProfile` TOML file.
+        #[arg(long)]
+        profile: PathBuf,
+    },
+    /// Query status of a managed profile instance from `sidekerneld`.
+    Status {
+        /// Profile identifier.
+        #[arg(long)]
+        profile_id: String,
+    },
+    /// Stop a running profile instance through `sidekerneld`.
+    Stop {
+        /// Profile identifier.
+        #[arg(long)]
+        profile_id: String,
+        /// Force immediate reclamation instead of cooperative shutdown.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Reboot a running profile instance through `sidekerneld`.
+    Reboot {
+        /// Profile identifier.
+        #[arg(long)]
+        profile_id: String,
+    },
+}
+
+async fn connect_dbus(system_bus: bool) -> Result<zbus::Connection, Box<dyn std::error::Error>> {
+    let conn: zbus::Connection = if system_bus {
+        zbus::Connection::system().await?
+    } else {
+        zbus::Connection::session().await?
+    };
+    Ok(conn)
+}
+
+async fn call_manager<B, R>(
+    conn: &zbus::Connection,
+    method: &str,
+    body: &B,
+) -> Result<R, Box<dyn std::error::Error>>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'a> serde::Deserialize<'a> + zbus::zvariant::Type,
+{
+    let reply: zbus::Message = conn
+        .call_method(
+            Some(DBUS_SERVICE_NAME),
+            DBUS_OBJECT_PATH,
+            Some(DBUS_INTERFACE_NAME),
+            method,
+            body,
+        )
+        .await?;
+    let val: R = reply.body().deserialize()?;
+    Ok(val)
 }
 
 #[tokio::main]
@@ -140,6 +208,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Mock display frame ready: {frame_ok}");
             backend.stop(&profile.id, ShutdownMode::Graceful).await?;
             println!("Mock instance stopped cleanly.");
+        }
+        Commands::DaemonStatus => {
+            let conn: zbus::Connection = connect_dbus(cli.system_bus).await?;
+            let backend: String = call_manager(&conn, "BackendName", &()).await?;
+            let cpu: String = call_manager(&conn, "HostCpuModel", &()).await?;
+            let mem_mib: u64 = call_manager(&conn, "HostMemoryMib", &()).await?;
+            let dev_ready: bool = call_manager(&conn, "KernelDeviceReady", &()).await?;
+            let fw_ready: bool = call_manager(&conn, "FirmwareBundleReady", &()).await?;
+            let live_ok: bool = call_manager(&conn, "LiveHardwareAllowed", &()).await?;
+            let poll_ms: u64 = call_manager(&conn, "ControlPlanePollIntervalMs", &()).await?;
+            println!("sidekerneld ({DBUS_SERVICE_NAME}):");
+            println!("  Backend:             {backend}");
+            println!("  Host CPU:            {cpu}");
+            println!("  Host RAM:            {mem_mib} MiB");
+            println!("  /dev/sidekernel:     {dev_ready}");
+            println!("  Firmware bundle:     {fw_ready}");
+            println!("  Live HW opt-in:      {live_ok}");
+            println!("  Control-plane poll:  {poll_ms} ms");
+        }
+        Commands::Start { profile } => {
+            let raw: String = fs::read_to_string(&profile)?;
+            let parsed: OsProfile = toml::from_str(&raw)?;
+            let conn: zbus::Connection = connect_dbus(cli.system_bus).await?;
+            let id: String = call_manager(&conn, "StartProfileToml", &(raw,)).await?;
+            println!("Started '{}' (id={id})", parsed.name);
+        }
+        Commands::Status { profile_id } => {
+            let conn: zbus::Connection = connect_dbus(cli.system_bus).await?;
+            let st_toml: String = call_manager(&conn, "InstanceStatusToml", &(profile_id,)).await?;
+            let st: InstanceStatus = toml::from_str(&st_toml)?;
+            println!(
+                "Profile '{}' [{}]: state={:?} display={}x{} last_error={:?}",
+                st.profile_id,
+                st.backend.label(),
+                st.state,
+                st.display_width,
+                st.display_height,
+                st.last_error
+            );
+        }
+        Commands::Stop { profile_id, force } => {
+            let conn: zbus::Connection = connect_dbus(cli.system_bus).await?;
+            let _: () = call_manager(&conn, "StopProfile", &(profile_id.clone(), force)).await?;
+            println!("Stopped '{profile_id}' (force={force})");
+        }
+        Commands::Reboot { profile_id } => {
+            let conn: zbus::Connection = connect_dbus(cli.system_bus).await?;
+            let _: () = call_manager(&conn, "RebootProfile", &(profile_id.clone(),)).await?;
+            println!("Reboot requested for '{profile_id}'");
         }
     }
 

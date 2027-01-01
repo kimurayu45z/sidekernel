@@ -478,7 +478,8 @@ pub struct NativePartitionSession<
     M: SharedMemoryTransport = NoopSharedMemory,
 > {
     profile_id: String,
-    generation: u64,
+    uapi_generation: u64,
+    epoch: u64,
     firmware_bundle: SideKernelFirmwareBundle,
     nvram_store: ProfileNvramStore,
     nvram_ram: Vec<u8>,
@@ -628,12 +629,22 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
 
         let staged: StagedPartitionArtifacts =
             stage_partition_artifacts(cfg.plan, &elf_bytes, cfg.hob_layout)?;
-        let generation: u64 = cfg.plan.private_memory.map_or(1u64, |pm| pm.epoch);
+        // R31-P1-01: Query the authoritative per-FD `/dev/sidekernel` UAPI generation directly
+        // from `SK_STATE` (fresh FDs start at 1), keeping `epoch` strictly separate for monotonic
+        // cross-reboot shared-memory `SKCK`/`SKRS`/`SKFB` incarnations!
+        let uapi_generation: u64 = kernel_session
+            .query_state()
+            .map_err(|e| CoreError::InvalidConfig(format!("SK_STATE failed: {e:?}")))?
+            .generation;
+        let epoch: u64 = cfg
+            .plan
+            .private_memory
+            .map_or(uapi_generation, |pm| pm.epoch);
 
         // Initialize PartitionControlPlane first so the exact initial SKCK v2 snapshot & SKRS v1
         // page are generated deterministically before encoding KSTG v1 and starting CPUs.
         let clock: ClockAuthority = ClockAuthority::new(
-            generation,
+            epoch,
             1,
             cfg.initial_time,
             cfg.initial_tick,
@@ -647,12 +658,12 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
                 .saturating_mul(4),
         )
         .unwrap_or(64 * 1024);
-        let display_ring: SharedFrameRing = SharedFrameRing::new(generation, 3, slot_bytes)
+        let display_ring: SharedFrameRing = SharedFrameRing::new(epoch, 3, slot_bytes)
             .map_err(|e| CoreError::InvalidConfig(format!("SharedFrameRing init failed: {e}")))?;
         let mut reset_page: Vec<u8> = vec![0u8; RESET_PAGE_SIZE];
 
         let control_plane: PartitionControlPlane = PartitionControlPlane::start_running(
-            generation,
+            epoch,
             clock,
             &mut clock_pages,
             cfg.initial_tick,
@@ -676,7 +687,7 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         )?;
 
         let lease_plan: UapiLeasePlan =
-            build_uapi_lease_plan(cfg.plan, generation, cfg.registered_pools)?;
+            build_uapi_lease_plan(cfg.plan, uapi_generation, cfg.registered_pools)?;
         for cpu in &lease_plan.cpus {
             kernel_session
                 .add_cpu(*cpu)
@@ -693,7 +704,11 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
                 .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_PCI failed: {e:?}")))?;
         }
         kernel_session
-            .stage_kstg(generation, staged.build_dispatch_manifest()?, &kstg_bytes)
+            .stage_kstg(
+                uapi_generation,
+                staged.build_dispatch_manifest()?,
+                &kstg_bytes,
+            )
             .map_err(|e| CoreError::InvalidConfig(format!("SK_STAGE failed: {e:?}")))?;
 
         // Initialize live control-plane physical pages strictly AFTER `SK_STAGE` (which zero-fills
@@ -716,7 +731,9 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         let last_flushed_uefi_seq: u32 = read_le_u32(&clock_pages.uefi_snapshot, 16);
 
         kernel_session
-            .park(SkId { generation })
+            .park(SkId {
+                generation: uapi_generation,
+            })
             .map_err(|e| CoreError::InvalidConfig(format!("SK_PARK failed: {e:?}")))?;
 
         let bsp_cpu: &sidekernel_partition::PartitionCpu =
@@ -725,7 +742,7 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             })?;
         kernel_session
             .start(SkCpu {
-                generation,
+                generation: uapi_generation,
                 cpu: bsp_cpu.linux_cpu_id,
                 apic: bsp_cpu.apic_id,
             })
@@ -733,7 +750,8 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
 
         Ok(Self {
             profile_id: cfg.profile_id.to_string(),
-            generation,
+            uapi_generation,
+            epoch,
             firmware_bundle,
             nvram_store,
             nvram_ram,
@@ -849,12 +867,12 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
     fn finish_teardown_and_persist_nvram(&mut self) -> Result<(), CoreError> {
         self.kernel_session
             .stop(SkId {
-                generation: self.generation,
+                generation: self.uapi_generation,
             })
             .map_err(|e| CoreError::InvalidConfig(format!("SK_STOP failed: {e:?}")))?;
         self.kernel_session
             .release(SkId {
-                generation: self.generation,
+                generation: self.uapi_generation,
             })
             .map_err(|e| CoreError::InvalidConfig(format!("SK_RELEASE failed: {e:?}")))?;
         self.control_plane
@@ -880,6 +898,16 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         let count: usize = self.nvram_store.commit_post_shutdown(&self.nvram_ram)?;
         self.committed_nvram_var_count = Some(count);
         Ok(())
+    }
+
+    /// Returns the active shared-memory incarnation epoch (`SKCK`/`SKRS`/`SKFB`).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Returns the active per-FD kernel UAPI lease generation.
+    pub fn uapi_generation(&self) -> u64 {
+        self.uapi_generation
     }
 
     /// Returns the resolved audited firmware bundle used by this session.

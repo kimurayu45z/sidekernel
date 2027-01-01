@@ -8,18 +8,21 @@
 //!    deterministic lease simulator, and live `/dev/sidekernel` + sealed `memfd` transport.
 
 pub mod control_plane;
+pub mod host_plan;
 pub mod kstg_bundle;
+pub mod live_worker;
 pub mod session_runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sidekernel_acpi::{AcpiBundle, build_acpi_bundle};
 use sidekernel_boot::prepare_boot_plan;
 use sidekernel_core::{
-    BackendCapabilities, BackendKind, BootProgress, CoreError, ExecutionBackend, HardwareInventory,
-    InputEvent, InstanceHandle, InstanceState, InstanceStatus, OsProfile, ShutdownMode,
+    BackendCapabilities, BackendKind, BootProgress, BootStage, CoreError, ExecutionBackend,
+    HardwareInventory, InputEvent, InstanceHandle, InstanceStatus, OsProfile, ShutdownMode,
     ValidationIssue, ValidationReport, ValidationSeverity,
 };
 use sidekernel_firmware_audit::{EvidenceProvenance, sha256_bytes};
@@ -1103,15 +1106,23 @@ fn append_policy_split_ram(
     Ok(())
 }
 
-/// Experimental zero-hypervisor bare-metal physical partitioning backend.
+/// Zero-hypervisor bare-metal physical partitioning backend.
+///
+/// Safety gate: live hardware execution (`allow_live_hardware`) defaults to `false` so creating
+/// or validating `NativeBackend` on a workstation never mutates host CPUs, memory, or PCI devices
+/// without explicit operator opt-in (`--allow-live-hardware`).
 #[derive(Debug, Default, Clone)]
 pub struct NativeBackend {
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    nvram_seed_path: Option<PathBuf>,
+    extra_pci_bdfs: Vec<String>,
+    allow_live_hardware: bool,
+    runtime: Arc<Mutex<live_worker::NativeRuntimeRegistry>>,
 }
 
 impl NativeBackend {
-    /// Creates a new `NativeBackend` handle using default system discovery paths.
+    /// Creates a new `NativeBackend` handle using default system discovery paths (live execution disabled).
     pub fn new() -> Self {
         Self::default()
     }
@@ -1121,7 +1132,42 @@ impl NativeBackend {
         Self {
             firmware_dir,
             state_dir,
+            nvram_seed_path: None,
+            extra_pci_bdfs: Vec::<String>::new(),
+            allow_live_hardware: false,
+            runtime: Arc::new(Mutex::new(live_worker::NativeRuntimeRegistry::default())),
         }
+    }
+
+    /// Explicitly enables or disables live `/dev/sidekernel` hardware execution.
+    pub fn with_live_hardware(mut self, allow: bool) -> Self {
+        self.allow_live_hardware = allow;
+        self
+    }
+
+    /// Configures an optional pre-seeded 256 KiB authenticated NVRAM template for first boot.
+    pub fn with_nvram_seed(mut self, nvram_seed_path: Option<PathBuf>) -> Self {
+        self.nvram_seed_path = nvram_seed_path;
+        self
+    }
+
+    /// Configures explicit extra PCIe BDFs (`"0000:01:00.0"`) to lease alongside `gpu_pci_address`.
+    pub fn with_extra_pci_bdfs(mut self, extra_pci_bdfs: Vec<String>) -> Self {
+        self.extra_pci_bdfs = extra_pci_bdfs;
+        self
+    }
+
+    /// Installs an offline simulated launch hook strictly for unit tests (zero host hardware access).
+    pub fn with_simulated_hook(self, hook: live_worker::SimulatedLaunchHook) -> Self {
+        if let Ok(mut reg) = self.runtime.lock() {
+            reg.set_simulated_hook(hook);
+        }
+        self
+    }
+
+    /// Returns `true` when explicit live hardware opt-in is enabled.
+    pub fn live_hardware_allowed(&self) -> bool {
+        self.allow_live_hardware
     }
 
     /// Discovers the audited SideKernel firmware bundle (`SideKernelPayload.elf` + `edk2.lock`).
@@ -1137,6 +1183,14 @@ impl NativeBackend {
         sidekernel_native_sys::sidekernel_device_exists()
     }
 
+    /// Returns live or archived control-plane telemetry for `profile_id`.
+    pub fn telemetry_for(&self, profile_id: &str) -> Option<live_worker::WorkerTelemetry> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.telemetry_for(profile_id))
+    }
+
     /// Resolves the per-profile persistent 256 KiB NVRAM store path when `state_dir` is configured.
     pub fn nvram_store_for_profile(
         &self,
@@ -1146,6 +1200,30 @@ impl NativeBackend {
             Some(dir) => session_runtime::ProfileNvramStore::for_profile(dir, profile_id).map(Some),
             None => Ok(None),
         }
+    }
+
+    fn resolve_firmware_dir(&self) -> Result<PathBuf, CoreError> {
+        if let Some(ref dir) = self.firmware_dir {
+            return Ok(dir.clone());
+        }
+        let bundle: sidekernel_boot::SideKernelFirmwareBundle =
+            sidekernel_boot::discover_sidekernel_firmware().ok_or_else(|| {
+                CoreError::InvalidConfig(String::from(
+                    "SideKernelPayload.elf + edk2.lock firmware bundle not found",
+                ))
+            })?;
+        bundle
+            .payload_elf_path
+            .parent()
+            .map(PathBuf::from)
+            .ok_or_else(|| CoreError::InvalidConfig(String::from("invalid firmware bundle path")))
+    }
+
+    fn resolve_state_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.state_dir {
+            return dir.clone();
+        }
+        PathBuf::from("/var/lib/sidekernel")
     }
 }
 
@@ -1221,40 +1299,124 @@ impl ExecutionBackend for NativeBackend {
 
     async fn start(
         &self,
-        _profile: &OsProfile,
-        _progress_tx: Option<mpsc::Sender<BootProgress>>,
+        profile: &OsProfile,
+        progress_tx: Option<mpsc::Sender<BootProgress>>,
     ) -> Result<InstanceHandle, CoreError> {
-        Err(CoreError::UnsupportedBackend(String::from(
-            "NativeBackend live host kernel execution is intentionally disabled until Phase 3 isolated hardware verification",
-        )))
+        let has_sim_hook: bool = self
+            .runtime
+            .lock()
+            .map(|reg| reg.has_simulated_hook())
+            .unwrap_or(false);
+        if !self.allow_live_hardware && !has_sim_hook {
+            return Err(CoreError::UnsupportedBackend(String::from(
+                "NativeBackend live hardware execution requires explicit --allow-live-hardware opt-in",
+            )));
+        }
+        if !has_sim_hook && !self.kernel_device_ready() {
+            return Err(CoreError::InvalidConfig(String::from(
+                "/dev/sidekernel is not loaded on this host",
+            )));
+        }
+
+        if let Some(ref tx) = progress_tx {
+            let _ = tx
+                .send(BootProgress {
+                    stage: BootStage::AllocatingResources,
+                    fraction: 0.2,
+                })
+                .await;
+        }
+
+        let firmware_dir: PathBuf = self.resolve_firmware_dir()?;
+        let state_dir: PathBuf = self.resolve_state_dir();
+        let nvram_seed: Option<PathBuf> = self.nvram_seed_path.clone();
+        let extra_pci: Vec<String> = self.extra_pci_bdfs.clone();
+        let profile_clone: OsProfile = profile.clone();
+        let runtime_arc: Arc<Mutex<live_worker::NativeRuntimeRegistry>> = Arc::clone(&self.runtime);
+
+        if let Some(ref tx) = progress_tx {
+            let _ = tx
+                .send(BootProgress {
+                    stage: BootStage::InitializingFirmware,
+                    fraction: 0.5,
+                })
+                .await;
+        }
+
+        let launch_res: Result<(), CoreError> = tokio::task::spawn_blocking(move || {
+            let mut reg = runtime_arc.lock().map_err(|_| {
+                CoreError::InvalidConfig(String::from("NativeBackend runtime registry poisoned"))
+            })?;
+            reg.launch_worker(
+                profile_clone,
+                firmware_dir,
+                state_dir,
+                nvram_seed,
+                extra_pci,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::InvalidConfig(format!("launch task panicked: {e}")))?;
+
+        launch_res?;
+
+        if let Some(ref tx) = progress_tx {
+            let _ = tx
+                .send(BootProgress {
+                    stage: BootStage::StartingKernel,
+                    fraction: 0.85,
+                })
+                .await;
+            let _ = tx
+                .send(BootProgress {
+                    stage: BootStage::Ready,
+                    fraction: 1.0,
+                })
+                .await;
+        }
+
+        Ok(InstanceHandle {
+            profile_id: profile.id.clone(),
+            backend: BackendKind::Native,
+        })
     }
 
-    async fn stop(&self, _profile_id: &str, _mode: ShutdownMode) -> Result<(), CoreError> {
-        Err(CoreError::UnsupportedBackend(String::from(
-            "NativeBackend is not active yet",
-        )))
+    async fn stop(&self, profile_id: &str, mode: ShutdownMode) -> Result<(), CoreError> {
+        let handle_opt: Option<std::thread::JoinHandle<()>> = {
+            let mut reg = self.runtime.lock().map_err(|_| {
+                CoreError::InvalidConfig(String::from("NativeBackend runtime registry poisoned"))
+            })?;
+            reg.begin_stop_worker(profile_id, mode)?
+        };
+        if let Some(handle) = handle_opt {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+        if let Ok(mut reg) = self.runtime.lock() {
+            reg.finish_stopped_worker(profile_id);
+        }
+        Ok(())
     }
 
-    async fn reboot(&self, _profile_id: &str) -> Result<(), CoreError> {
-        Err(CoreError::UnsupportedBackend(String::from(
-            "NativeBackend is not active yet",
-        )))
+    async fn reboot(&self, profile_id: &str) -> Result<(), CoreError> {
+        let mut reg = self.runtime.lock().map_err(|_| {
+            CoreError::InvalidConfig(String::from("NativeBackend runtime registry poisoned"))
+        })?;
+        reg.request_reboot(profile_id)
     }
 
     async fn status(&self, profile_id: &str) -> Result<InstanceStatus, CoreError> {
-        Ok(InstanceStatus {
-            profile_id: profile_id.to_string(),
-            backend: BackendKind::Native,
-            state: InstanceState::Stopped,
-            display_width: 0,
-            display_height: 0,
-            last_error: None,
-        })
+        let mut reg = self.runtime.lock().map_err(|_| {
+            CoreError::InvalidConfig(String::from("NativeBackend runtime registry poisoned"))
+        })?;
+        Ok(reg.status_for(profile_id))
     }
 
     async fn send_input(&self, _profile_id: &str, _event: InputEvent) -> Result<(), CoreError> {
         Err(CoreError::UnsupportedBackend(String::from(
-            "NativeBackend is not active yet",
+            "NativeBackend software input forwarding is pending Direct/USB-passthrough integration",
         )))
     }
 }

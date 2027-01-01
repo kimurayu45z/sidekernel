@@ -3,9 +3,14 @@
 //! Exposes `org.sidekernel.Manager1` over D-Bus and orchestrates `NativeBackend`
 //! (zero-hypervisor bare-metal partitioning) or `MockBackend` (UI/dev), along with
 //! audited `SideKernelFirmwareBundle` discovery and per-profile persistent 256 KiB NVRAM.
+//!
+//! Safety gate: live `/dev/sidekernel` hardware execution requires explicit `--allow-live-hardware`
+//! opt-in so running `sidekerneld` without confirmation never touches host CPUs, RAM, or PCIe.
 
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use sidekernel_audio::AudioStreamSpec;
@@ -15,9 +20,13 @@ use sidekernel_backend_native::session_runtime::{
     CONTROL_PLANE_POLL_INTERVAL_MS, ProfileNvramStore,
 };
 use sidekernel_boot::{discover_sidekernel_firmware, discover_sidekernel_firmware_in};
-use sidekernel_core::{BackendKind, ExecutionBackend, HardwareInventory, InstanceStatus};
+use sidekernel_core::{
+    BackendKind, BootProgress, ExecutionBackend, HardwareInventory, InstanceState, InstanceStatus,
+    OsProfile, ShutdownMode,
+};
 use sidekernel_protocol::{DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
 use sidekernel_resource::discover_host_hardware;
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 use zbus::interface;
 
@@ -40,13 +49,36 @@ struct DaemonArgs {
     /// Optional persistent state directory storing per-profile `nvram_256k.bin` images.
     #[arg(long)]
     state_dir: Option<PathBuf>,
+
+    /// Optional pre-seeded 256 KiB authenticated `"SKNV"` NVRAM image used on first boot.
+    #[arg(long)]
+    nvram_seed: Option<PathBuf>,
+
+    /// Explicit PCIe BDFs (`0000:01:00.0`) to lease alongside `profile.resources.gpu_pci_address`.
+    #[arg(long = "pci")]
+    pci_bdfs: Vec<String>,
+
+    /// Explicit opt-in required before `NativeBackend` may open `/dev/sidekernel` and lease hardware.
+    #[arg(long, default_value_t = false)]
+    allow_live_hardware: bool,
+
+    /// Optional headless oneshot mode: launch a TOML `OsProfile` directly without requiring D-Bus,
+    /// monitor it until guest shutdown (`Stopped`) or `--timeout-secs`, and exit cleanly.
+    #[arg(long)]
+    run_profile: Option<PathBuf>,
+
+    /// Maximum seconds to wait for clean shutdown in `--run-profile` oneshot mode.
+    #[arg(long, default_value_t = 60)]
+    timeout_secs: u64,
 }
 
 struct ManagerService {
     backend: Arc<dyn ExecutionBackend>,
+    native_backend: Option<NativeBackend>,
     inventory: HardwareInventory,
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    allow_live_hardware: bool,
 }
 
 #[interface(name = "org.sidekernel.Manager1")]
@@ -79,6 +111,45 @@ impl ManagerService {
         }
     }
 
+    async fn instance_status_toml(&self, profile_id: String) -> Result<String, zbus::fdo::Error> {
+        let st: InstanceStatus = self
+            .backend
+            .status(&profile_id)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        toml::to_string(&st).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn start_profile_toml(&self, profile_toml: String) -> Result<String, zbus::fdo::Error> {
+        let profile: OsProfile = toml::from_str(&profile_toml)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid OsProfile TOML: {e}")))?;
+        let handle = self
+            .backend
+            .start(&profile, None)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        Ok(handle.profile_id)
+    }
+
+    async fn stop_profile(&self, profile_id: String, force: bool) -> Result<(), zbus::fdo::Error> {
+        let mode: ShutdownMode = if force {
+            ShutdownMode::Force
+        } else {
+            ShutdownMode::Graceful
+        };
+        self.backend
+            .stop(&profile_id, mode)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn reboot_profile(&self, profile_id: String) -> Result<(), zbus::fdo::Error> {
+        self.backend
+            .reboot(&profile_id)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
     async fn firmware_bundle_ready(&self) -> bool {
         match &self.firmware_dir {
             Some(dir) => discover_sidekernel_firmware_in(dir).is_some(),
@@ -101,7 +172,14 @@ impl ManagerService {
     }
 
     async fn kernel_device_ready(&self) -> bool {
-        NativeBackend::new().kernel_device_ready()
+        match &self.native_backend {
+            Some(nb) => nb.kernel_device_ready(),
+            None => NativeBackend::new().kernel_device_ready(),
+        }
+    }
+
+    async fn live_hardware_allowed(&self) -> bool {
+        self.allow_live_hardware
     }
 }
 
@@ -109,13 +187,91 @@ fn select_backend(
     name: &str,
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
-) -> (BackendKind, Arc<dyn ExecutionBackend>) {
+    nvram_seed: Option<PathBuf>,
+    pci_bdfs: Vec<String>,
+    allow_live_hardware: bool,
+) -> (
+    BackendKind,
+    Arc<dyn ExecutionBackend>,
+    Option<NativeBackend>,
+) {
     match name {
-        "native" => (
-            BackendKind::Native,
-            Arc::new(NativeBackend::with_paths(firmware_dir, state_dir)),
-        ),
-        _ => (BackendKind::Mock, Arc::new(MockBackend::default())),
+        "native" => {
+            let native: NativeBackend = NativeBackend::with_paths(firmware_dir, state_dir)
+                .with_nvram_seed(nvram_seed)
+                .with_extra_pci_bdfs(pci_bdfs)
+                .with_live_hardware(allow_live_hardware);
+            (BackendKind::Native, Arc::new(native.clone()), Some(native))
+        }
+        _ => (BackendKind::Mock, Arc::new(MockBackend::default()), None),
+    }
+}
+
+async fn run_oneshot_profile(
+    backend: Arc<dyn ExecutionBackend>,
+    native_backend: Option<NativeBackend>,
+    profile_path: PathBuf,
+    timeout_secs: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw: String = fs::read_to_string(&profile_path)?;
+    let profile: OsProfile = toml::from_str(&raw)?;
+    let (tx, mut rx): (mpsc::Sender<BootProgress>, mpsc::Receiver<BootProgress>) =
+        mpsc::channel(16);
+
+    let progress_task: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+        while let Some(p) = rx.recv().await {
+            tracing::info!(stage = ?p.stage, pct = (p.fraction * 100.0) as u32, "boot progress");
+        }
+    });
+
+    let handle = backend.start(&profile, Some(tx)).await?;
+    let _ = progress_task.await;
+    println!(
+        "[sidekerneld] Started profile '{}' via {:?} backend",
+        handle.profile_id, handle.backend
+    );
+
+    let deadline: Instant = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        let st: InstanceStatus = backend.status(&handle.profile_id).await?;
+        if matches!(st.state, InstanceState::Stopped | InstanceState::Failed) {
+            if let Some(ref nb) = native_backend
+                && let Some(tel) = nb.telemetry_for(&handle.profile_id)
+            {
+                println!(
+                    "[sidekerneld] Profile '{}' terminal state={:?} (uefi_skck={}, acpi_skck={}, committed_nvram_vars={:?}, reset_reason={:?}, last_error={:?})",
+                    handle.profile_id,
+                    st.state,
+                    tel.uefi_clock_serviced,
+                    tel.acpi_clock_serviced,
+                    tel.committed_nvram_var_count,
+                    tel.observed_reset_reason,
+                    st.last_error
+                );
+            } else {
+                println!(
+                    "[sidekerneld] Profile '{}' terminal state={:?} last_error={:?}",
+                    handle.profile_id, st.state, st.last_error
+                );
+            }
+            if st.state == InstanceState::Failed || st.last_error.is_some() {
+                return Err(format!(
+                    "profile '{}' exited with error: {:?}",
+                    handle.profile_id, st.last_error
+                )
+                .into());
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = backend.stop(&handle.profile_id, ShutdownMode::Force).await;
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for profile '{}' to stop",
+                handle.profile_id
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -126,15 +282,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let args: DaemonArgs = DaemonArgs::parse();
-    let (kind, backend): (BackendKind, Arc<dyn ExecutionBackend>) = select_backend(
+    let (kind, backend, native_backend): (
+        BackendKind,
+        Arc<dyn ExecutionBackend>,
+        Option<NativeBackend>,
+    ) = select_backend(
         &args.backend,
         args.firmware_dir.clone(),
         args.state_dir.clone(),
+        args.nvram_seed.clone(),
+        args.pci_bdfs.clone(),
+        args.allow_live_hardware,
     );
+
+    if let Some(profile_path) = args.run_profile {
+        tracing::info!(
+            backend = ?kind,
+            allow_live_hardware = args.allow_live_hardware,
+            profile = %profile_path.display(),
+            "Running sidekerneld in oneshot profile mode"
+        );
+        return run_oneshot_profile(backend, native_backend, profile_path, args.timeout_secs).await;
+    }
+
     let inventory: HardwareInventory = discover_host_hardware();
 
     tracing::info!(
         backend = ?kind,
+        allow_live_hardware = args.allow_live_hardware,
         cpus = inventory.cpu.logical_cpus,
         memory_mib = inventory.total_memory_mib,
         gpus = inventory.gpus.len(),
@@ -144,9 +319,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let service: ManagerService = ManagerService {
         backend,
+        native_backend,
         inventory,
         firmware_dir: args.firmware_dir,
         state_dir: args.state_dir,
+        allow_live_hardware: args.allow_live_hardware,
     };
 
     let connection_builder: zbus::connection::Builder<'_> = if args.session_bus {
@@ -174,46 +351,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use sidekernel_boot::{SIDEKERNEL_EDK2_LOCK_NAME, SIDEKERNEL_PAYLOAD_ELF_NAME};
+    use sidekernel_core::{BootSource, DetectedOs, ResourceAllocation};
 
     use super::*;
 
+    fn dummy_inventory() -> HardwareInventory {
+        HardwareInventory {
+            cpu: sidekernel_core::CpuTopology {
+                model_name: String::from("Test x86-64 CPU"),
+                logical_cpus: 16,
+                physical_cores: 8,
+                hardware_virt_supported: true,
+                iommu_enabled: true,
+            },
+            total_memory_mib: 32_768,
+            available_memory_mib: 24_576,
+            gpus: Vec::new(),
+            storage_devices: Vec::new(),
+        }
+    }
+
+    fn dummy_profile(id: &str) -> OsProfile {
+        let mut p: OsProfile = OsProfile::new(
+            String::from("Test OS"),
+            DetectedOs::Unknown,
+            BootSource::ExistingDisk {
+                disk_path: String::from("/dev/nvme0n1"),
+                read_only_probe: true,
+            },
+            ResourceAllocation {
+                cpu_count: 2,
+                memory_mib: 512,
+                gpu_pci_address: None,
+                secure_boot: true,
+                tpm2_enabled: false,
+            },
+        );
+        p.id = id.to_string();
+        p
+    }
+
     #[tokio::test]
-    async fn manager_service_reports_firmware_bundle_and_profile_nvram_readiness() {
+    async fn manager_service_reports_firmware_bundle_nvram_and_enforces_safety_gate() {
         let root: PathBuf =
-            std::env::temp_dir().join(format!("sidekernel-daemon-stage7b-{}", std::process::id()));
+            std::env::temp_dir().join(format!("sidekernel-daemon-stage12a-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fw_dir: PathBuf = root.join("fw");
         let state_dir: PathBuf = root.join("state");
         fs::create_dir_all(&fw_dir).expect("mkdir fw");
         fs::create_dir_all(&state_dir).expect("mkdir state");
 
-        let (kind, backend): (BackendKind, Arc<dyn ExecutionBackend>) =
-            select_backend("native", Some(fw_dir.clone()), Some(state_dir.clone()));
+        let (kind, backend, native_backend) = select_backend(
+            "native",
+            Some(fw_dir.clone()),
+            Some(state_dir.clone()),
+            None,
+            Vec::new(),
+            false,
+        );
         assert_eq!(kind, BackendKind::Native);
 
         let svc: ManagerService = ManagerService {
             backend,
-            inventory: HardwareInventory {
-                cpu: sidekernel_core::CpuTopology {
-                    model_name: String::from("Test x86-64 CPU"),
-                    logical_cpus: 16,
-                    physical_cores: 8,
-                    hardware_virt_supported: true,
-                    iommu_enabled: true,
-                },
-                total_memory_mib: 32_768,
-                available_memory_mib: 24_576,
-                gpus: Vec::new(),
-                storage_devices: Vec::new(),
-            },
+            native_backend,
+            inventory: dummy_inventory(),
             firmware_dir: Some(fw_dir.clone()),
             state_dir: Some(state_dir.clone()),
+            allow_live_hardware: false,
         };
 
-        // Before bundle files or NVRAM exist, both report false.
+        assert!(!svc.live_hardware_allowed().await);
         assert!(!svc.firmware_bundle_ready().await);
         assert!(!svc.profile_nvram_exists(String::from("win11-main")).await);
         assert_eq!(
@@ -221,7 +429,11 @@ mod tests {
             "Stopped"
         );
 
-        // Provision audited firmware bundle files + initialize per-profile NVRAM store.
+        // Safety gate: start_profile_toml MUST refuse when allow_live_hardware == false!
+        let prof_toml: String = toml::to_string(&dummy_profile("win11-main")).expect("toml");
+        assert!(svc.start_profile_toml(prof_toml).await.is_err());
+
+        // Provision firmware bundle files + initialize per-profile NVRAM store.
         fs::write(fw_dir.join(SIDEKERNEL_PAYLOAD_ELF_NAME), b"\x7FELF").expect("elf");
         fs::write(fw_dir.join(SIDEKERNEL_EDK2_LOCK_NAME), b"# lock").expect("lock");
         let store: ProfileNvramStore =
@@ -231,9 +443,45 @@ mod tests {
         assert!(svc.firmware_bundle_ready().await);
         assert!(svc.profile_nvram_exists(String::from("win11-main")).await);
         assert_eq!(svc.control_plane_poll_interval_ms().await, 1);
-        // Traversal attempt returns false cleanly.
         assert!(!svc.profile_nvram_exists(String::from("../etc")).await);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn manager_service_mock_backend_start_status_stop_round_trip() {
+        let (kind, backend, native_backend) =
+            select_backend("mock", None, None, None, Vec::new(), false);
+        assert_eq!(kind, BackendKind::Mock);
+        let svc: ManagerService = ManagerService {
+            backend,
+            native_backend,
+            inventory: dummy_inventory(),
+            firmware_dir: None,
+            state_dir: None,
+            allow_live_hardware: false,
+        };
+        let prof: OsProfile = dummy_profile("mock-test-1");
+        let prof_toml: String = toml::to_string(&prof).expect("toml");
+        let started_id: String = svc.start_profile_toml(prof_toml).await.expect("start mock");
+        assert_eq!(started_id, "mock-test-1");
+        assert_eq!(
+            svc.instance_state(String::from("mock-test-1")).await,
+            "Running"
+        );
+        let st_toml: String = svc
+            .instance_status_toml(String::from("mock-test-1"))
+            .await
+            .expect("status toml");
+        let decoded: InstanceStatus = toml::from_str(&st_toml).expect("parse status");
+        assert_eq!(decoded.state, InstanceState::Running);
+
+        svc.stop_profile(String::from("mock-test-1"), false)
+            .await
+            .expect("stop mock");
+        assert_eq!(
+            svc.instance_state(String::from("mock-test-1")).await,
+            "Stopped"
+        );
     }
 }

@@ -220,8 +220,12 @@ impl MmapPhysWindow {
         Ok(())
     }
 
-    /// Publishes an 80-byte `"SKCK"` v2 clock snapshot using strict `odd -> payload -> even`
+    /// Publishes an 80-byte `"SKCK"` v2 clock snapshot using strict `odd -> header+payload -> even`
     /// volatile memory writes + `SeqCst` fences (~30 ns critical section, zero syscalls).
+    ///
+    /// Self-contained (`R30-P2-01`): validates that `snap[16..20]` holds a non-zero even sequence
+    /// and writes both header words (`0..16`) and payload words (`20..80`) inside the odd-sequence
+    /// window so a caller does not depend on a prior `write_bytes()`.
     pub fn write_skck_snapshot_seqlock(&self, offset: usize, snap: &[u8; 80]) -> io::Result<()> {
         let end: usize = offset.checked_add(80).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "seqlock offset overflow")
@@ -233,6 +237,14 @@ impl MmapPhysWindow {
             ));
         }
         let even_seq: u32 = u32::from_le_bytes([snap[16], snap[17], snap[18], snap[19]]);
+        if even_seq == 0 || (even_seq & 1) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "write_skck_snapshot_seqlock requires non-zero even sequence, got {even_seq}"
+                ),
+            ));
+        }
         let odd_seq: u32 = even_seq.wrapping_sub(1);
 
         // SAFETY: `self.ptr` is 4 KiB aligned, `offset` is 4-byte aligned, and `offset + 80 <= self.len`.
@@ -241,7 +253,17 @@ impl MmapPhysWindow {
             let seq_ptr: *mut u32 = self.ptr.as_ptr().add(offset + 16).cast::<u32>();
             ptr::write_volatile(seq_ptr, odd_seq.to_le());
             fence(Ordering::SeqCst);
-            let mut rel: usize = 20;
+            let mut rel: usize = 0;
+            while rel < 16 {
+                let word: u32 =
+                    u32::from_le_bytes([snap[rel], snap[rel + 1], snap[rel + 2], snap[rel + 3]]);
+                ptr::write_volatile(
+                    self.ptr.as_ptr().add(offset + rel).cast::<u32>(),
+                    word.to_le(),
+                );
+                rel += 4;
+            }
+            rel = 20;
             while rel < 80 {
                 let word: u32 =
                     u32::from_le_bytes([snap[rel], snap[rel + 1], snap[rel + 2], snap[rel + 3]]);
@@ -557,18 +579,29 @@ mod tests {
         win.write_u32_release(28, 3).expect("write u32");
         assert_eq!(win.read_u32_acquire(28).expect("read u32"), 3);
 
+        // R30-P2-01: Self-contained write_skck_snapshot_seqlock onto a freshly zeroed page
+        // writes header 0..16 + payload 20..80, and rejects zero or odd sequences!
+        let mut bad_zero: [u8; 80] = [0u8; 80];
+        assert!(win.write_skck_snapshot_seqlock(0, &bad_zero).is_err());
+        bad_zero[16..20].copy_from_slice(&3u32.to_le_bytes());
+        assert!(win.write_skck_snapshot_seqlock(0, &bad_zero).is_err());
+
         let mut snap: [u8; 80] = [0u8; 80];
         snap[0..4].copy_from_slice(b"SKCK");
-        snap[16..20].copy_from_slice(&4u32.to_le_bytes());
-        snap[72..76].copy_from_slice(&1u32.to_le_bytes());
-        win.write_bytes(0, &snap).expect("init header");
+        snap[4..6].copy_from_slice(&2u16.to_le_bytes());
+        snap[8..16].copy_from_slice(&1u64.to_le_bytes());
         snap[16..20].copy_from_slice(&6u32.to_le_bytes());
         snap[72..76].copy_from_slice(&2u32.to_le_bytes());
-        win.write_skck_snapshot_seqlock(0, &snap).expect("seqlock");
+        win.write_skck_snapshot_seqlock(0, &snap)
+            .expect("self-contained seqlock");
 
         let mut readback: [u8; 80] = [0u8; 80];
         win.read_bytes(0, &mut readback).expect("readback");
         assert_eq!(&readback[0..4], b"SKCK");
+        assert_eq!(
+            u64::from_le_bytes(readback[8..16].try_into().expect("epoch")),
+            1
+        );
         assert_eq!(
             u32::from_le_bytes([readback[16], readback[17], readback[18], readback[19]]),
             6

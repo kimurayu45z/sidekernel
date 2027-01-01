@@ -100,6 +100,15 @@ Replaces the Stage 10 C prototype launcher with the production Rust orchestratio
 - **End-to-End Live Rust Verification (`bash tools/stage11-rust-live-uefi/run-stage11.sh`)**:
   - `NativePartitionSession::launch_live()` discovers `SideKernelPayload.elf` + `edk2.lock`, synthesizes ACPI 6.4 + PI HOBs + SMBIOS 3.0 + 1 GiB identity page tables + `"KSTG"` v1 on the fly inside live Linux 6.12, leases CPUs 1–2, 9 `memmap=` pools, and VT-d PCIe NVMe `0000:01:00.0`, stages `"KSTG"` via sealed `O_RDONLY` `memfd`, parks & starts CPUs 1–2, services live `1 ms` `PartitionControlPlane` ticks, automatically executes `SK_STOP + SK_RELEASE + SKRS=Reclaimed`, and atomically validates & commits post-shutdown 256 KiB `"SKNV"` NVRAM (`20` UEFI variables including guest-written `Sk10Live = "SK10_LIVE_OK"`) via `ProfileNvramStore::commit_post_shutdown()` (`online: 0-2`, `STAGE11_DMESG_FAULTS=0`, `STAGE11_ALL_PASS=1`).
 
+### Stage 12A Real `sidekerneld` Daemon & Dynamic Sysfs/Pool Discovery Proof (`tools/stage12a-daemon-live-uefi/`)
+
+Lifts the `NATIVE_UNIMPLEMENTED` stub in `NativeBackend` (`crates/backend-native/src/{host_plan.rs,live_worker.rs,lib.rs}`) and wires the production `sidekerneld` daemon and `sidekernelctl` CLI:
+
+- **Explicit Live Hardware Opt-In Safety Gate**: `NativeBackend::allow_live_hardware` defaults to `false`; running `sidekerneld --backend native` without `--allow-live-hardware` cleanly refuses with `CoreError::UnsupportedBackend`, preventing accidental host mutation.
+- **Zero-Hardcode Dynamic Discovery (`host_plan.rs`)**: Reads `/sys/module/sidekernel/parameters/ram_pools`, `/proc/cpuinfo` (excluding Host CPU 0 and its SMT siblings), ACPI `MCFG` / `/proc/iomem`, and `/sys/bus/pci/devices/<bdf>/{iommu_group,resource,class}` + parent bridge windows at launch time to synthesize `PartitionPlan`, `HobLayoutConfig`, and `UapiLeasePlan` automatically from a declarative TOML `OsProfile`.
+- **Dedicated `1 ms` OS Control-Plane Thread (`live_worker.rs`)**: Owns `NativePartitionSession` off the Tokio executor, streams `BootProgress`, enforces global single-session exclusivity, handles `ResetReason::{Cold,Warm}` automatic re-launch and `ResetReason::Shutdown` reclamation, and guards `R30-P2-02` against duplicate `force_stop()` after hardware reclamation.
+- **End-to-End Live Daemon Proof (`bash tools/stage12a-daemon-live-uefi/run-stage12a.sh`)**: Verified static-musl `sidekerneld` on live Debian Linux `6.12.123+deb13-amd64` + `sidekernel.ko` (`dry_run=0`): refused launch without `--allow-live-hardware`, then with `--allow-live-hardware` dynamically discovered all 9 pools + CPUs 1–2 + VT-d NVMe `0000:01:00.0`, booted the real 37-module `SideKernelPayload.elf`, serviced `SKCK` (`uefi_skck=2`), observed `SKRS` `Shutdown`, reclaimed CPUs (`online=0-2`), persisted `SK10_LIVE_OK` in `nvram_256k.bin` (`20` vars), and unloaded `sidekernel.ko` (`STAGE12A_DMESG_FAULTS=0`, `STAGE12A_ALL_PASS=1`).
+
 ### Future Bare-Metal Bring-Up Checklist
 
 Before ever loading `sidekernel.ko` on a dedicated test machine:
