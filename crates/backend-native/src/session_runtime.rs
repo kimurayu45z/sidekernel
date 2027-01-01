@@ -703,6 +703,14 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
                 .add_pci(*pci)
                 .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_PCI failed: {e:?}")))?;
         }
+        // Stage 12B: If a QEMU `bochs-display` (0x1234:0x1111) was leased in live mode, enable
+        // `PCI_COMMAND_MEMORY` and program its 16-bit VBE DISPI registers strictly AFTER
+        // `SK_ADD_PCI` (which runs FLR) so `FbGop.efi` and Windows BasicDisplay have an active LFB.
+        if shared_mem.is_live()
+            && let Some(gfx) = cfg.hob_layout.graphics
+        {
+            init_bochs_display_if_present(cfg.plan, gfx)?;
+        }
         kernel_session
             .stage_kstg(
                 uapi_generation,
@@ -981,6 +989,98 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
 
 fn read_le_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Programs QEMU `bochs-display` (`0x1234:0x1111`) VBE DISPI MMIO registers (`BAR2 + 0x500`)
+/// strictly after `SK_ADD_PCI`'s FLR so headless `-vga none` QEMU VMs output a live linear
+/// framebuffer (`1024x768x32`) to QMP `screendump`. Complete no-op on non-bochs hardware GPUs.
+fn init_bochs_display_if_present(
+    plan: &PartitionPlan,
+    gfx: sidekernel_payload::GraphicsInfoHob,
+) -> Result<(), CoreError> {
+    let (seg, bus, devfn): (u16, u8, u8) = gfx.display_bdf;
+    let bdf_str: String = format!("{seg:04x}:{bus:02x}:{:02x}.{}", devfn >> 3, devfn & 0x7);
+    let dev_dir: PathBuf = PathBuf::from("/sys/bus/pci/devices").join(&bdf_str);
+    let vendor: String = match fs::read_to_string(dev_dir.join("vendor")) {
+        Ok(s) => s.trim().to_ascii_lowercase(),
+        Err(_) => return Ok(()),
+    };
+    let device: String = match fs::read_to_string(dev_dir.join("device")) {
+        Ok(s) => s.trim().to_ascii_lowercase(),
+        Err(_) => return Ok(()),
+    };
+    if vendor != "0x1234" || device != "0x1111" {
+        return Ok(());
+    }
+
+    // Enable PCI_COMMAND_MEMORY (bit 1) in PCI config space offset 0x04 after FLR.
+    let cfg_file: File = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dev_dir.join("config"))
+        .map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!("open {bdf_str}/config failed: {e}"))
+        })?;
+    let mut cmd_bytes: [u8; 2] = [0u8; 2];
+    cfg_file
+        .read_exact_at(&mut cmd_bytes, 4)
+        .map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!("read {bdf_str} PCI_COMMAND failed: {e}"))
+        })?;
+    let cmd: u16 = u16::from_le_bytes(cmd_bytes) | 0x0002u16;
+    cfg_file
+        .write_all_at(&cmd.to_le_bytes(), 4)
+        .map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!("write {bdf_str} PCI_COMMAND failed: {e}"))
+        })?;
+
+    // Locate the 4 KiB DISPI MMIO register BAR (BAR2, distinct from the framebuffer BAR0).
+    let mmio_bar_base: u64 = plan
+        .devices
+        .iter()
+        .find(|d| d.segment == seg && d.bus == bus && d.devfn == devfn)
+        .and_then(|d| {
+            d.bars
+                .iter()
+                .find(|b| b.base != gfx.framebuffer_base && b.length == 0x1000)
+                .map(|b| b.base)
+        })
+        .ok_or_else(|| {
+            CoreError::InvalidConfig(format!(
+                "bochs-display {bdf_str} missing 4 KiB DISPI MMIO BAR2"
+            ))
+        })?;
+
+    let dev_mem: File = open_dev_mem().map_err(|e: std::io::Error| {
+        CoreError::InvalidConfig(format!("open /dev/mem for bochs-display failed: {e}"))
+    })?;
+    let win: MmapPhysWindow = MmapPhysWindow::map_fd(&dev_mem, mmio_bar_base, MMAP_PAGE_SIZE)
+        .map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!(
+                "mmap bochs-display MMIO BAR2 {mmio_bar_base:#x} failed: {e}"
+            ))
+        })?;
+
+    let w: u16 = u16::try_from(gfx.width)
+        .map_err(|_| CoreError::InvalidConfig(String::from("display width exceeds u16")))?;
+    let h: u16 = u16::try_from(gfx.height)
+        .map_err(|_| CoreError::InvalidConfig(String::from("display height exceeds u16")))?;
+    let write_dispi = |reg_off: usize, val: u16| -> Result<(), CoreError> {
+        win.write_u16_release(0x500 + reg_off, val)
+            .map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!("bochs DISPI write +{reg_off:#x} failed: {e}"))
+            })
+    };
+    write_dispi(8, 0x0000)?; // VBE_DISPI_INDEX_ENABLE (4) = 0
+    write_dispi(2, w)?; // VBE_DISPI_INDEX_XRES (1)
+    write_dispi(4, h)?; // VBE_DISPI_INDEX_YRES (2)
+    write_dispi(6, 32)?; // VBE_DISPI_INDEX_BPP (3)
+    write_dispi(12, w)?; // VBE_DISPI_INDEX_VIRT_WIDTH (6)
+    write_dispi(14, h)?; // VBE_DISPI_INDEX_VIRT_HEIGHT (7)
+    write_dispi(16, 0)?; // VBE_DISPI_INDEX_X_OFFSET (8)
+    write_dispi(18, 0)?; // VBE_DISPI_INDEX_Y_OFFSET (9)
+    write_dispi(8, 0x0041)?; // ENABLE | LFB_ENABLED
+    Ok(())
 }
 
 /// Acquire-first read of a 44-byte `"SKCK"` v2 guest mailbox: observes `PublishedRequestId`

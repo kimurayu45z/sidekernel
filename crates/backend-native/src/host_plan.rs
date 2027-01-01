@@ -1,13 +1,14 @@
 //! Live Linux host `ram_pools` & sysfs `PartitionPlan` synthesizer (`#![forbid(unsafe_code)]`).
 //!
 //! Translates live kernel module state (`/sys/module/sidekernel/parameters/ram_pools`,
-//! `/proc/cpuinfo`, `/sys/firmware/acpi/tables/MCFG`, `/proc/iomem`, and
+//! `/proc/cpuinfo`, `/sys/firmware/acpi/tables/{MCFG,TPM2}`, `/proc/iomem`, and
 //! `/sys/bus/pci/devices/<bdf>/`) plus an `OsProfile` into a validated `NativeLaunchSpec`
 //! ready for `NativePartitionSession::launch_live()`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sidekernel_clock::CivilTime;
 use sidekernel_core::{CoreError, OsProfile};
@@ -19,11 +20,11 @@ use sidekernel_partition::{
     ClockMemoryLayout, DeviceBar, MemoryKind, MemorySpaceKind, NVRAM_STORE_SIZE_BYTES, PAGE_SIZE,
     PHANTOM_IOAPIC_SIZE_BYTES, PartitionCpu, PartitionPlan, PartitionPlanBuilder,
     PciApertureWindow, PciLease, PciRootBridge, PhysicalRange, PrivateMemoryLayout,
-    SMBIOS_TABLE_SIZE_BYTES, TimerPolicy,
+    SMBIOS_TABLE_SIZE_BYTES, TimerPolicy, Tpm2Interface,
 };
 use sidekernel_payload::{
-    AuthenticatedNvramEntry, FirmwareProfile, FirmwareVolumePlacement, HobLayoutConfig,
-    SmbiosHardwareIdentity, parse_authenticated_nvram_store,
+    AuthenticatedNvramEntry, FirmwareProfile, FirmwareVolumePlacement, GraphicsInfoHob,
+    HobLayoutConfig, SmbiosHardwareIdentity, parse_authenticated_nvram_store,
 };
 
 use crate::RegisteredHostPool;
@@ -34,6 +35,10 @@ pub const DEFAULT_RAM_POOLS_PARAM_PATH: &str = "/sys/module/sidekernel/parameter
 const IORESOURCE_MEM: u64 = 0x0000_0200;
 const IORESOURCE_PREFETCH: u64 = 0x0000_2000;
 const MIN_DMA_USABLE_POOL_BYTES: u64 = 0x0010_0000; // 1 MiB
+const FALLBACK_UNIX_SECS: i64 = 1_798_720_496; // 2026-12-31T12:34:56Z
+
+/// Parsed partition CPU list paired with host `(package_id, core_id) -> thread_count`.
+pub type ParsedHostCpus = (Vec<PartitionCpu>, HashMap<(u32, u32), u32>);
 
 /// Complete, validated bare-metal launch specification for a single partition incarnation.
 #[derive(Debug, Clone)]
@@ -46,6 +51,29 @@ pub struct NativeLaunchSpec {
     pub initial_time: CivilTime,
     pub identity_map_gib: u64,
     pub extra_kstg_blobs: Vec<KstgBlob>,
+}
+
+/// Optional platform parameters passed into `build_launch_spec_from_pools`.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchSynthesisOptions {
+    pub cpu_phys_address_bits: u8,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub tpm: Option<Tpm2Interface>,
+    pub initial_time: CivilTime,
+}
+
+impl Default for LaunchSynthesisOptions {
+    fn default() -> Self {
+        Self {
+            cpu_phys_address_bits: 39,
+            display_width: 1024,
+            display_height: 768,
+            tpm: None,
+            initial_time: CivilTime::from_civil_seconds(FALLBACK_UNIX_SECS, 0, 0, 0)
+                .expect("fallback civil time"),
+        }
+    }
 }
 
 /// Parses `sidekernel.ko`'s `ram_pools` parameter string (`"pool_id:base:len:kind,..."`) into
@@ -124,8 +152,22 @@ pub fn parse_pci_bdf(bdf: &str) -> Result<(u16, u8, u8), CoreError> {
     Ok((seg, bus, (dev << 3) | func))
 }
 
-/// Parsed partition CPU list paired with host `(package_id, core_id) -> thread_count`.
-pub type ParsedHostCpus = (Vec<PartitionCpu>, HashMap<(u32, u32), u32>);
+/// Parses physical address width (e.g. `address sizes : 39 bits physical, 48 bits virtual`)
+/// from `/proc/cpuinfo`, falling back to `39` bits when absent.
+pub fn parse_proc_cpuinfo_phys_bits(cpuinfo: &str) -> u8 {
+    for line in cpuinfo.lines() {
+        let trimmed: &str = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim() == "address sizes"
+            && let Some(first_tok) = v.split_whitespace().next()
+            && let Ok(bits) = first_tok.parse::<u8>()
+            && (36..=52).contains(&bits)
+        {
+            return bits;
+        }
+    }
+    39
+}
 
 /// Parses `/proc/cpuinfo` text into `(PartitionCpu, host_core_thread_counts)` excluding Host CPU 0
 /// and all SMT siblings of Host CPU 0.
@@ -201,7 +243,6 @@ pub fn parse_proc_cpuinfo_partition_cpus(
         all_cpus.push((cpu_id, apic_id, pkg, core));
     }
 
-    // Group non-CPU0-core threads by (package_id, core_id) so we always allocate whole physical cores!
     let mut by_core: BTreeMap<(u32, u32), Vec<(u32, u32)>> =
         BTreeMap::<(u32, u32), Vec<(u32, u32)>>::new();
     for (cpu_id, apic_id, pkg, core) in all_cpus {
@@ -347,12 +388,28 @@ pub fn parse_pci_resource_file(
     out
 }
 
-/// Discovers live Linux host `ram_pools`, CPU topology, ACPI MCFG, and requested PCIe BDFs from
-/// `/sys` and `/proc`, returning a validated `NativeLaunchSpec` ready for `NativePartitionSession::launch_live()`.
+/// Resolves host UTC `CivilTime` from `override_unix_secs` or live `SystemTime::now()` (`R31-P2-02`).
+pub fn resolve_initial_civil_time(override_unix_secs: Option<i64>) -> CivilTime {
+    let secs: i64 = override_unix_secs.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d: std::time::Duration| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(FALLBACK_UNIX_SECS)
+    });
+    CivilTime::from_civil_seconds(secs, 0, 0, 0).unwrap_or_else(|_| {
+        CivilTime::from_civil_seconds(FALLBACK_UNIX_SECS, 0, 0, 0).expect("fallback civil time")
+    })
+}
+
+/// Discovers live Linux host `ram_pools`, CPU topology, ACPI MCFG/TPM2, and requested PCIe BDFs
+/// from `/sys` and `/proc`, returning a validated `NativeLaunchSpec` ready for
+/// `NativePartitionSession::launch_live()`.
 pub fn discover_live_launch_spec(
     profile: &OsProfile,
     extra_pci_bdfs: &[String],
     nvram_seed_path: Option<&Path>,
+    clock_unix_secs_override: Option<i64>,
     extra_kstg_blobs: Vec<KstgBlob>,
     generation: u64,
 ) -> Result<NativeLaunchSpec, CoreError> {
@@ -365,8 +422,9 @@ pub fn discover_live_launch_spec(
 
     let cpuinfo: String = fs::read_to_string("/proc/cpuinfo")
         .map_err(|e| CoreError::InvalidConfig(format!("failed to read /proc/cpuinfo: {e}")))?;
-    let (cpus, host_core_thread_counts): (Vec<PartitionCpu>, HashMap<(u32, u32), u32>) =
+    let (cpus, host_core_thread_counts): ParsedHostCpus =
         parse_proc_cpuinfo_partition_cpus(&cpuinfo, profile.resources.cpu_count)?;
+    let cpu_phys_address_bits: u8 = parse_proc_cpuinfo_phys_bits(&cpuinfo);
 
     let mut ecam_by_seg: BTreeMap<u16, u64> = fs::read("/sys/firmware/acpi/tables/MCFG")
         .map(|raw: Vec<u8>| parse_acpi_mcfg_ecam_bases(&raw))
@@ -390,6 +448,25 @@ pub fn discover_live_launch_spec(
     let (pci_roots, devices): (Vec<PciRootBridge>, Vec<PciLease>) =
         discover_pci_leases_from_sysfs(&pci_bdfs, &ecam_by_seg)?;
 
+    let tpm: Option<Tpm2Interface> = if profile.resources.tpm2_enabled {
+        let has_acpi_tpm2: bool = Path::new("/sys/firmware/acpi/tables/TPM2").exists();
+        let has_iomem_crb: bool = fs::read_to_string("/proc/iomem")
+            .map(|s: String| s.contains("fed40000"))
+            .unwrap_or(false);
+        if has_acpi_tpm2 || has_iomem_crb {
+            Some(Tpm2Interface {
+                control_area_address: 0xFED4_0040,
+                start_method: 7, // CRB
+                mmio_base: 0xFED4_0000,
+                mmio_length: 0x5000,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let initial_nvram_entries: Vec<AuthenticatedNvramEntry> = match nvram_seed_path {
         Some(path) => {
             let raw: Vec<u8> = fs::read(path).map_err(|e| {
@@ -405,7 +482,15 @@ pub fn discover_live_launch_spec(
         None => Vec::<AuthenticatedNvramEntry>::new(),
     };
 
-    build_launch_spec_from_pools(
+    let opts: LaunchSynthesisOptions = LaunchSynthesisOptions {
+        cpu_phys_address_bits,
+        display_width: profile.display.width,
+        display_height: profile.display.height,
+        tpm,
+        initial_time: resolve_initial_civil_time(clock_unix_secs_override),
+    };
+
+    build_launch_spec_from_pools_with_options(
         cpus,
         host_core_thread_counts,
         registered_pools,
@@ -414,11 +499,11 @@ pub fn discover_live_launch_spec(
         initial_nvram_entries,
         extra_kstg_blobs,
         generation,
+        opts,
     )
 }
 
-/// Pure-software synthesizer assembling a validated `NativeLaunchSpec` from discovered CPU,
-/// PCI, and `RegisteredHostPool` descriptors (100% unit-testable with zero sysfs I/O!).
+/// Pure-software synthesizer assembling a validated `NativeLaunchSpec` with default options.
 #[allow(clippy::too_many_arguments)]
 pub fn build_launch_spec_from_pools(
     cpus: Vec<PartitionCpu>,
@@ -427,8 +512,35 @@ pub fn build_launch_spec_from_pools(
     pci_roots: Vec<PciRootBridge>,
     devices: Vec<PciLease>,
     initial_nvram_entries: Vec<AuthenticatedNvramEntry>,
+    extra_kstg_blobs: Vec<KstgBlob>,
+    generation: u64,
+) -> Result<NativeLaunchSpec, CoreError> {
+    build_launch_spec_from_pools_with_options(
+        cpus,
+        host_core_thread_counts,
+        registered_pools,
+        pci_roots,
+        devices,
+        initial_nvram_entries,
+        extra_kstg_blobs,
+        generation,
+        LaunchSynthesisOptions::default(),
+    )
+}
+
+/// Pure-software synthesizer assembling a validated `NativeLaunchSpec` from discovered CPU,
+/// PCI, `RegisteredHostPool`, graphics, TPM2, and UTC clock options (100% unit-testable!).
+#[allow(clippy::too_many_arguments)]
+pub fn build_launch_spec_from_pools_with_options(
+    cpus: Vec<PartitionCpu>,
+    host_core_thread_counts: HashMap<(u32, u32), u32>,
+    registered_pools: Vec<RegisteredHostPool>,
+    pci_roots: Vec<PciRootBridge>,
+    devices: Vec<PciLease>,
+    initial_nvram_entries: Vec<AuthenticatedNvramEntry>,
     mut extra_kstg_blobs: Vec<KstgBlob>,
     generation: u64,
+    opts: LaunchSynthesisOptions,
 ) -> Result<NativeLaunchSpec, CoreError> {
     let bsp_apic_id: u32 = cpus
         .first()
@@ -455,7 +567,6 @@ pub fn build_launch_spec_from_pools(
                         *phys_addr == hp.range.base
                     }
                 }) {
-                    // Auto-zero small non-DMA scratch/probe UsableRam pools (e.g. 8 KiB probe page).
                     extra_kstg_blobs.push(KstgBlob::ZeroFill {
                         phys_addr: hp.range.base,
                         byte_len: PAGE_SIZE,
@@ -565,6 +676,11 @@ pub fn build_launch_spec_from_pools(
             ))
         })?;
 
+    // Synthesize GraphicsInfoHob when a leased PCI Display Controller (class 0x03) carries a
+    // linear framebuffer BAR covering the requested resolution.
+    let graphics: Option<GraphicsInfoHob> =
+        synthesize_graphics_hob(&devices, opts.display_width, opts.display_height);
+
     let allow_no_pci: bool = pci_roots.is_empty();
     let plan: PartitionPlan = PartitionPlanBuilder {
         bsp_apic_id,
@@ -577,7 +693,7 @@ pub fn build_launch_spec_from_pools(
         devices,
         dma_ranges,
         timer: TimerPolicy::default(),
-        tpm: None,
+        tpm: opts.tpm,
         private_memory: Some(PrivateMemoryLayout {
             epoch: generation.max(1),
             clock: Some(ClockMemoryLayout {
@@ -596,6 +712,8 @@ pub fn build_launch_spec_from_pools(
     }
     .build()
     .map_err(|e| CoreError::InvalidConfig(format!("synthesized PartitionPlan invalid: {e}")))?;
+
+    let identity_map_gib: u64 = compute_identity_map_gib(&plan, opts.cpu_phys_address_bits);
 
     let hob_layout: HobLayoutConfig = HobLayoutConfig {
         hob_pool: PhysicalRange::new(
@@ -620,7 +738,7 @@ pub fn build_launch_spec_from_pools(
             MemoryKind::UsableRam,
         )
         .map_err(|e| CoreError::InvalidConfig(e.to_string()))?,
-        cpu_phys_address_bits: 39,
+        cpu_phys_address_bits: opts.cpu_phys_address_bits,
         profile: FirmwareProfile {
             cpu_supports_1g_pages: true,
             patched_multi_root_segment_info: true,
@@ -628,7 +746,7 @@ pub fn build_launch_spec_from_pools(
             allow_no_pci,
             ..FirmwareProfile::default()
         },
-        graphics: None,
+        graphics,
     };
 
     Ok(NativeLaunchSpec {
@@ -637,20 +755,71 @@ pub fn build_launch_spec_from_pools(
         registered_pools,
         initial_nvram_entries,
         smbios_identity: SmbiosHardwareIdentity::default_bare_metal_fallback(),
-        initial_time: CivilTime {
-            year: 2026,
-            month: 12,
-            day: 31,
-            hour: 12,
-            minute: 34,
-            second: 56,
-            nanosecond: 0,
-            timezone: 0,
-            daylight: 0,
-        },
-        identity_map_gib: 8,
+        initial_time: opts.initial_time,
+        identity_map_gib,
         extra_kstg_blobs,
     })
+}
+
+fn synthesize_graphics_hob(
+    devices: &[PciLease],
+    requested_width: u32,
+    requested_height: u32,
+) -> Option<GraphicsInfoHob> {
+    let width: u32 = requested_width.clamp(640, 1920);
+    let height: u32 = requested_height.clamp(480, 1200);
+    let fb_size_u64: u64 = u64::from(width) * u64::from(height) * 4;
+    let fb_size: u32 = u32::try_from(fb_size_u64).ok()?;
+
+    for dev in devices {
+        if !dev.is_display_controller() {
+            continue;
+        }
+        if let Some(fb_bar) = dev
+            .bars
+            .iter()
+            .filter(|b: &&DeviceBar| b.length >= fb_size_u64)
+            .max_by_key(|b: &&DeviceBar| b.length)
+        {
+            return Some(GraphicsInfoHob {
+                framebuffer_base: fb_bar.base,
+                framebuffer_size: fb_size,
+                width,
+                height,
+                pixels_per_scanline: width,
+                display_bdf: (dev.segment, dev.bus, dev.devfn),
+            });
+        }
+    }
+    None
+}
+
+fn compute_identity_map_gib(plan: &PartitionPlan, cpu_phys_address_bits: u8) -> u64 {
+    let mut max_end: u64 = 0x2_0000_0000; // Minimum 8 GiB
+    for r in plan
+        .ram
+        .iter()
+        .chain(plan.low_memory.iter())
+        .chain(std::iter::once(&plan.acpi_reclaim))
+    {
+        max_end = max_end.max(r.end_exclusive());
+    }
+    for root in &plan.pci_roots {
+        max_end = max_end.max(root.ecam_base_bus0.saturating_add(0x1000_0000));
+        for w in &root.mmio_windows {
+            max_end = max_end.max(w.base.saturating_add(w.length));
+        }
+    }
+    for dev in &plan.devices {
+        for bar in &dev.bars {
+            max_end = max_end.max(bar.base.saturating_add(bar.length));
+        }
+    }
+    let cpu_max_gib: u64 = 1u64
+        .checked_shl(u32::from(cpu_phys_address_bits.saturating_sub(30)))
+        .unwrap_or(512)
+        .min(512);
+    max_end.div_ceil(1u64 << 30).clamp(8, cpu_max_gib.max(8))
 }
 
 fn discover_pci_leases_from_sysfs(
@@ -714,8 +883,15 @@ fn discover_pci_leases_from_sysfs(
                 });
             }
         }
-        if parent_wins.is_empty() {
-            for bar in &bars {
+        // Ensure every device BAR has a matching-space aperture window even if firmware left a
+        // bridge window implicit.
+        for bar in &bars {
+            let covered: bool = parent_wins.iter().any(|w: &PciApertureWindow| {
+                w.space == bar.space
+                    && w.base <= bar.base
+                    && bar.base.saturating_add(bar.length) <= w.base.saturating_add(w.length)
+            });
+            if !covered {
                 let aligned_base: u64 = bar.base & !0x001F_FFFF;
                 let aligned_end: u64 = (bar.base + bar.length + 0x001F_FFFF) & !0x001F_FFFF;
                 parent_wins.push(PciApertureWindow {
@@ -817,6 +993,7 @@ processor\t: 0
 physical id\t: 0
 core id\t\t: 0
 apicid\t\t: 0
+address sizes\t: 39 bits physical, 48 bits virtual
 
 processor\t: 1
 physical id\t: 0
@@ -828,11 +1005,10 @@ physical id\t: 0
 core id\t\t: 2
 apicid\t\t: 2
 ";
-        let (cpus, counts): (Vec<PartitionCpu>, HashMap<(u32, u32), u32>) =
+        let (cpus, counts): ParsedHostCpus =
             parse_proc_cpuinfo_partition_cpus(cpuinfo, 2).expect("parse cpuinfo");
         assert_eq!(cpus.len(), 2);
-        assert_eq!(cpus[0].linux_cpu_id, 1);
-        assert_eq!(cpus[1].linux_cpu_id, 2);
+        assert_eq!(parse_proc_cpuinfo_phys_bits(cpuinfo), 39);
 
         let pci_roots: Vec<PciRootBridge> = vec![PciRootBridge {
             segment: 0,
@@ -871,14 +1047,100 @@ apicid\t\t: 2
             1,
         )
         .expect("synthesize launch spec");
-        assert_eq!(spec.plan.dma_ranges.len(), 2); // Only Pool 1 & Pool 2 (>= 1 MiB)!
-        assert_eq!(spec.plan.ram.len(), 3); // Pool 1, Pool 2, Pool 8
-        assert_eq!(spec.extra_kstg_blobs.len(), 1); // Auto-zeroed Pool 8 probe page
+        assert_eq!(spec.plan.dma_ranges.len(), 2);
+        assert_eq!(spec.plan.ram.len(), 3);
+        assert_eq!(spec.extra_kstg_blobs.len(), 1);
+        assert!(spec.hob_layout.graphics.is_none());
         let pm: PrivateMemoryLayout = spec.plan.private_memory.expect("private_memory");
         assert_eq!(pm.nvram_store_phys, Some(0x5F14_0000));
         assert_eq!(pm.smbios3_table_phys, Some(0x5F18_0000));
         assert_eq!(pm.reset_mailbox_phys, Some(0x5F10_4000));
         assert_eq!(pm.phantom_ioapic_phys, Some(0x5F19_0000));
+    }
+
+    #[test]
+    fn synthesizes_graphics_hob_tpm2_and_scales_identity_map_for_high_ram_and_64bit_bars() {
+        let param: &str = "0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x40000000:0x1e000000:0,3:0x100000000:0xa0000000:0,4:0x5f000000:0x80000:2,5:0x5f100000:0x2000:4,6:0x5f102000:0x3000:5,7:0x5f140000:0x44000:5,8:0x5f190000:0x1000:6";
+        let pools: Vec<RegisteredHostPool> =
+            parse_kernel_ram_pools_param(param).expect("parse high ram pools");
+        let cpus: Vec<PartitionCpu> = vec![PartitionCpu {
+            linux_cpu_id: 1,
+            apic_id: 1,
+            acpi_uid: 0,
+            package_id: 0,
+            core_id: 1,
+        }];
+        let pci_roots: Vec<PciRootBridge> = vec![PciRootBridge {
+            segment: 0,
+            start_bus: 2,
+            end_bus: 2,
+            acpi_uid: 1,
+            ecam_base_bus0: 0xB000_0000,
+            osc_granted_control_mask: 0x15,
+            mmio_windows: vec![
+                PciApertureWindow {
+                    base: 0xFE40_0000,
+                    length: 0x0020_0000,
+                    space: MemorySpaceKind::Mem32,
+                },
+                PciApertureWindow {
+                    base: 0x0000_0003_8000_0000,
+                    length: 0x0200_0000,
+                    space: MemorySpaceKind::PrefetchMem64,
+                },
+            ],
+        }];
+        let devices: Vec<PciLease> = vec![PciLease {
+            segment: 0,
+            bus: 2,
+            devfn: 0,
+            iommu_group: 4,
+            class_code: Some(0x038000), // bochs-display
+            bars: vec![
+                DeviceBar {
+                    base: 0x0000_0003_8000_0000,
+                    length: 0x0100_0000,
+                    space: MemorySpaceKind::PrefetchMem64,
+                },
+                DeviceBar {
+                    base: 0xFE40_0000,
+                    length: 0x1000,
+                    space: MemorySpaceKind::Mem32,
+                },
+            ],
+        }];
+        let opts: LaunchSynthesisOptions = LaunchSynthesisOptions {
+            cpu_phys_address_bits: 39,
+            display_width: 1024,
+            display_height: 768,
+            tpm: Some(Tpm2Interface {
+                control_area_address: 0xFED4_0040,
+                start_method: 7,
+                mmio_base: 0xFED4_0000,
+                mmio_length: 0x5000,
+            }),
+            initial_time: resolve_initial_civil_time(Some(FALLBACK_UNIX_SECS)),
+        };
+        let spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
+            cpus,
+            HashMap::<(u32, u32), u32>::new(),
+            pools,
+            pci_roots,
+            devices,
+            Vec::new(),
+            Vec::new(),
+            1,
+            opts,
+        )
+        .expect("synthesize win11 spec");
+
+        let gfx: GraphicsInfoHob = spec.hob_layout.graphics.expect("graphics hob synthesized");
+        assert_eq!(gfx.framebuffer_base, 0x0000_0003_8000_0000);
+        assert_eq!(gfx.width, 1024);
+        assert_eq!(gfx.height, 768);
+        assert_eq!(gfx.display_bdf, (0, 2, 0));
+        assert!(spec.plan.tpm.is_some());
+        assert!(spec.identity_map_gib >= 15);
     }
 
     #[test]

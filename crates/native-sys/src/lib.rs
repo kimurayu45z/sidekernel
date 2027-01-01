@@ -199,6 +199,29 @@ impl MmapPhysWindow {
         Ok(u32::from_le(val))
     }
 
+    /// `Release` fence followed by an aligned volatile `u16` store and `SeqCst` fence.
+    ///
+    /// Used for 16-bit MMIO register programming (such as QEMU `bochs-display` VBE DISPI).
+    pub fn write_u16_release(&self, offset: usize, value: u16) -> io::Result<()> {
+        let end: usize = offset.checked_add(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "write_u16 offset overflow")
+        })?;
+        if !offset.is_multiple_of(2) || end > self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_u16_release unaligned or out of bounds",
+            ));
+        }
+        fence(Ordering::Release);
+        // SAFETY: `self.ptr` is 4 KiB aligned and `offset` is 2-byte aligned with `offset + 2 <= self.len`.
+        #[allow(unsafe_code)]
+        unsafe {
+            ptr::write_volatile(self.ptr.as_ptr().add(offset).cast::<u16>(), value.to_le());
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
     /// `Release` fence followed by an aligned volatile `u32` store and `SeqCst` fence.
     pub fn write_u32_release(&self, offset: usize, value: u32) -> io::Result<()> {
         let end: usize = offset.checked_add(4).ok_or_else(|| {
@@ -578,6 +601,11 @@ mod tests {
 
         win.write_u32_release(28, 3).expect("write u32");
         assert_eq!(win.read_u32_acquire(28).expect("read u32"), 3);
+        win.write_u16_release(0x502, 1024).expect("write u16");
+        let mut u16_bytes: [u8; 2] = [0u8; 2];
+        win.read_bytes(0x502, &mut u16_bytes).expect("read u16");
+        assert_eq!(u16::from_le_bytes(u16_bytes), 1024);
+        assert!(win.write_u16_release(0x503, 1024).is_err());
 
         // R30-P2-01: Self-contained write_skck_snapshot_seqlock onto a freshly zeroed page
         // writes header 0..16 + payload 20..80, and rejects zero or odd sequences!

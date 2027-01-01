@@ -54,6 +54,10 @@ struct DaemonArgs {
     #[arg(long)]
     nvram_seed: Option<PathBuf>,
 
+    /// Optional deterministic UTC Unix seconds override for `SKCK` initial clock anchor.
+    #[arg(long)]
+    clock_unix_secs: Option<i64>,
+
     /// Explicit PCIe BDFs (`0000:01:00.0`) to lease alongside `profile.resources.gpu_pci_address`.
     #[arg(long = "pci")]
     pci_bdfs: Vec<String>,
@@ -70,6 +74,11 @@ struct DaemonArgs {
     /// Maximum seconds to wait for clean shutdown in `--run-profile` oneshot mode.
     #[arg(long, default_value_t = 60)]
     timeout_secs: u64,
+
+    /// In `--run-profile` oneshot mode, treat reaching `--timeout-secs` followed by a clean
+    /// host `stop(Force)` reclamation as success (useful for interactive OS GUI smoke runs).
+    #[arg(long, default_value_t = false)]
+    stop_on_timeout_ok: bool,
 }
 
 struct ManagerService {
@@ -188,6 +197,7 @@ fn select_backend(
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     nvram_seed: Option<PathBuf>,
+    clock_unix_secs: Option<i64>,
     pci_bdfs: Vec<String>,
     allow_live_hardware: bool,
 ) -> (
@@ -199,6 +209,7 @@ fn select_backend(
         "native" => {
             let native: NativeBackend = NativeBackend::with_paths(firmware_dir, state_dir)
                 .with_nvram_seed(nvram_seed)
+                .with_initial_clock_unix_secs(clock_unix_secs)
                 .with_extra_pci_bdfs(pci_bdfs)
                 .with_live_hardware(allow_live_hardware);
             (BackendKind::Native, Arc::new(native.clone()), Some(native))
@@ -212,6 +223,7 @@ async fn run_oneshot_profile(
     native_backend: Option<NativeBackend>,
     profile_path: PathBuf,
     timeout_secs: u64,
+    stop_on_timeout_ok: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raw: String = fs::read_to_string(&profile_path)?;
     let profile: OsProfile = toml::from_str(&raw)?;
@@ -264,10 +276,32 @@ async fn run_oneshot_profile(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let _ = backend.stop(&handle.profile_id, ShutdownMode::Force).await;
+            backend
+                .stop(&handle.profile_id, ShutdownMode::Force)
+                .await?;
+            let final_st: InstanceStatus = backend.status(&handle.profile_id).await?;
+            if let Some(ref nb) = native_backend
+                && let Some(tel) = nb.telemetry_for(&handle.profile_id)
+            {
+                println!(
+                    "[sidekerneld] Profile '{}' stopped after {timeout_secs}s (state={:?}, uefi_skck={}, acpi_skck={}, committed_nvram_vars={:?}, last_error={:?})",
+                    handle.profile_id,
+                    final_st.state,
+                    tel.uefi_clock_serviced,
+                    tel.acpi_clock_serviced,
+                    tel.committed_nvram_var_count,
+                    final_st.last_error
+                );
+            }
+            if stop_on_timeout_ok
+                && final_st.state == InstanceState::Stopped
+                && final_st.last_error.is_none()
+            {
+                return Ok(());
+            }
             return Err(format!(
-                "timed out after {timeout_secs}s waiting for profile '{}' to stop",
-                handle.profile_id
+                "timed out after {timeout_secs}s waiting for profile '{}' to stop (state={:?}, err={:?})",
+                handle.profile_id, final_st.state, final_st.last_error
             )
             .into());
         }
@@ -291,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.firmware_dir.clone(),
         args.state_dir.clone(),
         args.nvram_seed.clone(),
+        args.clock_unix_secs,
         args.pci_bdfs.clone(),
         args.allow_live_hardware,
     );
@@ -302,7 +337,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             profile = %profile_path.display(),
             "Running sidekerneld in oneshot profile mode"
         );
-        return run_oneshot_profile(backend, native_backend, profile_path, args.timeout_secs).await;
+        return run_oneshot_profile(
+            backend,
+            native_backend,
+            profile_path,
+            args.timeout_secs,
+            args.stop_on_timeout_ok,
+        )
+        .await;
     }
 
     let inventory: HardwareInventory = discover_host_hardware();
@@ -407,6 +449,7 @@ mod tests {
             Some(fw_dir.clone()),
             Some(state_dir.clone()),
             None,
+            None,
             Vec::new(),
             false,
         );
@@ -451,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn manager_service_mock_backend_start_status_stop_round_trip() {
         let (kind, backend, native_backend) =
-            select_backend("mock", None, None, None, Vec::new(), false);
+            select_backend("mock", None, None, None, None, Vec::new(), false);
         assert_eq!(kind, BackendKind::Mock);
         let svc: ManagerService = ManagerService {
             backend,

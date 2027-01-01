@@ -91,6 +91,7 @@ echo "[PASS] Stage12A 1/4: sidekerneld refused live hardware without --allow-liv
   --firmware-dir /work/fw \
   --state-dir /work/state \
   --nvram-seed /work/nvram_seed_256k.bin \
+  --clock-unix-secs 1798720496 \
   --pci 0000:01:00.0 \
   --run-profile /work/profile.toml \
   --timeout-secs 35

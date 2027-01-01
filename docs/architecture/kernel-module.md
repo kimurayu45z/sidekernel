@@ -109,6 +109,18 @@ Lifts the `NATIVE_UNIMPLEMENTED` stub in `NativeBackend` (`crates/backend-native
 - **Dedicated `1 ms` OS Control-Plane Thread (`live_worker.rs`)**: Owns `NativePartitionSession` off the Tokio executor, streams `BootProgress`, enforces global single-session exclusivity, handles `ResetReason::{Cold,Warm}` automatic re-launch and `ResetReason::Shutdown` reclamation, and guards `R30-P2-02` against duplicate `force_stop()` after hardware reclamation.
 - **End-to-End Live Daemon Proof (`bash tools/stage12a-daemon-live-uefi/run-stage12a.sh`)**: Verified static-musl `sidekerneld` on live Debian Linux `6.12.123+deb13-amd64` + `sidekernel.ko` (`dry_run=0`): refused launch without `--allow-live-hardware`, then with `--allow-live-hardware` dynamically discovered all 9 pools + CPUs 1–2 + VT-d NVMe `0000:01:00.0`, booted the real 37-module `SideKernelPayload.elf`, serviced `SKCK` (`uefi_skck=2`), observed `SKRS` `Shutdown`, reclaimed CPUs (`online=0-2`), persisted `SK10_LIVE_OK` in `nvram_256k.bin` (`20` vars), and unloaded `sidekernel.ko` (`STAGE12A_DMESG_FAULTS=0`, `STAGE12A_ALL_PASS=1`).
 
+### Stage 12B Crown-Jewel Proof: Live Debian Linux 6.12 + `sidekerneld` + Unmodified Windows 11 Build `26300.9457` (`tools/stage12b-daemon-live-win11/`)
+
+Demonstrates the complete **"Two kernels. One machine. No reboot."** product architecture end-to-end inside a disposable `--network=none --memory=6g` QEMU Q35 VT-d VM (zero hypervisor `-hypervisor`, `CR4.VMXE == 0`, zero host impact):
+
+- **Automatic Platform Synthesis (`crates/backend-native/src/host_plan.rs`, `session_runtime.rs`)**:
+  - Dynamically discovers `cpu_phys_address_bits` from `/proc/cpuinfo`, synthesizes `GraphicsInfoHob` (`1024x768x32`) from leased PCI Display Controller (`class 0x03`, `bochs-display`), attaches `Tpm2Interface::crb_default()` (`0xFED4_0000`) when `tpm2_enabled = true`, scales `identity_map_gib` dynamically across high RAM (`>= 4 GiB`) and 64-bit BARs, and initializes `ClockAuthority` from real host UTC `SystemTime::now()` (`R31-P2-02`).
+  - For QEMU `bochs-display` (`0x1234:0x1111`), enables `PCI_COMMAND_MEMORY` and programs 16-bit VBE DISPI MMIO registers (`BAR2 + 0x500`) via `MmapPhysWindow::write_u16_release()` strictly after `SK_ADD_PCI`'s FLR (complete no-op on physical NVIDIA/AMD/Intel GPUs).
+- **Verified Empirical Execution (`bash tools/stage12b-daemon-live-win11/run-stage12b.sh`)**:
+  - Live Debian Linux `6.12.123+deb13-amd64` + `sidekernel.ko` (`dry_run=0`) + static-musl `sidekerneld --backend native --allow-live-hardware` ran continuously on Host CPU 0 (`x2APIC`), dynamically leasing CPUs 1–2 (`x2APIC -> xAPIC` core-local step-down), 3.0 GiB `UsableRam` (`8 MiB < 16 MiB` + `480 MiB < 4 GiB` + `2560 MiB >= 4 GiB`), VT-d PCIe NVMe (`0000:01:00.0`), `bochs-display` (`0000:02:00.0`), `qemu-xhci` + `usb-kbd` (`0000:03:00.0`), and TPM 2.0 CRB (`swtpm`, host `tpm_crb` unbound).
+  - Bit-for-bit unmodified Microsoft Windows 11 Client x64 Build `26300.9457` passed Microsoft Production PCA 2011 Secure Boot verification, decompressed `boot.wim`, booted SMP `ntoskrnl.exe` + `win32k` into the Japanese **Windows 11 セットアップ** GUI (`1024x768`, verified visually via QMP `screendump`), while `sidekerneld` serviced `uefi_skck=145,972` and `acpi_skck=121,108` live cross-kernel clock ticks over `MmapPhysWindow`.
+  - On stop, `sidekerneld` executed `SK_STOP` (0-page VT-d fence -> FLR all 3 PCIe endpoints -> SIPI return ack -> `add_cpu(1..2)`) -> `SK_RELEASE` -> atomic `ProfileNvramStore` persistence (`28` UEFI variables preserved) -> `online=0-2` -> `rmmod sidekernel` cleanly with **`STAGE12B_DMESG_FAULTS=0`** and **`STAGE12B_ALL_PASS=1`**.
+
 ### Future Bare-Metal Bring-Up Checklist
 
 Before ever loading `sidekernel.ko` on a dedicated test machine:

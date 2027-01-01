@@ -221,6 +221,7 @@ impl NativeRuntimeRegistry {
         firmware_dir: PathBuf,
         state_dir: PathBuf,
         nvram_seed_path: Option<PathBuf>,
+        clock_unix_secs: Option<i64>,
         extra_pci_bdfs: Vec<String>,
     ) -> Result<(), CoreError> {
         self.reap_finished();
@@ -263,6 +264,7 @@ impl NativeRuntimeRegistry {
                     firmware_dir,
                     state_dir,
                     nvram_seed_path,
+                    clock_unix_secs,
                     extra_pci_bdfs,
                     start_gen,
                     sim_hook,
@@ -307,6 +309,7 @@ fn run_control_plane_worker(
     firmware_dir: PathBuf,
     state_dir: PathBuf,
     nvram_seed_path: Option<PathBuf>,
+    clock_unix_secs: Option<i64>,
     extra_pci_bdfs: Vec<String>,
     initial_generation: u64,
     sim_hook: Option<SimulatedLaunchHook>,
@@ -375,6 +378,7 @@ fn run_control_plane_worker(
                 &profile,
                 &extra_pci_bdfs,
                 nvram_seed_path.as_deref(),
+                clock_unix_secs,
                 Vec::new(),
                 generation,
             )

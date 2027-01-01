@@ -1116,6 +1116,7 @@ pub struct NativeBackend {
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     nvram_seed_path: Option<PathBuf>,
+    initial_clock_unix_secs: Option<i64>,
     extra_pci_bdfs: Vec<String>,
     allow_live_hardware: bool,
     runtime: Arc<Mutex<live_worker::NativeRuntimeRegistry>>,
@@ -1133,6 +1134,7 @@ impl NativeBackend {
             firmware_dir,
             state_dir,
             nvram_seed_path: None,
+            initial_clock_unix_secs: None,
             extra_pci_bdfs: Vec::<String>::new(),
             allow_live_hardware: false,
             runtime: Arc::new(Mutex::new(live_worker::NativeRuntimeRegistry::default())),
@@ -1148,6 +1150,12 @@ impl NativeBackend {
     /// Configures an optional pre-seeded 256 KiB authenticated NVRAM template for first boot.
     pub fn with_nvram_seed(mut self, nvram_seed_path: Option<PathBuf>) -> Self {
         self.nvram_seed_path = nvram_seed_path;
+        self
+    }
+
+    /// Configures an optional deterministic UTC Unix timestamp override for `ClockAuthority`.
+    pub fn with_initial_clock_unix_secs(mut self, unix_secs: Option<i64>) -> Self {
+        self.initial_clock_unix_secs = unix_secs;
         self
     }
 
@@ -1330,6 +1338,7 @@ impl ExecutionBackend for NativeBackend {
         let firmware_dir: PathBuf = self.resolve_firmware_dir()?;
         let state_dir: PathBuf = self.resolve_state_dir();
         let nvram_seed: Option<PathBuf> = self.nvram_seed_path.clone();
+        let clock_unix_secs: Option<i64> = self.initial_clock_unix_secs;
         let extra_pci: Vec<String> = self.extra_pci_bdfs.clone();
         let profile_clone: OsProfile = profile.clone();
         let runtime_arc: Arc<Mutex<live_worker::NativeRuntimeRegistry>> = Arc::clone(&self.runtime);
@@ -1352,6 +1361,7 @@ impl ExecutionBackend for NativeBackend {
                 firmware_dir,
                 state_dir,
                 nvram_seed,
+                clock_unix_secs,
                 extra_pci,
             )
         })
