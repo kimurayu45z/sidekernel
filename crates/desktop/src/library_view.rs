@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use libadwaita as adw;
-use sidekernel_core::{GpuDevice, InstanceState, OsProfile};
+use sidekernel_core::{InstanceState, OsProfile};
 
+use crate::hw_tags::HwSpecTags;
 use crate::i18n::{Strings, state_label};
 use crate::os_icons::os_icon_widget;
 use crate::state::AppState;
@@ -235,19 +236,15 @@ impl LibraryView {
                 identity_box.add_controller(click);
             }
 
-            // Bottom row: Compact resource pill + primary Launch / Open button.
-            let bottom_row: gtk4::Box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            // Bottom row: Compact discrete resource tags + primary Launch / Open button.
+            let bottom_row: gtk4::Box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
             bottom_row.set_vexpand(true);
             bottom_row.set_valign(gtk4::Align::End);
 
-            let hw_pill: gtk4::Label = gtk4::Label::builder()
-                .label(format_card_hw(&profile, &self.state, s))
-                .hexpand(true)
-                .xalign(0.0)
-                .ellipsize(gtk4::pango::EllipsizeMode::End)
-                .css_classes(["hw-pill"])
-                .build();
-            bottom_row.append(&hw_pill);
+            let hw_tags: HwSpecTags = HwSpecTags::new(&profile.resources, &self.state, s);
+            hw_tags.container.set_hexpand(true);
+            hw_tags.container.set_halign(gtk4::Align::Start);
+            bottom_row.append(&hw_tags.container);
 
             let action_label: &str = if card_state == InstanceState::Running {
                 s.open_os
@@ -274,24 +271,4 @@ impl LibraryView {
             self.flow_box.insert(&flow_child, -1);
         }
     }
-}
-
-fn format_card_hw(profile: &OsProfile, state: &AppState, s: Strings) -> String {
-    let gpu_short: String = match &profile.resources.gpu_pci_address {
-        Some(addr) => state
-            .inventory
-            .gpus
-            .iter()
-            .find(|g: &&GpuDevice| &g.pci_address == addr)
-            .map(|g: &GpuDevice| g.vendor_name.clone())
-            .unwrap_or_else(|| addr.clone()),
-        None => s.virtual_display.to_string(),
-    };
-    format!(
-        "{} {} · {} GiB · {}",
-        profile.resources.cpu_count,
-        s.cpus_unit,
-        profile.resources.memory_mib / 1024,
-        gpu_short
-    )
 }

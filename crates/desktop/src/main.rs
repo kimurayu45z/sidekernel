@@ -6,6 +6,7 @@
 mod boot_view;
 mod dbus_client;
 mod display_view;
+mod hw_tags;
 mod i18n;
 mod library_view;
 mod os_icons;

@@ -10,12 +10,12 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use sidekernel_core::{
-    BootSource, DetectedOs, GpuDevice, OsProfile, ResourceAllocation, StorageDevice,
-    detect_os_from_hint,
+    BootSource, DetectedOs, OsProfile, ResourceAllocation, StorageDevice, detect_os_from_hint,
 };
 use sidekernel_resource::recommend_allocation;
 
 use crate::brand_icon_texture;
+use crate::hw_tags::HwSpecTags;
 use crate::i18n::Strings;
 use crate::os_icons::{apply_os_icon, os_icon_widget};
 use crate::state::AppState;
@@ -80,7 +80,6 @@ pub fn build_setup_view(
         .build();
     iso_row.add_suffix(&iso_value_label);
     let iso_icon: gtk4::Image = gtk4::Image::from_icon_name("folder-open-symbolic");
-    iso_icon.set_margin_start(6);
     iso_row.add_suffix(&iso_icon);
     source_group.add(&iso_row);
 
@@ -114,21 +113,19 @@ pub fn build_setup_view(
 
     // Optional label for the installed OS (prefixed with live rich DetectedOs SVG badge).
     let name_row: adw::EntryRow = adw::EntryRow::builder().title(s.os_name_label).build();
+    name_row.add_css_class("aligned-suffix");
     let detected_icon: gtk4::Image = os_icon_widget(&DetectedOs::Unknown, 28);
     name_row.add_prefix(&detected_icon);
     source_group.add(&name_row);
 
     form_box.append(&source_group);
 
-    // Auto-detected hardware partition summary pill.
+    // Auto-detected hardware partition summary tags.
     let initial_rec: ResourceAllocation =
         recommend_allocation(&state.inventory, &DetectedOs::Unknown);
-    let hw_pill: gtk4::Label = gtk4::Label::builder()
-        .label(format_recommendation_pill(&initial_rec, &state, s))
-        .halign(gtk4::Align::Center)
-        .css_classes(["hw-pill"])
-        .build();
-    form_box.append(&hw_pill);
+    let hw_tags: HwSpecTags = HwSpecTags::new(&initial_rec, &state, s);
+    hw_tags.container.set_halign(gtk4::Align::Center);
+    form_box.append(&hw_tags.container);
 
     // Prominent Launch button — disabled until a genuine ISO or unmounted disk is chosen (no fallback paths!).
     let launch_btn: gtk4::Button = gtk4::Button::builder()
@@ -162,17 +159,17 @@ pub fn build_setup_view(
         })
     };
 
-    // Helper to refresh rich OS SVG badge and hardware pill from ISO/disk/name hints.
+    // Helper to refresh rich OS SVG badge and hardware tags from ISO/disk/name hints.
     let refresh_detection: Rc<dyn Fn(&str)> = {
         let state_ref: AppState = state.clone();
         let det_state: Rc<RefCell<DetectedOs>> = Rc::clone(&detected_os_state);
         let icon_ref: gtk4::Image = detected_icon.clone();
-        let pill_ref: gtk4::Label = hw_pill.clone();
+        let tags_ref: HwSpecTags = hw_tags.clone();
         Rc::new(move |hint: &str| {
             let detected: DetectedOs = detect_os_from_hint(hint);
             apply_os_icon(&icon_ref, &detected);
             let rec: ResourceAllocation = recommend_allocation(&state_ref.inventory, &detected);
-            pill_ref.set_label(&format_recommendation_pill(&rec, &state_ref, s));
+            tags_ref.update(&rec, &state_ref, s);
             *det_state.borrow_mut() = detected;
         })
     };
@@ -355,24 +352,4 @@ pub fn build_setup_view(
     }
 
     status_page
-}
-
-fn format_recommendation_pill(rec: &ResourceAllocation, state: &AppState, s: Strings) -> String {
-    let gpu_label: String = match &rec.gpu_pci_address {
-        Some(addr) => state
-            .inventory
-            .gpus
-            .iter()
-            .find(|g: &&GpuDevice| &g.pci_address == addr)
-            .map(|g: &GpuDevice| g.vendor_name.clone())
-            .unwrap_or_else(|| addr.clone()),
-        None => s.virtual_display.to_string(),
-    };
-    format!(
-        "{} {} · {} GiB · {}",
-        rec.cpu_count,
-        s.cpus_unit,
-        rec.memory_mib / 1024,
-        gpu_label
-    )
 }
