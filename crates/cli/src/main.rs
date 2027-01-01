@@ -158,6 +158,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     d.device_path, d.model, d.size_gib, d.transport, d.has_mounted_partitions
                 );
             }
+            println!("USB xHCI Controllers ({}):", inv.usb_controllers.len());
+            for u in &inv.usb_controllers {
+                println!(
+                    "  - {} [iommu={:?}, drv={:?}, hid={}, eligible={}]",
+                    u.display_name,
+                    u.iommu_group,
+                    u.bound_driver,
+                    u.has_host_hid_input,
+                    u.passthrough_eligible
+                );
+            }
+            println!("Network Controllers ({}):", inv.network_controllers.len());
+            for n in &inv.network_controllers {
+                println!(
+                    "  - {} [ifaces={:?}, iommu={:?}, default_route={}, link_up={}, eligible={}]",
+                    n.display_name,
+                    n.interface_names,
+                    n.iommu_group,
+                    n.has_active_default_route,
+                    n.link_up,
+                    n.passthrough_eligible
+                );
+            }
         }
         Commands::Recommend => {
             let inv: HardwareInventory = discover_host_hardware();
@@ -424,9 +447,23 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
     match &r.guest_gpu {
         Some(g) => {
             println!(
-                "  Guest Dedicated GPU:          {} [{}] (IOMMU group {:?})",
-                g.display_name, g.pci_address, g.iommu_group
+                "  Guest Dedicated GPU:          {} [{}] (IOMMU group {:?}, driver={:?})",
+                g.display_name, g.pci_address, g.iommu_group, g.bound_driver
             );
+            println!(
+                "  GPU PCIe Option ROM (GOP):    present={} ({} KiB)",
+                g.option_rom_present,
+                g.option_rom_size_bytes / 1024
+            );
+            if matches!(
+                g.bound_driver.as_deref(),
+                Some("nvidia") | Some("nouveau") | Some("amdgpu")
+            ) {
+                println!(
+                    "  TIP: Secondary GPU is currently bound to {:?}; for cleanest NVIDIA/AMD FLR, consider preventing host GPU driver bind at boot (pci-stub/vfio-pci or modprobe softdep).",
+                    g.bound_driver.as_deref().unwrap_or("")
+                );
+            }
             if !r.guest_gpu_group_endpoints.is_empty() {
                 println!(
                     "  IOMMU Group Endpoints:        {}",
@@ -437,6 +474,71 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
         None => println!(
             "  Guest Dedicated GPU:          (none eligible — requires secondary non-boot_vga GPU)"
         ),
+    }
+
+    println!();
+    println!(
+        "Dedicated USB xHCI Controllers ({}):",
+        r.usb_controllers.len()
+    );
+    if r.usb_controllers.is_empty() {
+        println!("  (none detected)");
+    } else {
+        for u in &r.usb_controllers {
+            let status: String = if u.passthrough_eligible {
+                String::from("[READY]")
+            } else {
+                format!(
+                    "[KEEP ON HOST: {}]",
+                    u.ineligible_reason.as_deref().unwrap_or("not isolated")
+                )
+            };
+            println!(
+                "  - {} {} (IOMMU group {:?}, driver={:?})",
+                status, u.display_name, u.iommu_group, u.bound_driver
+            );
+        }
+    }
+
+    println!();
+    println!(
+        "Dedicated Network Controllers ({}):",
+        r.network_controllers.len()
+    );
+    if r.network_controllers.is_empty() {
+        println!("  (none detected)");
+    } else {
+        for n in &r.network_controllers {
+            let status: String = if n.passthrough_eligible {
+                String::from("[READY]")
+            } else {
+                format!(
+                    "[KEEP ON HOST: {}]",
+                    n.ineligible_reason.as_deref().unwrap_or("not isolated")
+                )
+            };
+            let ifaces: String = if n.interface_names.is_empty() {
+                String::from("none")
+            } else {
+                n.interface_names.join(",")
+            };
+            println!(
+                "  - {} {} (iface={}, link_up={}, IOMMU group {:?})",
+                status, n.display_name, ifaces, n.link_up, n.iommu_group
+            );
+        }
+    }
+
+    if !r.recommended_pci_bdfs.is_empty() {
+        println!();
+        println!(
+            "Recommended Guest PCIe Passthrough Flags: {}",
+            r.recommended_pci_bdfs
+                .iter()
+                .map(|b: &String| format!("--pci {b}"))
+                .collect::<Vec<String>>()
+                .join(" ")
+        );
     }
 
     println!();

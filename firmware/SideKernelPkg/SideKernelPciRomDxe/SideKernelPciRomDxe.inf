@@ -1,0 +1,44 @@
+## @file
+#  SideKernel staged PCIe Option ROM override DXE driver (`SKOR` v1, Stage 16).
+#
+#  Installs `gEfiPciOverrideProtocolGuid` when a host-validated `"SKOR"` v1 GUID HOB
+#  is present so `PciBusDxe::RegisterPciDevice()` loads and starts dedicated GPU
+#  UEFI GOP Option ROMs directly from `EfiBootServicesData` RAM (through Secure Boot
+#  `DxeImageVerificationLib`) with ZERO physical Expansion ROM BAR writes, ZERO
+#  bridge mutations, and ZERO x86 port I/O.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010006
+  BASE_NAME                      = SideKernelPciRomDxe
+  FILE_GUID                      = 8B4C2D19-5E31-4F7A-9C64-1D7E9A2F4B60
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = SideKernelPciRomDxeEntryPoint
+
+[Sources]
+  SideKernelPciRomDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SideKernelPkg/SideKernelPkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gSideKernelPciRomHobGuid       ## CONSUMES ## HOB
+
+[Protocols]
+  gEfiPciOverrideProtocolGuid    ## PRODUCES
+  gEfiPciIoProtocolGuid          ## CONSUMES
+
+[Depex]
+  TRUE

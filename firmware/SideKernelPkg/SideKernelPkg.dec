@@ -35,3 +35,6 @@
 
   ## Pre-seeded persistent EMU NVRAM store discovery GUID HOB (`SKNV`, 32-byte payload / 56-byte outer HOB).
   gSideKernelNvramHobGuid          = { 0x534B4E56, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x25 } }
+
+  ## Staged PCIe Option ROM override discovery GUID HOB (`SKOR` v1, 16-byte header + 24-byte entries).
+  gSideKernelPciRomHobGuid         = { 0x534B4F52, 0x5281, 0x4F4C, { 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x26 } }

@@ -13,7 +13,10 @@ pub use backend::{
 };
 pub use config::{AppConfig, CloseBehavior, ConfigStore, LanguagePreference};
 pub use error::CoreError;
-pub use hardware::{CpuTopology, GpuDevice, HardwareInventory, StorageDevice, StorageTransport};
+pub use hardware::{
+    CpuTopology, GpuDevice, HardwareInventory, NetworkControllerDevice, NetworkControllerKind,
+    StorageDevice, StorageTransport, UsbControllerDevice,
+};
 pub use profile::{
     AudioSettings, BootSource, DetectedOs, DisplayMode, DisplaySettings, OsProfile,
     ResourceAllocation, detect_os_from_hint,

@@ -52,6 +52,7 @@ typedef UINT64 SK_UINT64;
 #define SKOC_OWNER_CLOCK_NVS        7U
 #define SKOC_OWNER_CLOCK_RUNTIME    8U
 #define SKOC_OWNER_DISPLAY_RING     9U
+#define SKOC_OWNER_PCI_OPTION_ROM   10U
 
 #pragma pack(push, 1)
 
@@ -100,7 +101,7 @@ typedef struct {
 typedef struct {
   SK_UINT64 Base;         /* 4 KiB page-aligned physical base */
   SK_UINT64 Length;       /* Non-zero 4 KiB multiple */
-  SK_UINT32 OwnerKind;    /* SKOC_OWNER_* (1..=9) */
+  SK_UINT32 OwnerKind;    /* SKOC_OWNER_* (1..=10) */
   SK_UINT32 Flags;        /* 0 */
 } SIDEKERNEL_OCCUPIED_RANGE_ENTRY;
 

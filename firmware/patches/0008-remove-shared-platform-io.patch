@@ -11,7 +11,7 @@ index c4ecd3a..63d387d 100644
    # Revisit after switching to 3.0 branch
    GCC:*_GCC5_*_CC_FLAGS    = -Wno-unused-but-set-variable
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
-index b66981a..c7d663e 100644
+index b66981a..86353f3 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.dsc
 +++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
 @@ -23,7 +23,7 @@
@@ -309,7 +309,7 @@ index b66981a..c7d663e 100644
    UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
  
    #
-@@ -1054,10 +1004,6 @@
+@@ -1054,67 +1004,35 @@
    # ACPI Support
    #
    MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
@@ -320,7 +320,12 @@ index b66981a..c7d663e 100644
  
    #
    # PCI Support
-@@ -1069,52 +1015,23 @@
+   #
+   MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf
++  SideKernelPkg/SideKernelPciRomDxe/SideKernelPciRomDxe.inf
+   MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf {
+     <LibraryClasses>
+       PciHostBridgeLib|UefiPayloadPkg/Library/PciHostBridgeLib/PciHostBridgeLib.inf
    }
  
    #
@@ -375,7 +380,7 @@ index b66981a..c7d663e 100644
  
    #
    # ISA Support
-@@ -1163,7 +1080,10 @@
+@@ -1163,7 +1081,10 @@
  !endif
  
  !if $(VARIABLE_SUPPORT) == "EMU"
@@ -387,7 +392,7 @@ index b66981a..c7d663e 100644
  !elseif $(VARIABLE_SUPPORT) == "SMMSTORE"
    UefiPayloadPkg/SmmStoreFvb/SmmStoreFvbRuntimeDxe.inf
    MdeModulePkg/Universal/FaultTolerantWriteDxe/FaultTolerantWriteDxe.inf
-@@ -1201,6 +1121,8 @@
+@@ -1201,6 +1122,8 @@
  
  [Components.X64]
    UefiCpuPkg/CpuDxe/CpuDxe.inf
@@ -397,7 +402,7 @@ index b66981a..c7d663e 100644
    # SideKernel Patch 0005: LocalApicTimerDxe only (HpetTimerDxe excluded).
    OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf {
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
-index 1edb1f9..30e207f 100644
+index 1edb1f9..599755b 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.fdf
 +++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
 @@ -30,8 +30,16 @@ ErasePolarity = 1
@@ -467,7 +472,7 @@ index 1edb1f9..30e207f 100644
  
  !if $(DISABLE_RESET_SYSTEM) == FALSE
  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
-@@ -232,30 +239,10 @@ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+@@ -232,34 +239,15 @@ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
    INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableSmmRuntimeDxe.inf
  !endif
  
@@ -499,7 +504,12 @@ index 1edb1f9..30e207f 100644
  
  #
  # PCI Support
-@@ -299,41 +286,19 @@ INF UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
+ #
++INF SideKernelPkg/SideKernelPciRomDxe/SideKernelPciRomDxe.inf
+ INF MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf
+ INF MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf
+ 
+@@ -299,41 +287,19 @@ INF UefiPayloadPkg/PciPlatformDxe/PciPlatformDxe.inf
  #
  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
@@ -543,7 +553,7 @@ index 1edb1f9..30e207f 100644
  
  #
  # ACPI Support
-@@ -374,34 +339,7 @@ INF ShellPkg/Application/Shell/Shell.inf
+@@ -374,34 +340,7 @@ INF ShellPkg/Application/Shell/Shell.inf
  INF MdeModulePkg/Universal/EsrtDxe/EsrtDxe.inf
  !endif
  

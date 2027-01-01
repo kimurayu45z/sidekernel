@@ -38,6 +38,75 @@ pub struct GpuDevice {
     pub is_primary_host_gpu: bool,
     /// True if all sibling devices in the same IOMMU group are safe to pass through together.
     pub passthrough_eligible: bool,
+    /// True if a PCIe Expansion ROM sysfs node (`rom`) is present (read-only check; never opens ROM).
+    #[serde(default)]
+    pub option_rom_present: bool,
+    /// Size of the PCIe Expansion ROM BAR (`resource` line 6) in bytes, if reported.
+    #[serde(default)]
+    pub option_rom_size_bytes: u64,
+}
+
+/// Physical PCIe USB xHCI host controller (`class == 0x0c0330`) detected on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbControllerDevice {
+    /// Canonical PCI address (e.g. "0000:3e:00.0").
+    pub pci_address: String,
+    /// PCI vendor ID.
+    pub vendor_id: u16,
+    /// PCI device ID.
+    pub device_id: u16,
+    /// Human-readable label.
+    pub display_name: String,
+    /// Currently bound Linux kernel driver (typically `"xhci_hcd"`).
+    pub bound_driver: Option<String>,
+    /// IOMMU group ID, if IOMMU is active.
+    pub iommu_group: Option<u32>,
+    /// True if this controller currently hosts a USB HID input device (keyboard/mouse/touchpad).
+    pub has_host_hid_input: bool,
+    /// True if this controller currently hosts a mounted or swap-backed USB storage device.
+    pub has_mounted_usb_storage: bool,
+    /// True if the IOMMU group is isolated and safe to assign to the second OS.
+    pub passthrough_eligible: bool,
+    /// Human-readable reason when `passthrough_eligible == false` or reserved for host.
+    pub ineligible_reason: Option<String>,
+}
+
+/// Physical PCIe network controller category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetworkControllerKind {
+    /// Wired Ethernet controller (`0x0200xx`).
+    Ethernet,
+    /// Wireless Wi-Fi / RF network controller (`0x0280xx`).
+    Wifi,
+}
+
+/// Physical PCIe network controller (`0x0200xx` / `0x0280xx`) detected on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkControllerDevice {
+    /// Canonical PCI address (e.g. "0000:06:00.0").
+    pub pci_address: String,
+    /// PCI vendor ID.
+    pub vendor_id: u16,
+    /// PCI device ID.
+    pub device_id: u16,
+    /// Human-readable label.
+    pub display_name: String,
+    /// Ethernet or Wi-Fi controller classification.
+    pub kind: NetworkControllerKind,
+    /// Linux network interface names owned by this PCI device (e.g. `["wlp6s0"]`).
+    pub interface_names: Vec<String>,
+    /// Currently bound Linux kernel driver (e.g. `"iwlwifi"`, `"igc"`).
+    pub bound_driver: Option<String>,
+    /// IOMMU group ID, if IOMMU is active.
+    pub iommu_group: Option<u32>,
+    /// True if any interface on this controller (or its IOMMU group) holds a host default route.
+    pub has_active_default_route: bool,
+    /// True if any interface on this controller currently reports `operstate == "up"`.
+    pub link_up: bool,
+    /// True if the IOMMU group is isolated and safe to assign without cutting host default route.
+    pub passthrough_eligible: bool,
+    /// Human-readable reason when `passthrough_eligible == false` or reserved for host.
+    pub ineligible_reason: Option<String>,
 }
 
 /// Storage bus transport type.
@@ -83,6 +152,12 @@ pub struct HardwareInventory {
     pub gpus: Vec<GpuDevice>,
     /// Detected physical block storage devices.
     pub storage_devices: Vec<StorageDevice>,
+    /// Detected PCIe USB xHCI host controllers (`0x0c0330`, strictly excluding USB4/TB4 NHI).
+    #[serde(default)]
+    pub usb_controllers: Vec<UsbControllerDevice>,
+    /// Detected PCIe Ethernet / Wi-Fi network controllers (`0x0200xx` / `0x0280xx`).
+    #[serde(default)]
+    pub network_controllers: Vec<NetworkControllerDevice>,
 }
 
 impl HardwareInventory {
@@ -93,6 +168,35 @@ impl HardwareInventory {
             .iter()
             .find(|gpu: &&GpuDevice| !gpu.is_primary_host_gpu && gpu.passthrough_eligible);
         found
+    }
+
+    /// Returns the first isolated xHCI USB controller safe to hand to the second OS without
+    /// cutting the host's keyboard/mouse or mounted USB storage.
+    pub fn recommended_dedicated_usb_controller(&self) -> Option<&UsbControllerDevice> {
+        self.usb_controllers
+            .iter()
+            .find(|u: &&UsbControllerDevice| {
+                u.passthrough_eligible && !u.has_host_hid_input && !u.has_mounted_usb_storage
+            })
+    }
+
+    /// Returns the first isolated network controller safe to hand to the second OS without
+    /// cutting the host's active default route (preferring an idle link first).
+    pub fn recommended_dedicated_network_controller(&self) -> Option<&NetworkControllerDevice> {
+        let idle: Option<&NetworkControllerDevice> =
+            self.network_controllers
+                .iter()
+                .find(|n: &&NetworkControllerDevice| {
+                    n.passthrough_eligible && !n.has_active_default_route && !n.link_up
+                });
+        if idle.is_some() {
+            return idle;
+        }
+        self.network_controllers
+            .iter()
+            .find(|n: &&NetworkControllerDevice| {
+                n.passthrough_eligible && !n.has_active_default_route
+            })
     }
 
     /// Returns the first unmounted storage device eligible for direct use, if any.

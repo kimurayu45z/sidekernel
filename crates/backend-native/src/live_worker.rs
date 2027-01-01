@@ -238,12 +238,14 @@ impl NativeRuntimeRegistry {
 
     /// Spawns a dedicated 1 ms OS worker thread for `profile`, blocking until initial launch
     /// either reaches `InstanceState::Running` or returns a typed startup error.
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_worker(
         &mut self,
         profile: OsProfile,
         firmware_dir: PathBuf,
         state_dir: PathBuf,
         nvram_seed_path: Option<PathBuf>,
+        gpu_rom_path: Option<PathBuf>,
         clock_unix_secs: Option<i64>,
         extra_pci_bdfs: Vec<String>,
     ) -> Result<(), CoreError> {
@@ -289,6 +291,7 @@ impl NativeRuntimeRegistry {
                     firmware_dir,
                     state_dir,
                     nvram_seed_path,
+                    gpu_rom_path,
                     clock_unix_secs,
                     extra_pci_bdfs,
                     start_gen,
@@ -336,6 +339,7 @@ fn run_control_plane_worker(
     firmware_dir: PathBuf,
     state_dir: PathBuf,
     nvram_seed_path: Option<PathBuf>,
+    gpu_rom_path: Option<PathBuf>,
     clock_unix_secs: Option<i64>,
     extra_pci_bdfs: Vec<String>,
     initial_generation: u64,
@@ -369,6 +373,7 @@ fn run_control_plane_worker(
                         display_height: profile.display.height,
                         identity_map_gib: spec.identity_map_gib,
                         extra_kstg_blobs: &spec.extra_kstg_blobs,
+                        gpu_rom_override: gpu_rom_path.as_deref(),
                     },
                     sim_kernel,
                     NoopSharedMemory,
@@ -428,6 +433,7 @@ fn run_control_plane_worker(
                     display_height: profile.display.height,
                     identity_map_gib: spec.identity_map_gib,
                     extra_kstg_blobs: &spec.extra_kstg_blobs,
+                    gpu_rom_override: gpu_rom_path.as_deref(),
                 })
             });
 

@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sidekernel_core::{
-    CpuTopology, DetectedOs, GpuDevice, HardwareInventory, ResourceAllocation, StorageDevice,
-    StorageTransport,
+    CpuTopology, DetectedOs, GpuDevice, HardwareInventory, NetworkControllerDevice,
+    NetworkControllerKind, ResourceAllocation, StorageDevice, StorageTransport,
+    UsbControllerDevice,
 };
 
 /// Inspects the running Linux host purely via read-only procfs/sysfs queries.
@@ -15,6 +16,8 @@ pub fn discover_host_hardware() -> HardwareInventory {
     let (total_memory_mib, available_memory_mib): (u64, u64) = discover_memory_mib();
     let gpus: Vec<GpuDevice> = discover_pci_gpus();
     let storage_devices: Vec<StorageDevice> = discover_storage_devices();
+    let usb_controllers: Vec<UsbControllerDevice> = discover_pci_usb_controllers();
+    let network_controllers: Vec<NetworkControllerDevice> = discover_pci_network_controllers();
 
     HardwareInventory {
         cpu,
@@ -22,6 +25,8 @@ pub fn discover_host_hardware() -> HardwareInventory {
         available_memory_mib,
         gpus,
         storage_devices,
+        usb_controllers,
+        network_controllers,
     }
 }
 
@@ -225,6 +230,8 @@ fn discover_pci_gpus() -> Vec<GpuDevice> {
             Some(gid) => group_is_gpu_passthrough_clean(group_device_classes.get(&gid)),
             None => false,
         };
+        let option_rom_present: bool = dev_path.join("rom").exists();
+        let option_rom_size_bytes: u64 = read_pci_option_rom_bar_size(&dev_path.join("resource"));
 
         gpus.push(GpuDevice {
             pci_address,
@@ -236,6 +243,8 @@ fn discover_pci_gpus() -> Vec<GpuDevice> {
             iommu_group,
             is_primary_host_gpu: is_boot_vga,
             passthrough_eligible,
+            option_rom_present,
+            option_rom_size_bytes,
         });
     }
 
@@ -248,15 +257,441 @@ fn discover_pci_gpus() -> Vec<GpuDevice> {
     gpus
 }
 
+/// Parses PCI `resource` line index 6 (Expansion ROM BAR) strictly read-only without touching `rom`.
+fn read_pci_option_rom_bar_size(resource_path: &Path) -> u64 {
+    let Ok(content) = fs::read_to_string(resource_path) else {
+        return 0;
+    };
+    parse_pci_option_rom_bar_size(&content)
+}
+
+fn parse_pci_option_rom_bar_size(resource_content: &str) -> u64 {
+    let Some(line) = resource_content.lines().nth(6) else {
+        return 0;
+    };
+    let mut toks = line.split_whitespace();
+    let Some(start_s) = toks.next() else {
+        return 0;
+    };
+    let Some(end_s) = toks.next() else {
+        return 0;
+    };
+    let parse_hex = |s: &str| -> Option<u64> {
+        let trimmed: &str = s.trim();
+        let hex: &str = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        u64::from_str_radix(hex, 16).ok()
+    };
+    let (Some(start), Some(end)) = (parse_hex(start_s), parse_hex(end_s)) else {
+        return 0;
+    };
+    if start == 0 || end < start {
+        return 0;
+    }
+    end.saturating_sub(start).saturating_add(1)
+}
+
+fn collect_pci_group_classes(pci_root: &Path) -> (HashMap<u32, Vec<u32>>, Vec<PathBuf>) {
+    let mut group_device_classes: HashMap<u32, Vec<u32>> = HashMap::<u32, Vec<u32>>::new();
+    let mut raw_entries: Vec<PathBuf> = Vec::<PathBuf>::new();
+    let Ok(entries) = fs::read_dir(pci_root) else {
+        return (group_device_classes, raw_entries);
+    };
+    for entry in entries.flatten() {
+        let dev_path: PathBuf = entry.path();
+        if let Some(group_id) = read_iommu_group(&dev_path) {
+            let class_code: u32 = read_hex_u32(&dev_path.join("class")).unwrap_or(0);
+            group_device_classes
+                .entry(group_id)
+                .or_default()
+                .push(class_code);
+        }
+        raw_entries.push(dev_path);
+    }
+    raw_entries.sort();
+    (group_device_classes, raw_entries)
+}
+
+fn group_is_usb_passthrough_clean(classes_opt: Option<&Vec<u32>>) -> Result<(), u32> {
+    let classes: &Vec<u32> = match classes_opt {
+        Some(list) => list,
+        None => return Err(0),
+    };
+    for &class_code in classes {
+        let base_class: u32 = (class_code >> 16) & 0xFF;
+        let base_sub: u32 = (class_code >> 8) & 0xFFFF;
+        // Allow only USB host controllers (0x0c03xx) and PCI bridges (0x0604/0x0607).
+        // Reject PCH Shared SRAM (0x0500xx), SMBus (0x0c05xx), LPC/ISA (0x0601xx), etc.!
+        let allowed: bool = base_sub == 0x0c03 || base_sub == 0x0604 || base_sub == 0x0607;
+        if !allowed {
+            let _ = base_class;
+            return Err(class_code);
+        }
+    }
+    Ok(())
+}
+
+fn usb_controller_has_hid_input(dev_path: &Path) -> bool {
+    fn walk_dir(dir: &Path, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let child: PathBuf = entry.path();
+            if let Ok(cls) = fs::read_to_string(child.join("bInterfaceClass"))
+                && cls.trim().eq_ignore_ascii_case("03")
+            {
+                return true;
+            }
+            if walk_dir(&child, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    let Ok(entries) = fs::read_dir(dev_path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name: String = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("usb")
+            && entry.file_type().is_ok_and(|ft: fs::FileType| ft.is_dir())
+            && walk_dir(&entry.path(), 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn mounted_block_pci_bdfs() -> HashSet<String> {
+    let mut bdfs: HashSet<String> = HashSet::<String>::new();
+    let mounted_devs: HashSet<String> = read_mounted_block_prefixes();
+    let Ok(entries) = fs::read_dir("/sys/block") else {
+        return bdfs;
+    };
+    for entry in entries.flatten() {
+        let dev_name: String = entry.file_name().to_string_lossy().to_string();
+        let sys_path: PathBuf = entry.path();
+        if !is_block_device_in_use(&sys_path, &dev_name, &mounted_devs) {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&sys_path) {
+            for comp in canon.components() {
+                if let Some(s) = comp.as_os_str().to_str()
+                    && s.len() == 12
+                    && s.as_bytes()[4] == b':'
+                    && s.as_bytes()[7] == b':'
+                    && s.as_bytes()[10] == b'.'
+                {
+                    bdfs.insert(s.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    bdfs
+}
+
+fn discover_pci_usb_controllers() -> Vec<UsbControllerDevice> {
+    let pci_root: &Path = Path::new("/sys/bus/pci/devices");
+    let (group_device_classes, raw_entries): (HashMap<u32, Vec<u32>>, Vec<PathBuf>) =
+        collect_pci_group_classes(pci_root);
+    let busy_block_bdfs: HashSet<String> = mounted_block_pci_bdfs();
+
+    let mut out: Vec<UsbControllerDevice> = Vec::<UsbControllerDevice>::new();
+    for dev_path in raw_entries {
+        let Some(class_code) = read_hex_u32(&dev_path.join("class")) else {
+            continue;
+        };
+        // Strictly match USB 3.x xHCI controllers (`0x0c0330`), excluding USB4/TB4 NHI (`0x0c0340`).
+        if class_code != 0x0c0330 {
+            continue;
+        }
+        let pci_address: String = dev_path
+            .file_name()
+            .and_then(|s: &std::ffi::OsStr| s.to_str())
+            .unwrap_or("0000:00:00.0")
+            .to_string();
+        let vendor_id: u16 = read_hex_u32(&dev_path.join("vendor")).unwrap_or(0) as u16;
+        let device_id: u16 = read_hex_u32(&dev_path.join("device")).unwrap_or(0) as u16;
+        let bound_driver: Option<String> =
+            fs::read_link(dev_path.join("driver"))
+                .ok()
+                .and_then(|p: PathBuf| {
+                    p.file_name()
+                        .and_then(|s: &std::ffi::OsStr| s.to_str())
+                        .map(|s: &str| s.to_string())
+                });
+        let iommu_group: Option<u32> = read_iommu_group(&dev_path);
+        let has_host_hid_input: bool = usb_controller_has_hid_input(&dev_path);
+        let has_mounted_usb_storage: bool =
+            busy_block_bdfs.contains(&pci_address.to_ascii_lowercase());
+
+        let mut reasons: Vec<String> = Vec::<String>::new();
+        let group_clean: bool = match iommu_group {
+            Some(gid) => match group_is_usb_passthrough_clean(group_device_classes.get(&gid)) {
+                Ok(()) => true,
+                Err(bad_cls) => {
+                    reasons.push(format!(
+                        "shares IOMMU group {gid} with host chipset class {bad_cls:#08x}"
+                    ));
+                    false
+                }
+            },
+            None => {
+                reasons.push(String::from("no IOMMU group"));
+                false
+            }
+        };
+        if has_host_hid_input {
+            reasons.push(String::from("active host USB HID keyboard/mouse"));
+        }
+        if has_mounted_usb_storage {
+            reasons.push(String::from("mounted USB storage"));
+        }
+        let passthrough_eligible: bool =
+            group_clean && !has_host_hid_input && !has_mounted_usb_storage;
+        let ineligible_reason: Option<String> = if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("; "))
+        };
+
+        out.push(UsbControllerDevice {
+            display_name: format!(
+                "{} xHCI USB Controller [{vendor_id:04x}:{device_id:04x}] ({pci_address})",
+                pci_vendor_name(vendor_id)
+            ),
+            pci_address,
+            vendor_id,
+            device_id,
+            bound_driver,
+            iommu_group,
+            has_host_hid_input,
+            has_mounted_usb_storage,
+            passthrough_eligible,
+            ineligible_reason,
+        });
+    }
+    out
+}
+
+fn parse_default_route_ifaces(proc_net_route: &str, proc_net_ipv6_route: &str) -> HashSet<String> {
+    let mut active: HashSet<String> = HashSet::<String>::new();
+    for line in proc_net_route.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4
+            && cols[1] == "00000000"
+            && let Ok(flags) = u32::from_str_radix(cols[3], 16)
+            && (flags & 0x1) != 0
+        {
+            active.insert(cols[0].to_string());
+        }
+    }
+    for line in proc_net_ipv6_route.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 10
+            && cols[0] == "00000000000000000000000000000000"
+            && cols[1] == "00"
+            && let Ok(flags) = u32::from_str_radix(cols[8], 16)
+            && (flags & 0x1) != 0
+        {
+            active.insert(cols[9].to_string());
+        }
+    }
+    active
+}
+
+fn group_is_net_passthrough_clean(classes_opt: Option<&Vec<u32>>) -> Result<(), u32> {
+    let classes: &Vec<u32> = match classes_opt {
+        Some(list) => list,
+        None => return Err(0),
+    };
+    for &class_code in classes {
+        let base_class: u32 = (class_code >> 16) & 0xFF;
+        let base_sub: u32 = (class_code >> 8) & 0xFFFF;
+        let allowed: bool = base_class == 0x02 || base_sub == 0x0604 || base_sub == 0x0607;
+        if !allowed {
+            return Err(class_code);
+        }
+    }
+    Ok(())
+}
+
+fn discover_pci_network_controllers() -> Vec<NetworkControllerDevice> {
+    let pci_root: &Path = Path::new("/sys/bus/pci/devices");
+    let (group_device_classes, raw_entries): (HashMap<u32, Vec<u32>>, Vec<PathBuf>) =
+        collect_pci_group_classes(pci_root);
+    let route_v4: String = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let route_v6: String = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let default_route_ifaces: HashSet<String> = parse_default_route_ifaces(&route_v4, &route_v6);
+
+    struct RawNic {
+        pci_address: String,
+        vendor_id: u16,
+        device_id: u16,
+        kind: NetworkControllerKind,
+        interface_names: Vec<String>,
+        bound_driver: Option<String>,
+        iommu_group: Option<u32>,
+        has_own_default_route: bool,
+        link_up: bool,
+    }
+
+    let mut raw_nics: Vec<RawNic> = Vec::<RawNic>::new();
+    let mut default_route_groups: HashSet<u32> = HashSet::<u32>::new();
+
+    for dev_path in raw_entries {
+        let Some(class_code) = read_hex_u32(&dev_path.join("class")) else {
+            continue;
+        };
+        let base_sub: u32 = (class_code >> 8) & 0xFFFF;
+        let kind: NetworkControllerKind = match base_sub {
+            0x0200 => NetworkControllerKind::Ethernet,
+            0x0280 => NetworkControllerKind::Wifi,
+            _ => continue,
+        };
+        let pci_address: String = dev_path
+            .file_name()
+            .and_then(|s: &std::ffi::OsStr| s.to_str())
+            .unwrap_or("0000:00:00.0")
+            .to_string();
+        let vendor_id: u16 = read_hex_u32(&dev_path.join("vendor")).unwrap_or(0) as u16;
+        let device_id: u16 = read_hex_u32(&dev_path.join("device")).unwrap_or(0) as u16;
+        let bound_driver: Option<String> =
+            fs::read_link(dev_path.join("driver"))
+                .ok()
+                .and_then(|p: PathBuf| {
+                    p.file_name()
+                        .and_then(|s: &std::ffi::OsStr| s.to_str())
+                        .map(|s: &str| s.to_string())
+                });
+        let iommu_group: Option<u32> = read_iommu_group(&dev_path);
+        let mut interface_names: Vec<String> = Vec::<String>::new();
+        if let Ok(net_dir) = fs::read_dir(dev_path.join("net")) {
+            for ent in net_dir.flatten() {
+                interface_names.push(ent.file_name().to_string_lossy().to_string());
+            }
+        }
+        interface_names.sort();
+
+        let has_own_default_route: bool = interface_names
+            .iter()
+            .any(|iface: &String| default_route_ifaces.contains(iface));
+        let link_up: bool = interface_names.iter().any(|iface: &String| {
+            fs::read_to_string(Path::new("/sys/class/net").join(iface).join("operstate"))
+                .map(|s: String| s.trim().eq_ignore_ascii_case("up"))
+                .unwrap_or(false)
+        });
+        if has_own_default_route && let Some(gid) = iommu_group {
+            default_route_groups.insert(gid);
+        }
+
+        raw_nics.push(RawNic {
+            pci_address,
+            vendor_id,
+            device_id,
+            kind,
+            interface_names,
+            bound_driver,
+            iommu_group,
+            has_own_default_route,
+            link_up,
+        });
+    }
+
+    let mut out: Vec<NetworkControllerDevice> = Vec::<NetworkControllerDevice>::new();
+    for nic in raw_nics {
+        let group_has_default_route: bool = nic.has_own_default_route
+            || nic
+                .iommu_group
+                .is_some_and(|gid: u32| default_route_groups.contains(&gid));
+        let mut reasons: Vec<String> = Vec::<String>::new();
+        let group_clean: bool = match nic.iommu_group {
+            Some(gid) => match group_is_net_passthrough_clean(group_device_classes.get(&gid)) {
+                Ok(()) => true,
+                Err(bad_cls) => {
+                    reasons.push(format!(
+                        "shares IOMMU group {gid} with non-network class {bad_cls:#08x}"
+                    ));
+                    false
+                }
+            },
+            None => {
+                reasons.push(String::from("no IOMMU group"));
+                false
+            }
+        };
+        if group_has_default_route {
+            let label: String = if nic.interface_names.is_empty() {
+                String::from("IOMMU group sibling")
+            } else {
+                nic.interface_names.join(",")
+            };
+            reasons.push(format!("active host default route ({label})"));
+        }
+        let passthrough_eligible: bool = group_clean && !group_has_default_route;
+        let ineligible_reason: Option<String> = if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("; "))
+        };
+        let kind_label: &str = match nic.kind {
+            NetworkControllerKind::Ethernet => "Ethernet",
+            NetworkControllerKind::Wifi => "Wi-Fi",
+        };
+        out.push(NetworkControllerDevice {
+            display_name: format!(
+                "{} {} [{:04x}:{:04x}] ({})",
+                pci_vendor_name(nic.vendor_id),
+                kind_label,
+                nic.vendor_id,
+                nic.device_id,
+                nic.pci_address
+            ),
+            pci_address: nic.pci_address,
+            vendor_id: nic.vendor_id,
+            device_id: nic.device_id,
+            kind: nic.kind,
+            interface_names: nic.interface_names,
+            bound_driver: nic.bound_driver,
+            iommu_group: nic.iommu_group,
+            has_active_default_route: group_has_default_route,
+            link_up: nic.link_up,
+            passthrough_eligible,
+            ineligible_reason,
+        });
+    }
+    out
+}
+
 fn group_is_gpu_passthrough_clean(classes_opt: Option<&Vec<u32>>) -> bool {
     let classes: &Vec<u32> = match classes_opt {
         Some(list) => list,
         None => return false,
     };
-    for class_code in classes {
-        let base_class: u32 = (*class_code >> 16) & 0xFF;
-        // Allow Display (0x03), Multimedia/HDMI Audio (0x04), Bridge (0x06), USB-C/Serial Bus (0x0C).
-        let allowed: bool = matches!(base_class, 0x03 | 0x04 | 0x06 | 0x0C);
+    for &class_code in classes {
+        let base_class: u32 = (class_code >> 16) & 0xFF;
+        let base_sub: u32 = (class_code >> 8) & 0xFFFF;
+        // R38-P2-03: Match `host_plan::is_unsafe_host_companion_class` 1:1 — allow Display (0x03),
+        // HDMI Audio (0x04), PCI-to-PCI/CardBus Bridges (0x0604/0x0607 ONLY, never Host/ISA/LPC),
+        // and GPU USB-C / Serial Bus (0x0C excluding SMBus 0x0c05).
+        let allowed: bool = matches!(base_class, 0x03 | 0x04)
+            || base_sub == 0x0604
+            || base_sub == 0x0607
+            || (base_class == 0x0C && base_sub != 0x0c05);
         if !allowed {
             return false;
         }
@@ -281,8 +716,11 @@ fn pci_vendor_name(vendor_id: u16) -> &'static str {
         0x10de => "NVIDIA",
         0x1002 => "AMD",
         0x8086 => "Intel",
+        0x10ec => "Realtek",
+        0x14e4 => "Broadcom",
+        0x1b21 => "ASMedia",
         0x1af4 => "VirtIO",
-        _ => "PCI GPU",
+        _ => "PCI",
     }
 }
 
@@ -495,6 +933,8 @@ mod tests {
                     iommu_group: Some(12),
                     is_primary_host_gpu: true,
                     passthrough_eligible: true,
+                    option_rom_present: false,
+                    option_rom_size_bytes: 0,
                 },
                 GpuDevice {
                     pci_address: String::from("0000:02:00.0"),
@@ -506,9 +946,13 @@ mod tests {
                     iommu_group: Some(16),
                     is_primary_host_gpu: false,
                     passthrough_eligible: true,
+                    option_rom_present: true,
+                    option_rom_size_bytes: 512 * 1024,
                 },
             ],
             storage_devices: Vec::<StorageDevice>::new(),
+            usb_controllers: Vec::new(),
+            network_controllers: Vec::new(),
         };
 
         let rec: ResourceAllocation = recommend_allocation(&inventory, &DetectedOs::Windows);
@@ -539,5 +983,43 @@ mod tests {
         fs::write(holders.join("dm-0"), b"").expect("create synthetic dm-0 holder");
         assert!(has_active_sysfs_holders(&tmp_dir, "nvme0n1"));
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_default_routes_gpu_option_rom_bar_and_rejects_pch_sram_usb_group() {
+        let route_v4: &str = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+enp7s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+wlp6s0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        let route_v6: &str = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 eth9
+";
+        let active: HashSet<String> = parse_default_route_ifaces(route_v4, route_v6);
+        assert!(active.contains("enp7s0"));
+        assert!(active.contains("eth9"));
+        assert!(!active.contains("wlp6s0"));
+
+        // PCH Group 5 (xHCI 0x0c0330 + PCH Shared SRAM 0x050000) MUST be rejected!
+        let pch_grp: Vec<u32> = vec![0x0c0330, 0x050000];
+        assert_eq!(
+            group_is_usb_passthrough_clean(Some(&pch_grp)),
+            Err(0x050000)
+        );
+        // Solo Maple Ridge xHCI Group 29 MUST pass!
+        let solo_grp: Vec<u32> = vec![0x0c0330];
+        assert_eq!(group_is_usb_passthrough_clean(Some(&solo_grp)), Ok(()));
+
+        // GPU `resource` line 6 Expansion ROM BAR = 512 KiB (0x88000000..0x8807ffff).
+        let res: &str = "\
+0x0000000084000000 0x0000000087ffffff 0x0000000000040200
+0x0000004050000000 0x000000405fffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000004060000000 0x0000004061ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000004000 0x000000000000407f 0x0000000000040101
+0x0000000088000000 0x000000008807ffff 0x0000000000046200
+";
+        assert_eq!(parse_pci_option_rom_bar_size(res), 512 * 1024);
     }
 }

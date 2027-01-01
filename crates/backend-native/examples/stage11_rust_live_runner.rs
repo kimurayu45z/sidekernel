@@ -316,6 +316,7 @@ fn main() {
             display_height: 720,
             identity_map_gib: 8,
             extra_kstg_blobs: &extra_blobs,
+            gpu_rom_override: None,
         })
         .expect("NativePartitionSession::launch_live failed");
 

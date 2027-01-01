@@ -579,7 +579,7 @@ SkSelectWorkspaceFromHobBytes (
 
           if ((EntryLen == 0) || ((Base & 0xFFFULL) != 0) || ((EntryLen & 0xFFFULL) != 0) ||
               !CheckedAddU64 (Base, EntryLen, &EntryEnd) ||
-              (OwnerKind < SKOC_OWNER_HOB_POOL) || (OwnerKind > SKOC_OWNER_DISPLAY_RING) ||
+              (OwnerKind < SKOC_OWNER_HOB_POOL) || (OwnerKind > SKOC_OWNER_PCI_OPTION_ROM) ||
               (Flags != 0U))
           {
             return SK_WS_ERR_MALFORMED_HOB;

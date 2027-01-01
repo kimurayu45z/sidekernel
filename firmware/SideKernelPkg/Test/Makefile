@@ -17,6 +17,8 @@ test:
 	$(OUT_DIR)/test_clock_runtime
 	$(CC) $(CFLAGS) $(SANFLAGS) ../Library/PrivateResetSystemLib/PrivateResetSystemLib.c test_reset_lib.c -o $(OUT_DIR)/test_reset_lib
 	$(OUT_DIR)/test_reset_lib
+	$(CC) $(CFLAGS) $(SANFLAGS) test_pci_rom.c -o $(OUT_DIR)/test_pci_rom
+	$(OUT_DIR)/test_pci_rom
 
 clean:
 	rm -rf $(OUT_DIR)

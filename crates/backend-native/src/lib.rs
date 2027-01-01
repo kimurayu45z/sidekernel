@@ -39,10 +39,11 @@ use sidekernel_partition::{
 use sidekernel_payload::{
     DecodedHobSummary, DecodedOccupiedRange, EFI_ACPI_MEMORY_NVS, EFI_RESERVED_MEMORY_TYPE,
     EFI_RUNTIME_SERVICES_DATA, FirmwareVolumePlacement, GraphicsInfoHob, HobLayoutConfig, HobList,
-    ResolvedVerifiedFirmwareProfile, SKOC_OWNER_ACPI_RECLAIM, SKOC_OWNER_CLOCK_NVS,
-    SKOC_OWNER_CLOCK_RUNTIME, SKOC_OWNER_DISPLAY_RING, SKOC_OWNER_ELF_SEGMENT,
-    SKOC_OWNER_FIRMWARE_VOLUME, SKOC_OWNER_HOB_POOL, SKOC_OWNER_PAGE_TABLES, SKOC_OWNER_STACK,
-    ValidatedElfPayload, build_universal_payload_hobs, decode_edk2_hob_list, select_edk2_workspace,
+    PciOptionRomPlacement, ResolvedVerifiedFirmwareProfile, SKOC_OWNER_ACPI_RECLAIM,
+    SKOC_OWNER_CLOCK_NVS, SKOC_OWNER_CLOCK_RUNTIME, SKOC_OWNER_DISPLAY_RING,
+    SKOC_OWNER_ELF_SEGMENT, SKOC_OWNER_FIRMWARE_VOLUME, SKOC_OWNER_HOB_POOL,
+    SKOC_OWNER_PAGE_TABLES, SKOC_OWNER_PCI_OPTION_ROM, SKOC_OWNER_STACK, ValidatedElfPayload,
+    build_universal_payload_hobs_with_roms, decode_edk2_hob_list, select_edk2_workspace,
     validate_elf64_payload,
 };
 use tokio::sync::mpsc;
@@ -208,6 +209,7 @@ fn stage_sealed_partition_artifacts_inner(
         plan,
         elf_image,
         &hob_layout,
+        &[],
         Some(expected_digest),
         Some(*verified_profile.build_report_digest()),
     )
@@ -220,13 +222,25 @@ pub fn stage_partition_artifacts(
     elf_image: &[u8],
     hob_layout: &HobLayoutConfig,
 ) -> Result<StagedPartitionArtifacts, CoreError> {
-    stage_partition_artifacts_inner(plan, elf_image, hob_layout, None, None)
+    stage_partition_artifacts_inner(plan, elf_image, hob_layout, &[], None, None)
+}
+
+/// Variant of [`stage_partition_artifacts`] accepting host-staged PCIe Option ROM placements
+/// (`"SKOR"` v1 GUID HOB + `EfiBootServicesData` MemoryAllocation HOBs, Stage 16).
+pub fn stage_partition_artifacts_with_roms(
+    plan: &PartitionPlan,
+    elf_image: &[u8],
+    hob_layout: &HobLayoutConfig,
+    pci_option_roms: &[PciOptionRomPlacement],
+) -> Result<StagedPartitionArtifacts, CoreError> {
+    stage_partition_artifacts_inner(plan, elf_image, hob_layout, pci_option_roms, None, None)
 }
 
 fn stage_partition_artifacts_inner(
     plan: &PartitionPlan,
     elf_image: &[u8],
     hob_layout: &HobLayoutConfig,
+    pci_option_roms: &[PciOptionRomPlacement],
     verified_elf_sha256: Option<[u8; 32]>,
     verified_build_report_digest: Option<[u8; 32]>,
 ) -> Result<StagedPartitionArtifacts, CoreError> {
@@ -247,8 +261,9 @@ fn stage_partition_artifacts_inner(
         build_acpi_bundle(plan).map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
     let elf: ValidatedElfPayload = validate_elf64_payload(elf_image, plan)
         .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
-    let hobs: HobList = build_universal_payload_hobs(plan, &acpi, &elf, hob_layout)
-        .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+    let hobs: HobList =
+        build_universal_payload_hobs_with_roms(plan, &acpi, &elf, hob_layout, pci_option_roms)
+            .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
 
     if !acpi.verify_all_checksums() {
         return Err(CoreError::InvalidConfig(String::from(
@@ -381,6 +396,21 @@ fn stage_partition_artifacts_inner(
                 "firmware_volume",
             ));
         }
+    }
+    for rom in pci_option_roms {
+        let aligned_len: u64 = rom.aligned_page_len().ok_or_else(|| {
+            CoreError::InvalidConfig(String::from("PCI Option ROM placement overflow"))
+        })?;
+        let rom_end: u64 = rom
+            .rom_phys_base
+            .checked_add(aligned_len)
+            .ok_or_else(|| CoreError::InvalidConfig(String::from("PCI Option ROM end overflow")))?;
+        expected_skoc.push((
+            rom.rom_phys_base,
+            rom_end,
+            SKOC_OWNER_PCI_OPTION_ROM,
+            "pci_option_rom",
+        ));
     }
     if let Some(pm) = plan.private_memory {
         if let Some(clk) = pm.clock {
@@ -1117,6 +1147,7 @@ pub struct NativeBackend {
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     nvram_seed_path: Option<PathBuf>,
+    gpu_rom_path: Option<PathBuf>,
     initial_clock_unix_secs: Option<i64>,
     extra_pci_bdfs: Vec<String>,
     allow_live_hardware: bool,
@@ -1135,6 +1166,7 @@ impl NativeBackend {
             firmware_dir,
             state_dir,
             nvram_seed_path: None,
+            gpu_rom_path: None,
             initial_clock_unix_secs: None,
             extra_pci_bdfs: Vec::<String>::new(),
             allow_live_hardware: false,
@@ -1151,6 +1183,12 @@ impl NativeBackend {
     /// Configures an optional pre-seeded 256 KiB authenticated NVRAM template for first boot.
     pub fn with_nvram_seed(mut self, nvram_seed_path: Option<PathBuf>) -> Self {
         self.nvram_seed_path = nvram_seed_path;
+        self
+    }
+
+    /// Configures an optional explicit GPU PCIe Option ROM / VBIOS `.rom` override (`--gpu-rom`).
+    pub fn with_gpu_rom_path(mut self, gpu_rom_path: Option<PathBuf>) -> Self {
+        self.gpu_rom_path = gpu_rom_path;
         self
     }
 
@@ -1359,6 +1397,7 @@ impl ExecutionBackend for NativeBackend {
         let firmware_dir: PathBuf = self.resolve_firmware_dir()?;
         let state_dir: PathBuf = self.resolve_state_dir();
         let nvram_seed: Option<PathBuf> = self.nvram_seed_path.clone();
+        let gpu_rom: Option<PathBuf> = self.gpu_rom_path.clone();
         let clock_unix_secs: Option<i64> = self.initial_clock_unix_secs;
         let extra_pci: Vec<String> = self.extra_pci_bdfs.clone();
         let profile_clone: OsProfile = profile.clone();
@@ -1382,6 +1421,7 @@ impl ExecutionBackend for NativeBackend {
                 firmware_dir,
                 state_dir,
                 nvram_seed,
+                gpu_rom,
                 clock_unix_secs,
                 extra_pci,
             )

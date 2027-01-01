@@ -11,6 +11,7 @@
 #include <IndustryStandard/SideKernelResetAbi.h>
 #include <IndustryStandard/SideKernelTpmAbi.h>
 #include <IndustryStandard/SideKernelNvramAbi.h>
+#include <IndustryStandard/SideKernelPciRomAbi.h>
 
 /* 1. SKCL discovery HOB: 48-byte payload / 72-byte outer GUID HOB. */
 _Static_assert(sizeof(SIDEKERNEL_HOB_GENERIC_HEADER) == 8, "HOB generic header must be 8 bytes");
@@ -128,3 +129,19 @@ _Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, StoreSize) == 24, "SKNV St
 _Static_assert(offsetof(SIDEKERNEL_NVRAM_HOB_PAYLOAD, Reserved) == 28, "SKNV Reserved @ 28");
 _Static_assert(SIDEKERNEL_NVRAM_HOB_OUTER_SIZE == 56U, "SKNV outer size == 56");
 _Static_assert(SIDEKERNEL_NVRAM_STORE_SIZE == 0x40000U, "SKNV store size == 256 KiB");
+
+/* 9. SKOR staged PCIe Option ROM HOB: 16-byte header + 24-byte entries. */
+_Static_assert(sizeof(SIDEKERNEL_PCI_ROM_HOB_HEADER) == 16, "SKOR header must be 16 bytes");
+_Static_assert(sizeof(SIDEKERNEL_PCI_ROM_HOB_ENTRY) == 24, "SKOR entry must be 24 bytes");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_HEADER, Magic) == 0, "SKOR Magic @ 0");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_HEADER, Version) == 4, "SKOR Version @ 4");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_HEADER, EntryCount) == 6, "SKOR EntryCount @ 6");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_HEADER, EntrySize) == 8, "SKOR EntrySize @ 8");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_HEADER, Reserved) == 12, "SKOR Reserved @ 12");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_ENTRY, Segment) == 0, "SKOR Segment @ 0");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_ENTRY, Bus) == 2, "SKOR Bus @ 2");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_ENTRY, DevFn) == 3, "SKOR DevFn @ 3");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_ENTRY, Reserved) == 4, "SKOR Entry Reserved @ 4");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_ENTRY, RomPhysBase) == 8, "SKOR RomPhysBase @ 8");
+_Static_assert(offsetof(SIDEKERNEL_PCI_ROM_HOB_ENTRY, RomByteLen) == 16, "SKOR RomByteLen @ 16");
+_Static_assert(SKOC_OWNER_PCI_OPTION_ROM == 10U, "SKOC PCI Option ROM owner == 10");

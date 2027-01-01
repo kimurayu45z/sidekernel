@@ -40,6 +40,8 @@ const FALLBACK_UNIX_SECS: i64 = 1_798_720_496; // 2026-12-31T12:34:56Z
 /// Parsed partition CPU list paired with host `(package_id, core_id) -> thread_count`.
 pub type ParsedHostCpus = (Vec<PartitionCpu>, HashMap<(u32, u32), u32>);
 
+type DiscoveredPciLeases = (Vec<PciRootBridge>, Vec<PciLease>, Option<(u16, u8, u8)>);
+
 /// Complete, validated bare-metal launch specification for a single partition incarnation.
 #[derive(Debug, Clone)]
 pub struct NativeLaunchSpec {
@@ -61,6 +63,10 @@ pub struct LaunchSynthesisOptions {
     pub display_height: u32,
     pub tpm: Option<Tpm2Interface>,
     pub initial_time: CivilTime,
+    /// Explicit `(segment, bus, devfn)` of a QEMU `bochs-display` (`0x1234:0x1111`) adapter when
+    /// running offline QEMU verification. Must stay `None` for real bare-metal NVIDIA/AMD/Intel
+    /// GPUs so `UefiPayloadPkg/GraphicsOutputDxe` never hijacks uninitialized GDDR BAR1 (`Trap #1`).
+    pub bochs_display_bdf: Option<(u16, u8, u8)>,
 }
 
 impl Default for LaunchSynthesisOptions {
@@ -72,6 +78,7 @@ impl Default for LaunchSynthesisOptions {
             tpm: None,
             initial_time: CivilTime::from_civil_seconds(FALLBACK_UNIX_SECS, 0, 0, 0)
                 .expect("fallback civil time"),
+            bochs_display_bdf: None,
         }
     }
 }
@@ -410,6 +417,23 @@ pub struct PciGroupMemberInfo {
     /// `true` for PCI-to-PCI / CardBus bridge headers (`header_type != 0x00`), which are never
     /// leased directly as partition endpoints.
     pub is_bridge: bool,
+    /// `true` for host-critical chipset functions (e.g. PCH Shared SRAM `0x0500xx`, SMBus
+    /// `0x0c05xx`, Host/ISA/LPC bridges, legacy System Peripherals `0x08xxxx`) that must NEVER
+    /// be auto-expanded even when sharing a multi-function slot like `0000:00:14.{0,2}` (`Trap #3`).
+    pub is_unsafe_host_companion: bool,
+}
+
+/// Returns `true` for host-critical PCI chipset classes that must never be swept into a guest
+/// partition via same-slot IOMMU group expansion (`Trap #3`).
+pub fn is_unsafe_host_companion_class(class_code: u32) -> bool {
+    let base_class: u32 = (class_code >> 16) & 0xFF;
+    let base_sub: u32 = (class_code >> 8) & 0xFFFF;
+    base_class == 0x05 // Memory Controller / PCH Shared SRAM (e.g. 0000:00:14.2)
+        || base_class == 0x08 // Base System Peripheral (PIC/DMA/Timer/RTC)
+        || base_sub == 0x0600 // Host Bridge
+        || base_sub == 0x0601 // ISA Bridge
+        || base_sub == 0x0602 // EISA Bridge
+        || base_sub == 0x0c05 // SMBus Controller
 }
 
 /// Expands requested PCIe BDFs to include all sibling endpoint functions sharing the same
@@ -464,6 +488,11 @@ pub fn expand_iommu_group_endpoints(
                 m_devfn >> 3,
                 m_devfn & 0x7
             );
+            if member.is_unsafe_host_companion {
+                return Err(CoreError::InvalidConfig(format!(
+                    "PCI device {req_bdf} shares IOMMU group {group_id} with host-critical chipset function {m_canon}; refusing passthrough to protect Host Linux"
+                )));
+            }
             let same_slot: bool = requested_slots.contains(&(m_seg, m_bus, m_devfn >> 3));
             let explicitly_requested: bool = requested_set.contains(&m_canon);
             if same_slot || explicitly_requested {
@@ -532,9 +561,11 @@ pub fn expand_requested_pci_bdfs_from_sysfs(
                 }
                 let m_dir: PathBuf = sysfs_root.join("bus/pci/devices").join(&name);
                 let is_bridge: bool = is_pci_bridge_sysfs(&m_dir);
+                let is_unsafe_host_companion: bool = is_unsafe_host_companion_sysfs(&m_dir);
                 members.push(PciGroupMemberInfo {
                     bdf: name,
                     is_bridge,
+                    is_unsafe_host_companion,
                 });
             }
         }
@@ -542,12 +573,20 @@ pub fn expand_requested_pci_bdfs_from_sysfs(
             members.push(PciGroupMemberInfo {
                 bdf: canon,
                 is_bridge: is_pci_bridge_sysfs(&dev_dir),
+                is_unsafe_host_companion: is_unsafe_host_companion_sysfs(&dev_dir),
             });
         }
         groups.insert(group_id, members);
     }
 
     expand_iommu_group_endpoints(requested_bdfs, &groups, &bdf_to_group)
+}
+
+fn is_unsafe_host_companion_sysfs(dev_dir: &Path) -> bool {
+    fs::read_to_string(dev_dir.join("class"))
+        .ok()
+        .and_then(|raw: String| parse_u32_auto(raw.trim()).ok())
+        .is_some_and(is_unsafe_host_companion_class)
 }
 
 fn is_pci_bridge_sysfs(dev_dir: &Path) -> bool {
@@ -665,7 +704,7 @@ pub fn discover_live_launch_spec(
 
     let expanded_pci_bdfs: Vec<String> =
         expand_requested_pci_bdfs_from_sysfs(&pci_bdfs, Path::new("/sys"))?;
-    let (pci_roots, devices): (Vec<PciRootBridge>, Vec<PciLease>) =
+    let (pci_roots, devices, bochs_display_bdf): DiscoveredPciLeases =
         discover_pci_leases_from_sysfs(&expanded_pci_bdfs, &ecam_by_seg)?;
 
     let tpm: Option<Tpm2Interface> = if profile.resources.tpm2_enabled {
@@ -699,6 +738,13 @@ pub fn discover_live_launch_spec(
                 CoreError::InvalidConfig(format!("invalid NVRAM seed {}: {e}", path.display()))
             })?
         }
+        None if profile.resources.secure_boot => {
+            // Trap #2: Seed fresh bare-metal profiles with host factory UEFI `db`/`KEK` ESLs
+            // (Microsoft Windows PCA + 3rd-Party UEFI CA 2011/2023 for NVIDIA/AMD GOP Option ROMs).
+            crate::session_runtime::read_host_efivars_secure_boot_entries(Path::new(
+                "/sys/firmware/efi/efivars",
+            ))
+        }
         None => Vec::<AuthenticatedNvramEntry>::new(),
     };
 
@@ -708,6 +754,7 @@ pub fn discover_live_launch_spec(
         display_height: profile.display.height,
         tpm,
         initial_time: resolve_initial_civil_time(clock_unix_secs_override),
+        bochs_display_bdf,
     };
 
     build_launch_spec_from_pools_with_options(
@@ -912,10 +959,14 @@ pub fn build_launch_spec_from_pools_with_options(
             ))
         })?;
 
-    // Synthesize GraphicsInfoHob when a leased PCI Display Controller (class 0x03) carries a
-    // linear framebuffer BAR covering the requested resolution.
-    let graphics: Option<GraphicsInfoHob> =
-        synthesize_graphics_hob(&devices, opts.display_width, opts.display_height);
+    // Synthesize GraphicsInfoHob ONLY for QEMU `bochs-display` (`0x1234:0x1111`), NEVER for real
+    // bare-metal NVIDIA/AMD/Intel GPUs whose VRAM BAR1 is uninitialized after FLR (`Trap #1`).
+    let graphics: Option<GraphicsInfoHob> = synthesize_graphics_hob(
+        &devices,
+        opts.bochs_display_bdf,
+        opts.display_width,
+        opts.display_height,
+    );
 
     let allow_no_pci: bool = pci_roots.is_empty();
     let plan: PartitionPlan = PartitionPlanBuilder {
@@ -999,16 +1050,18 @@ pub fn build_launch_spec_from_pools_with_options(
 
 fn synthesize_graphics_hob(
     devices: &[PciLease],
+    bochs_display_bdf: Option<(u16, u8, u8)>,
     requested_width: u32,
     requested_height: u32,
 ) -> Option<GraphicsInfoHob> {
+    let target_bdf: (u16, u8, u8) = bochs_display_bdf?;
     let width: u32 = requested_width.clamp(640, 1920);
     let height: u32 = requested_height.clamp(480, 1200);
     let fb_size_u64: u64 = u64::from(width) * u64::from(height) * 4;
     let fb_size: u32 = u32::try_from(fb_size_u64).ok()?;
 
     for dev in devices {
-        if !dev.is_display_controller() {
+        if !dev.is_display_controller() || (dev.segment, dev.bus, dev.devfn) != target_bdf {
             continue;
         }
         if let Some(fb_bar) = dev
@@ -1067,10 +1120,11 @@ fn compute_identity_map_gib(plan: &PartitionPlan, cpu_phys_address_bits: u8) -> 
 fn discover_pci_leases_from_sysfs(
     bdfs: &[String],
     ecam_by_seg: &BTreeMap<u16, u64>,
-) -> Result<(Vec<PciRootBridge>, Vec<PciLease>), CoreError> {
+) -> Result<DiscoveredPciLeases, CoreError> {
     let mut devices: Vec<PciLease> = Vec::<PciLease>::new();
     let mut root_windows: BTreeMap<(u16, u8), Vec<PciApertureWindow>> =
         BTreeMap::<(u16, u8), Vec<PciApertureWindow>>::new();
+    let mut bochs_display_bdf: Option<(u16, u8, u8)> = None;
 
     for bdf_str in bdfs {
         let (seg, bus, devfn): (u16, u8, u8) = parse_pci_bdf(bdf_str)?;
@@ -1094,6 +1148,15 @@ fn discover_pci_leases_from_sysfs(
         let class_code: Option<u32> = fs::read_to_string(dev_dir.join("class"))
             .ok()
             .and_then(|s: String| parse_u32_auto(s.trim()).ok());
+        let vendor_id: Option<u32> = fs::read_to_string(dev_dir.join("vendor"))
+            .ok()
+            .and_then(|s: String| parse_u32_auto(s.trim()).ok());
+        let device_id: Option<u32> = fs::read_to_string(dev_dir.join("device"))
+            .ok()
+            .and_then(|s: String| parse_u32_auto(s.trim()).ok());
+        if bochs_display_bdf.is_none() && vendor_id == Some(0x1234) && device_id == Some(0x1111) {
+            bochs_display_bdf = Some((seg, bus, devfn));
+        }
 
         let res_txt: String = fs::read_to_string(dev_dir.join("resource")).map_err(|e| {
             CoreError::InvalidConfig(format!(
@@ -1179,7 +1242,7 @@ fn discover_pci_leases_from_sysfs(
         });
     }
 
-    Ok((pci_roots, devices))
+    Ok((pci_roots, devices, bochs_display_bdf))
 }
 
 fn uapi_kind_to_memory_kind(code: u32) -> Result<MemoryKind, CoreError> {
@@ -1362,13 +1425,14 @@ apicid\t\t: 2
                 mmio_length: 0x5000,
             }),
             initial_time: resolve_initial_civil_time(Some(FALLBACK_UNIX_SECS)),
+            bochs_display_bdf: Some((0, 2, 0)),
         };
         let spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
-            cpus,
+            cpus.clone(),
             HashMap::<(u32, u32), u32>::new(),
-            pools,
-            pci_roots,
-            devices,
+            pools.clone(),
+            pci_roots.clone(),
+            devices.clone(),
             Vec::new(),
             Vec::new(),
             1,
@@ -1383,6 +1447,26 @@ apicid\t\t: 2
         assert_eq!(gfx.display_bdf, (0, 2, 0));
         assert!(spec.plan.tpm.is_some());
         assert!(spec.identity_map_gib >= 15);
+
+        // Trap #1 regression proof: real bare-metal GPU (`bochs_display_bdf = None`) MUST NOT
+        // emit `GraphicsInfoHob` over uninitialized GDDR BAR1!
+        let bare_metal_opts: LaunchSynthesisOptions = LaunchSynthesisOptions {
+            bochs_display_bdf: None,
+            ..opts
+        };
+        let bare_spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
+            cpus,
+            HashMap::<(u32, u32), u32>::new(),
+            pools,
+            pci_roots,
+            devices,
+            Vec::new(),
+            Vec::new(),
+            1,
+            bare_metal_opts,
+        )
+        .expect("synthesize bare-metal gpu spec");
+        assert!(bare_spec.hob_layout.graphics.is_none());
     }
 
     #[test]
@@ -1432,14 +1516,17 @@ apicid\t\t: 2
                 PciGroupMemberInfo {
                     bdf: String::from("0000:00:01.0"),
                     is_bridge: true,
+                    is_unsafe_host_companion: false,
                 },
                 PciGroupMemberInfo {
                     bdf: String::from("0000:06:00.0"),
                     is_bridge: false,
+                    is_unsafe_host_companion: false,
                 },
                 PciGroupMemberInfo {
                     bdf: String::from("0000:06:00.1"),
                     is_bridge: false,
+                    is_unsafe_host_companion: false,
                 },
             ],
         );
@@ -1460,10 +1547,12 @@ apicid\t\t: 2
                 PciGroupMemberInfo {
                     bdf: String::from("0000:08:00.0"),
                     is_bridge: false,
+                    is_unsafe_host_companion: false,
                 },
                 PciGroupMemberInfo {
                     bdf: String::from("0000:09:00.0"),
                     is_bridge: false,
+                    is_unsafe_host_companion: false,
                 },
             ],
         );
@@ -1486,6 +1575,29 @@ apicid\t\t: 2
             both,
             vec![String::from("0000:08:00.0"), String::from("0000:09:00.0")]
         );
+
+        // Trap #3 regression proof: Intel PCH xHCI `0000:00:14.0` sharing same slot + IOMMU group 5
+        // with PCH Shared SRAM `0000:00:14.2` (`is_unsafe_host_companion = true`) MUST BE REJECTED!
+        groups.insert(
+            5,
+            vec![
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:00:14.0"),
+                    is_bridge: false,
+                    is_unsafe_host_companion: false,
+                },
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:00:14.2"),
+                    is_bridge: false,
+                    is_unsafe_host_companion: true,
+                },
+            ],
+        );
+        bdf_to_group.insert(String::from("0000:00:14.0"), 5);
+        let pch_err: CoreError =
+            expand_iommu_group_endpoints(&[String::from("0000:00:14.0")], &groups, &bdf_to_group)
+                .expect_err("must reject PCH xHCI sharing group with PCH Shared SRAM");
+        assert!(pch_err.to_string().contains("0000:00:14.2"));
     }
 
     #[test]
@@ -1571,6 +1683,7 @@ apicid\t\t: 2
                 mmio_length: 0x5000,
             }),
             initial_time: resolve_initial_civil_time(Some(FALLBACK_UNIX_SECS)),
+            bochs_display_bdf: None,
         };
 
         let spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(

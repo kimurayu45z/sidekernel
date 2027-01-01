@@ -19,6 +19,7 @@ use sidekernel_partition::{
 use crate::elf::{
     EmbeddedFirmwareVolume, MAX_CANONICAL_4LEVEL_IDENTITY, PayloadError, ValidatedElfPayload,
 };
+use crate::pci_rom::{MAX_PCI_OPTION_ROM_BYTES, PciOptionRomPlacement};
 
 /// PI HOB Type: PHIT (Phase Handoff Information Table).
 pub const EFI_HOB_TYPE_HANDOFF: u16 = 0x0001;
@@ -86,6 +87,11 @@ pub const GUID_SIDEKERNEL_NVRAM: [u8; 16] = [
     0x56, 0x4E, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x25,
 ];
 
+/// SideKernel staged PCIe Option ROM override discovery GUID HOB (`534b4f52-5281-4f4c-91c8-d5d54f8b3b26`, magic `"SKOR"` v1).
+pub const GUID_SIDEKERNEL_PCI_ROM: [u8; 16] = [
+    0x52, 0x4F, 0x4B, 0x53, 0x81, 0x52, 0x4C, 0x4F, 0x91, 0xC8, 0xD5, 0xD5, 0x4F, 0x8B, 0x3B, 0x26,
+];
+
 /// Fixed 256 KiB pre-seeded EMU NVRAM store size matching `PcdVariableStoreSize = 0x40000`.
 pub const SIDEKERNEL_NVRAM_STORE_SIZE: u32 = 0x0004_0000;
 
@@ -99,6 +105,7 @@ pub const SKOC_OWNER_ACPI_RECLAIM: u32 = 6;
 pub const SKOC_OWNER_CLOCK_NVS: u32 = 7;
 pub const SKOC_OWNER_CLOCK_RUNTIME: u32 = 8;
 pub const SKOC_OWNER_DISPLAY_RING: u32 = 9;
+pub const SKOC_OWNER_PCI_OPTION_ROM: u32 = 10;
 
 /// System memory attributes: PRESENT | INITIALIZED | TESTED | UC | WC | WT | WB (`0x3C07`).
 pub const SYSTEM_MEMORY_ATTR: u32 = 0x0000_3C07;
@@ -633,12 +640,24 @@ pub fn select_edk2_workspace(
     })
 }
 
-/// Builds and cross-validates a complete `edk2-stable202511` PI HOB list.
+/// Builds and cross-validates a complete `edk2-stable202511` PI HOB list (no staged PCI Option ROMs).
 pub fn build_universal_payload_hobs(
     plan: &PartitionPlan,
     acpi: &AcpiBundle,
     elf: &ValidatedElfPayload,
     layout: &HobLayoutConfig,
+) -> Result<HobList, PayloadError> {
+    build_universal_payload_hobs_with_roms(plan, acpi, elf, layout, &[])
+}
+
+/// Builds and cross-validates a complete `edk2-stable202511` PI HOB list with optional host-staged
+/// PCIe Option ROM placements (`"SKOR"` v1 GUID HOB + `EfiBootServicesData` MemoryAllocation HOBs).
+pub fn build_universal_payload_hobs_with_roms(
+    plan: &PartitionPlan,
+    acpi: &AcpiBundle,
+    elf: &ValidatedElfPayload,
+    layout: &HobLayoutConfig,
+    pci_option_roms: &[PciOptionRomPlacement],
 ) -> Result<HobList, PayloadError> {
     plan.validate()
         .map_err(|e| PayloadError::HobError(e.to_string()))?;
@@ -827,6 +846,34 @@ pub fn build_universal_payload_hobs(
         staged_fvs.push((fv, fv_range));
     }
 
+    if pci_option_roms.len() > 16 {
+        return Err(PayloadError::HobError(format!(
+            "pci_option_roms count ({}) exceeds SKOR v1 limit (16)",
+            pci_option_roms.len()
+        )));
+    }
+    let mut staged_rom_ranges: Vec<(PciOptionRomPlacement, PhysicalRange)> =
+        Vec::<(PciOptionRomPlacement, PhysicalRange)>::with_capacity(pci_option_roms.len());
+    for rom in pci_option_roms {
+        if rom.rom_phys_base == 0
+            || (rom.rom_phys_base & 0xFFF) != 0
+            || rom.rom_byte_len < 512
+            || rom.rom_byte_len > MAX_PCI_OPTION_ROM_BYTES as u64
+        {
+            return Err(PayloadError::HobError(format!(
+                "invalid SKOR PCI Option ROM placement base={:#x} len={:#x}",
+                rom.rom_phys_base, rom.rom_byte_len
+            )));
+        }
+        let aligned_len: u64 = rom
+            .aligned_page_len()
+            .ok_or_else(|| PayloadError::HobError(String::from("PCI Option ROM size overflow")))?;
+        let rom_range: PhysicalRange =
+            PhysicalRange::new(rom.rom_phys_base, aligned_len, MemoryKind::UsableRam)
+                .map_err(|e| PayloadError::HobError(e.to_string()))?;
+        staged_rom_ranges.push((*rom, rom_range));
+    }
+
     // Collect ALL live allocations and verify every one resides in `plan.ram`, within address width,
     // and is mutually disjoint.
     let mut live_allocations: Vec<PhysicalRange> = vec![
@@ -836,6 +883,9 @@ pub fn build_universal_payload_hobs(
     ];
     for (_, fv_range) in &staged_fvs {
         live_allocations.push(*fv_range);
+    }
+    for (_, rom_range) in &staged_rom_ranges {
+        live_allocations.push(*rom_range);
     }
     for seg in &elf.segments {
         live_allocations.push(seg.as_physical_range()?);
@@ -903,6 +953,9 @@ pub fn build_universal_payload_hobs(
     ];
     for (_, fv_range) in &staged_fvs {
         occupied_with_owners.push((*fv_range, SKOC_OWNER_FIRMWARE_VOLUME));
+    }
+    for (_, rom_range) in &staged_rom_ranges {
+        occupied_with_owners.push((*rom_range, SKOC_OWNER_PCI_OPTION_ROM));
     }
     for seg in &elf.segments {
         let seg_r: PhysicalRange = seg.as_physical_range()?;
@@ -1058,9 +1111,13 @@ pub fn build_universal_payload_hobs(
     }
 
     // P0-5: Emit persistent page-aligned `EFI_HOB_TYPE_MEMORY_ALLOCATION` (`EfiBootServicesData`)
-    // records for EVERY RAM-backed firmware volume so DXE Core GCD never hands out FV pages as free!
+    // records for EVERY RAM-backed firmware volume and staged PCIe Option ROM so DXE Core GCD
+    // never allocates over them before `SideKernelPciRomDxe::GetPciRom()` copies them!
     for (_, fv_range) in &staged_fvs {
         append_memory_allocation_hob(&mut out, *fv_range, EFI_BOOT_SERVICES_DATA);
+    }
+    for (_, rom_range) in &staged_rom_ranges {
+        append_memory_allocation_hob(&mut out, *rom_range, EFI_BOOT_SERVICES_DATA);
     }
 
     for root in &plan.pci_roots {
@@ -1212,6 +1269,25 @@ pub fn build_universal_payload_hobs(
             crate::smbios::GUID_UNIVERSAL_PAYLOAD_SMBIOS3_TABLE,
             &smbios_payload,
         )?;
+    }
+
+    // 8b6. Optional Staged PCIe Option ROM Override GUID HOB (`SKOR` v1, Stage 16).
+    if !staged_rom_ranges.is_empty() {
+        let mut skor_payload: Vec<u8> = Vec::<u8>::with_capacity(16 + staged_rom_ranges.len() * 24);
+        skor_payload.extend_from_slice(b"SKOR");
+        skor_payload.extend_from_slice(&1u16.to_le_bytes()); // Version 1
+        skor_payload.extend_from_slice(&(staged_rom_ranges.len() as u16).to_le_bytes());
+        skor_payload.extend_from_slice(&24u32.to_le_bytes()); // EntrySize = 24
+        skor_payload.extend_from_slice(&0u32.to_le_bytes()); // Reserved = 0
+        for (rom, _) in &staged_rom_ranges {
+            skor_payload.extend_from_slice(&rom.segment.to_le_bytes());
+            skor_payload.push(rom.bus);
+            skor_payload.push(rom.devfn);
+            skor_payload.extend_from_slice(&0u32.to_le_bytes()); // Reserved = 0
+            skor_payload.extend_from_slice(&rom.rom_phys_base.to_le_bytes());
+            skor_payload.extend_from_slice(&rom.rom_byte_len.to_le_bytes());
+        }
+        append_guid_hob(&mut out, GUID_SIDEKERNEL_PCI_ROM, &skor_payload)?;
     }
 
     // 8c. Occupied-Range Metadata GUID HOB (`SKOC`, R6-05): communicates ALL page-rounded live

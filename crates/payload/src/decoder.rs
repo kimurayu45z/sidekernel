@@ -15,12 +15,13 @@ use crate::hob::{
     EFI_HOB_TYPE_GUID_EXTENSION, EFI_HOB_TYPE_HANDOFF, EFI_HOB_TYPE_MEMORY_ALLOCATION,
     EFI_HOB_TYPE_RESOURCE_DESCRIPTOR, EFI_MEMORY_RUNTIME, EFI_RUNTIME_SERVICES_DATA,
     GUID_EFI_GRAPHICS_INFO, GUID_SIDEKERNEL_CLOCK, GUID_SIDEKERNEL_NVRAM,
-    GUID_SIDEKERNEL_OCCUPIED_RANGES, GUID_SIDEKERNEL_RESET, GUID_SIDEKERNEL_TPM,
-    GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
+    GUID_SIDEKERNEL_OCCUPIED_RANGES, GUID_SIDEKERNEL_PCI_ROM, GUID_SIDEKERNEL_RESET,
+    GUID_SIDEKERNEL_TPM, GUID_UNIVERSAL_PAYLOAD_ACPI_TABLE, GUID_UNIVERSAL_PAYLOAD_EXTRA_DATA,
     GUID_UNIVERSAL_PAYLOAD_PCI_ROOT_BRIDGE, GUID_UPL_PCI_SEGMENT_INFO, HobList,
     SIDEKERNEL_NVRAM_STORE_SIZE, SK_WS_MAX_OCCUPIED, SK_WS_MAX_RESOURCES, SYSTEM_MEMORY_ATTR,
     UEFI_EISA_PNP0A08,
 };
+use crate::pci_rom::MAX_PCI_OPTION_ROM_BYTES;
 
 /// Decoded ExtraData firmware-volume entry parsed independently from `UNIVERSAL_PAYLOAD_EXTRA_DATA`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +98,16 @@ pub struct DecodedSmbios3Hob {
     pub entry_point_phys: u64,
 }
 
+/// Decoded `SKOR` v1 staged PCIe Option ROM entry (`534b4f52-5281-4f4c-91c8-d5d54f8b3b26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedPciRomEntry {
+    pub segment: u16,
+    pub bus: u8,
+    pub devfn: u8,
+    pub rom_phys_base: u64,
+    pub rom_byte_len: u64,
+}
+
 /// Decoded `SKOC` occupied-range entry communicated to Patch `0002` in the binary HOB stream (R6-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedOccupiedRange {
@@ -134,6 +145,7 @@ pub struct DecodedHobSummary {
     pub tpm_hob: Option<DecodedTpmHob>,
     pub nvram_hob: Option<DecodedNvramHob>,
     pub smbios3_hob: Option<DecodedSmbios3Hob>,
+    pub pci_option_roms: Vec<DecodedPciRomEntry>,
     pub occupied_ranges: Vec<DecodedOccupiedRange>,
     pub system_memory_ranges: Vec<(u64, u64)>,
     pub simulated_efi_memory_map: Vec<SimulatedEfiMemoryDescriptor>,
@@ -246,6 +258,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
     let mut tpm_hob: Option<DecodedTpmHob> = None;
     let mut nvram_hob: Option<DecodedNvramHob> = None;
     let mut smbios3_hob: Option<DecodedSmbios3Hob> = None;
+    let mut pci_option_roms: Option<Vec<DecodedPciRomEntry>> = None;
     let mut occupied_ranges: Option<Vec<DecodedOccupiedRange>> = None;
     let mut sys_mem_ranges: Vec<(u64, u64)> = Vec::<(u64, u64)>::new();
     let mut all_allocations: Vec<(u64, u64, u32)> = Vec::<(u64, u64, u32)>::new();
@@ -703,6 +716,73 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                         revision: payload[0],
                         entry_point_phys: rd_u64(payload, 4)?,
                     });
+                } else if guid == GUID_SIDEKERNEL_PCI_ROM {
+                    if pci_option_roms.is_some() {
+                        return Err(PayloadError::HobError(String::from(
+                            "duplicate SKOR PCI Option ROM GUID HOB",
+                        )));
+                    }
+                    if payload.len() < 16 || &payload[0..4] != b"SKOR" {
+                        return Err(PayloadError::HobError(String::from(
+                            "SKOR PCI Option ROM GUID HOB header invalid",
+                        )));
+                    }
+                    let ver: u16 = rd_u16(payload, 4)?;
+                    let count: usize = usize::from(rd_u16(payload, 6)?);
+                    let entry_sz: u32 = rd_u32(payload, 8)?;
+                    let rsv: u32 = rd_u32(payload, 12)?;
+                    let expected_payload: usize = count
+                        .checked_mul(24)
+                        .and_then(|v: usize| v.checked_add(16))
+                        .ok_or_else(|| {
+                            PayloadError::HobError(String::from("SKOR payload size overflow"))
+                        })?;
+                    let expected_outer: usize =
+                        expected_payload.checked_add(24).ok_or_else(|| {
+                            PayloadError::HobError(String::from("SKOR outer size overflow"))
+                        })?;
+                    if ver != 1
+                        || count == 0
+                        || count > 16
+                        || entry_sz != 24
+                        || rsv != 0
+                        || payload.len() != expected_payload
+                        || len_usize != expected_outer
+                    {
+                        return Err(PayloadError::HobError(format!(
+                            "SKOR PCI Option ROM layout mismatch (ver={ver}, count={count}, entry_sz={entry_sz})"
+                        )));
+                    }
+                    let mut parsed_roms: Vec<DecodedPciRomEntry> =
+                        Vec::<DecodedPciRomEntry>::with_capacity(count);
+                    for i in 0..count {
+                        let rec_off: usize = 16 + i * 24;
+                        let segment: u16 = rd_u16(payload, rec_off)?;
+                        let bus: u8 = payload[rec_off + 2];
+                        let devfn: u8 = payload[rec_off + 3];
+                        let er: u32 = rd_u32(payload, rec_off + 4)?;
+                        let rom_phys_base: u64 = rd_u64(payload, rec_off + 8)?;
+                        let rom_byte_len: u64 = rd_u64(payload, rec_off + 16)?;
+                        if er != 0
+                            || rom_phys_base == 0
+                            || (rom_phys_base & 0xFFF) != 0
+                            || rom_byte_len < 512
+                            || rom_byte_len > MAX_PCI_OPTION_ROM_BYTES as u64
+                            || rom_phys_base.checked_add(rom_byte_len).is_none()
+                        {
+                            return Err(PayloadError::HobError(format!(
+                                "invalid SKOR entry #{i} (base={rom_phys_base:#x}, len={rom_byte_len:#x})"
+                            )));
+                        }
+                        parsed_roms.push(DecodedPciRomEntry {
+                            segment,
+                            bus,
+                            devfn,
+                            rom_phys_base,
+                            rom_byte_len,
+                        });
+                    }
+                    pci_option_roms = Some(parsed_roms);
                 } else if guid == GUID_SIDEKERNEL_OCCUPIED_RANGES {
                     if occupied_ranges.is_some() {
                         return Err(PayloadError::HobError(String::from(
@@ -754,7 +834,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
                             || (base & 0xFFF) != 0
                             || (length & 0xFFF) != 0
                             || base.checked_add(length).is_none()
-                            || !(1..=9).contains(&owner_kind)
+                            || !(1..=10).contains(&owner_kind)
                             || flags != 0
                         {
                             return Err(PayloadError::HobError(format!(
@@ -1100,6 +1180,51 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         }
     }
 
+    let pci_option_roms_vec: Vec<DecodedPciRomEntry> = pci_option_roms.unwrap_or_default();
+    for (idx, rom) in pci_option_roms_vec.iter().enumerate() {
+        let aligned_len: u64 = rom
+            .rom_byte_len
+            .checked_add(0xFFF)
+            .map(|v: u64| v & !0xFFF)
+            .ok_or_else(|| PayloadError::HobError(String::from("SKOR aligned length overflow")))?;
+        if !all_allocations.contains(&(rom.rom_phys_base, aligned_len, EFI_BOOT_SERVICES_DATA)) {
+            return Err(PayloadError::HobError(format!(
+                "SKOR Option ROM [{:#x}..+{aligned_len:#x}) missing exact MemoryAllocation HOB (EfiBootServicesData)",
+                rom.rom_phys_base
+            )));
+        }
+        // R38-P2-01: Reject duplicate (segment, bus, devfn) and overlapping page-aligned ROM ranges!
+        for prev in &pci_option_roms_vec[..idx] {
+            if (prev.segment, prev.bus, prev.devfn) == (rom.segment, rom.bus, rom.devfn) {
+                return Err(PayloadError::HobError(format!(
+                    "duplicate SKOR entry for PCI {:04x}:{:02x}:{:02x}.{}",
+                    rom.segment,
+                    rom.bus,
+                    rom.devfn >> 3,
+                    rom.devfn & 0x7
+                )));
+            }
+            let prev_aligned: u64 = prev
+                .rom_byte_len
+                .checked_add(0xFFF)
+                .map(|v: u64| v & !0xFFF)
+                .ok_or_else(|| {
+                    PayloadError::HobError(String::from("SKOR aligned length overflow"))
+                })?;
+            if ranges_overlap(
+                rom.rom_phys_base,
+                aligned_len,
+                prev.rom_phys_base,
+                prev_aligned,
+            ) {
+                return Err(PayloadError::HobError(format!(
+                    "SKOR Option ROM [{:#x}..+{aligned_len:#x}) overlaps [{:#x}..+{prev_aligned:#x})",
+                    rom.rom_phys_base, prev.rom_phys_base
+                )));
+            }
+        }
+    }
+
     let occupied_vec: Vec<DecodedOccupiedRange> = occupied_ranges.ok_or_else(|| {
         PayloadError::HobError(String::from("missing SKOC occupied-ranges GUID HOB"))
     })?;
@@ -1208,6 +1333,7 @@ pub fn decode_edk2_hob_list(hobs: &HobList) -> Result<DecodedHobSummary, Payload
         tpm_hob,
         nvram_hob,
         smbios3_hob,
+        pci_option_roms: pci_option_roms_vec,
         occupied_ranges: occupied_vec,
         system_memory_ranges: sys_mem_ranges,
         simulated_efi_memory_map,

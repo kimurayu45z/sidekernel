@@ -145,6 +145,8 @@ mod tests {
                     iommu_group: Some(1),
                     is_primary_host_gpu: true,
                     passthrough_eligible: true,
+                    option_rom_present: false,
+                    option_rom_size_bytes: 0,
                 },
                 GpuDevice {
                     pci_address: String::from("0000:02:00.0"),
@@ -156,9 +158,13 @@ mod tests {
                     iommu_group: Some(2),
                     is_primary_host_gpu: false,
                     passthrough_eligible: true,
+                    option_rom_present: true,
+                    option_rom_size_bytes: 512 * 1024,
                 },
             ],
             storage_devices: Vec::<StorageDevice>::new(),
+            usb_controllers: Vec::new(),
+            network_controllers: Vec::new(),
         }
     }
 

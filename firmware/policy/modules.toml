@@ -31,6 +31,7 @@ allowed = [
   "MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf",
   "MdeModulePkg/Bus/Pci/PciHostBridgeDxe/PciHostBridgeDxe.inf",
   "MdeModulePkg/Bus/Pci/PciBusDxe/PciBusDxe.inf",
+  "SideKernelPkg/SideKernelPciRomDxe/SideKernelPciRomDxe.inf",
   "MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressDxe.inf",
   "MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf",
   "MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf",

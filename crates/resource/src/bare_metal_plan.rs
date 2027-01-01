@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use sidekernel_core::{GpuDevice, HardwareInventory, StorageDevice};
+use sidekernel_core::{
+    GpuDevice, HardwareInventory, NetworkControllerDevice, StorageDevice, UsbControllerDevice,
+};
 
 use crate::host_memory::{
     CONSERVATIVE_EBDA_FLOOR, E820Entry, MIN_SAFE_SIPI_WINDOW_BASE, WINDOWS_HAL_LOW_RAM_CEILING,
@@ -103,6 +105,11 @@ pub struct BareMetalPreflightReport {
     pub guest_gpu: Option<GpuDevice>,
     pub guest_gpu_group_endpoints: Vec<String>,
     pub unmounted_disks: Vec<StorageDevice>,
+    pub usb_controllers: Vec<UsbControllerDevice>,
+    pub recommended_usb_controller: Option<UsbControllerDevice>,
+    pub network_controllers: Vec<NetworkControllerDevice>,
+    pub recommended_network_controller: Option<NetworkControllerDevice>,
+    pub recommended_pci_bdfs: Vec<String>,
     pub tpm2_present: bool,
     pub kernel_device_ready: bool,
     pub firmware_bundle_ready: bool,
@@ -618,6 +625,23 @@ pub fn build_preflight_report_with_options(
         .filter(|d: &&StorageDevice| !d.has_mounted_partitions)
         .cloned()
         .collect();
+    let usb_controllers: Vec<UsbControllerDevice> = inventory.usb_controllers.clone();
+    let recommended_usb_controller: Option<UsbControllerDevice> =
+        inventory.recommended_dedicated_usb_controller().cloned();
+    let network_controllers: Vec<NetworkControllerDevice> = inventory.network_controllers.clone();
+    let recommended_network_controller: Option<NetworkControllerDevice> = inventory
+        .recommended_dedicated_network_controller()
+        .cloned();
+    let mut recommended_pci_bdfs: Vec<String> = Vec::<String>::new();
+    if let Some(ref g) = guest_gpu {
+        recommended_pci_bdfs.push(g.pci_address.clone());
+    }
+    if let Some(ref u) = recommended_usb_controller {
+        recommended_pci_bdfs.push(u.pci_address.clone());
+    }
+    if let Some(ref n) = recommended_network_controller {
+        recommended_pci_bdfs.push(n.pci_address.clone());
+    }
 
     let default_ram_gib: u64 = ((inventory.total_memory_mib / 1024) / 2).clamp(4, 16);
     let target_ram_gib: u64 = requested_guest_ram_gib.unwrap_or(default_ram_gib);
@@ -683,6 +707,11 @@ pub fn build_preflight_report_with_options(
         guest_gpu,
         guest_gpu_group_endpoints,
         unmounted_disks,
+        usb_controllers,
+        recommended_usb_controller,
+        network_controllers,
+        recommended_network_controller,
+        recommended_pci_bdfs,
         tpm2_present,
         kernel_device_ready,
         firmware_bundle_ready,
@@ -952,6 +981,8 @@ mod tests {
                     is_primary_host_gpu: true,
                     passthrough_eligible: false,
                     iommu_group: Some(1),
+                    option_rom_present: true,
+                    option_rom_size_bytes: 512 * 1024,
                 },
                 GpuDevice {
                     pci_address: String::from("0000:06:00.0"),
@@ -963,6 +994,8 @@ mod tests {
                     is_primary_host_gpu: false,
                     passthrough_eligible: true,
                     iommu_group: Some(2),
+                    option_rom_present: true,
+                    option_rom_size_bytes: 512 * 1024,
                 },
             ],
             storage_devices: vec![StorageDevice {
@@ -973,6 +1006,8 @@ mod tests {
                 has_mounted_partitions: false,
                 looks_like_windows_disk: true,
             }],
+            usb_controllers: Vec::new(),
+            network_controllers: Vec::new(),
         };
 
         let mut grp_map: BTreeMap<u32, Vec<String>> = BTreeMap::<u32, Vec<String>>::new();

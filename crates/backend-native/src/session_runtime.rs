@@ -40,8 +40,12 @@ use sidekernel_partition::{
     ClockMemoryLayout, NVRAM_STORE_SIZE_BYTES, PartitionPlan, PrivateMemoryLayout,
 };
 use sidekernel_payload::{
-    AuthenticatedNvramEntry, HobLayoutConfig, SmbiosHardwareIdentity,
-    build_authenticated_nvram_store, build_smbios3_region, parse_authenticated_nvram_store,
+    AuthenticatedNvramEntry, GUID_EFI_GLOBAL_VARIABLE, GUID_EFI_IMAGE_SECURITY_DATABASE,
+    GUID_SIDEKERNEL_SIGNATURE_OWNER, HobLayoutConfig, MAX_PCI_OPTION_ROM_BYTES,
+    PCI_ROM_STAGE_OFFSET_IN_FW_POOL, PCI_ROM_STAGE_WINDOW_BYTES, PciOptionRomPlacement,
+    SanitizedPciOptionRom, SmbiosHardwareIdentity, VAR_ATTR_AUTH_NV_BS_RT,
+    build_authenticated_nvram_store, build_smbios3_region, encode_efi_timestamp,
+    make_sha256_efi_signature_list, parse_authenticated_nvram_store, sanitize_efi_pci_option_rom,
     validate_smbios3_region,
 };
 
@@ -52,7 +56,7 @@ use crate::host_driver::HostDriverUnbindGuard;
 use crate::kstg_bundle::{KstgBundleExtras, build_partition_kstg_image};
 use crate::{
     RegisteredHostPool, StagedPartitionArtifacts, UapiLeasePlan, build_uapi_lease_plan,
-    stage_partition_artifacts,
+    stage_partition_artifacts_with_roms,
 };
 
 /// Minimum microsecond interval (~60 Hz) between live physical `SKFB` ring polls so high-rate
@@ -575,6 +579,9 @@ pub struct LiveSessionLaunchConfig<'a> {
     pub display_height: u32,
     pub identity_map_gib: u64,
     pub extra_kstg_blobs: &'a [KstgBlob],
+    /// Optional explicit GPU PCIe Option ROM `.rom` override (`--gpu-rom`); when `None`, live
+    /// bare-metal sessions automatically read `/sys/bus/pci/devices/<bdf>/rom` after host driver unbind.
+    pub gpu_rom_override: Option<&'a Path>,
 }
 
 impl NativePartitionSession<SimulatedKernelSession, NoopSharedMemory> {
@@ -600,6 +607,7 @@ impl NativePartitionSession<SimulatedKernelSession, NoopSharedMemory> {
             display_height: cfg.display_height,
             identity_map_gib: 8,
             extra_kstg_blobs: &[],
+            gpu_rom_override: None,
         };
         NativePartitionSession::launch_with_transport(live_cfg, kernel_session, NoopSharedMemory)
     }
@@ -715,8 +723,23 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             None
         };
 
-        let staged: StagedPartitionArtifacts =
-            stage_partition_artifacts(cfg.plan, &elf_bytes, cfg.hob_layout)?;
+        // Stage 16: Capture & sanitize GPU UEFI GOP Option ROMs strictly AFTER HostDriverUnbindGuard
+        // has detached host GPU drivers and BEFORE SK_ADD_PCI runs FLR!
+        let (pci_rom_placements, pci_rom_blobs): (Vec<PciOptionRomPlacement>, Vec<KstgBlob>) =
+            resolve_and_stage_gpu_option_roms(
+                fw_pool_opt,
+                cfg.plan,
+                cfg.hob_layout.graphics.is_some(),
+                shared_mem.is_live(),
+                cfg.gpu_rom_override,
+            )?;
+
+        let staged: StagedPartitionArtifacts = stage_partition_artifacts_with_roms(
+            cfg.plan,
+            &elf_bytes,
+            cfg.hob_layout,
+            &pci_rom_placements,
+        )?;
         // R31-P1-01: Query the authoritative per-FD `/dev/sidekernel` UAPI generation directly
         // from `SK_STATE` (fresh FDs start at 1), keeping `epoch` strictly separate for monotonic
         // cross-reboot shared-memory `SKCK`/`SKRS`/`SKFB` incarnations!
@@ -760,6 +783,11 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         )
         .map_err(|e| CoreError::InvalidConfig(format!("control plane start failed: {e}")))?;
 
+        let mut combined_extra_blobs: Vec<KstgBlob> =
+            Vec::<KstgBlob>::with_capacity(cfg.extra_kstg_blobs.len() + pci_rom_blobs.len());
+        combined_extra_blobs.extend_from_slice(cfg.extra_kstg_blobs);
+        combined_extra_blobs.extend(pci_rom_blobs);
+
         let kstg_bytes: Vec<u8> = build_partition_kstg_image(
             cfg.plan,
             &staged,
@@ -770,7 +798,7 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
                 initial_clock_snapshot: Some(&clock_pages.uefi_snapshot),
                 nvram_store: Some(&nvram_ram),
                 smbios3_region: smbios3_ram.as_deref(),
-                extra_blobs: cfg.extra_kstg_blobs,
+                extra_blobs: &combined_extra_blobs,
             },
         )?;
 
@@ -1183,6 +1211,260 @@ impl<M: SharedMemoryTransport> SkfbPhysTransport for SharedMemSkfbAdapter<'_, M>
 
 fn read_le_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// RAII guard that enables `/sys/bus/pci/devices/<bdf>/rom` by writing `"1"` and unconditionally
+/// disables it (`"0"`) on drop so the host kernel never leaves a GPU ROM BAR mapped.
+struct SysfsRomEnableGuard {
+    rom_path: PathBuf,
+}
+
+impl SysfsRomEnableGuard {
+    fn open(rom_path: PathBuf) -> Result<Self, CoreError> {
+        fs::write(&rom_path, b"1").map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!(
+                "failed to enable PCI Option ROM {}: {e}",
+                rom_path.display()
+            ))
+        })?;
+        Ok(Self { rom_path })
+    }
+}
+
+impl Drop for SysfsRomEnableGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.rom_path, b"0");
+    }
+}
+
+fn read_sysfs_pci_option_rom(bdf: &str) -> Result<Vec<u8>, CoreError> {
+    use std::io::Read;
+    let rom_path: PathBuf = PathBuf::from("/sys/bus/pci/devices").join(bdf).join("rom");
+    if !rom_path.exists() {
+        return Err(CoreError::InvalidConfig(format!(
+            "PCI device {bdf} exposes no sysfs Option ROM node"
+        )));
+    }
+    let _guard: SysfsRomEnableGuard = SysfsRomEnableGuard::open(rom_path.clone())?;
+    let f: File = File::open(&rom_path).map_err(|e: std::io::Error| {
+        CoreError::InvalidConfig(format!("failed to open {}: {e}", rom_path.display()))
+    })?;
+    let mut raw: Vec<u8> = Vec::<u8>::new();
+    // R38-P2-02: Read up to `max_read + 1` bytes so oversized ROMs fail sanitization instead of silently truncating.
+    let max_read: u64 = (MAX_PCI_OPTION_ROM_BYTES + 0x20000) as u64;
+    f.take(max_read.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!("failed to read {}: {e}", rom_path.display()))
+        })?;
+    Ok(raw)
+}
+
+/// Resolves, sanitizes, and lays out GPU UEFI GOP Option ROMs into `< 4 GiB` `fw_pool + 8 MiB`
+/// (`PCI_ROM_STAGE_OFFSET_IN_FW_POOL`) for `"SKOR"` v1 HOB delivery (`SideKernelPciRomDxe`).
+fn resolve_and_stage_gpu_option_roms(
+    fw_pool_opt: Option<sidekernel_partition::PhysicalRange>,
+    plan: &PartitionPlan,
+    has_bochs_graphics_hob: bool,
+    is_live: bool,
+    gpu_rom_override: Option<&Path>,
+) -> Result<(Vec<PciOptionRomPlacement>, Vec<KstgBlob>), CoreError> {
+    if has_bochs_graphics_hob {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let display_devs: Vec<&sidekernel_partition::PciLease> = plan
+        .devices
+        .iter()
+        .filter(|d: &&sidekernel_partition::PciLease| d.is_display_controller())
+        .collect();
+    if display_devs.is_empty() {
+        if let Some(path) = gpu_rom_override {
+            return Err(CoreError::InvalidConfig(format!(
+                "--gpu-rom {} was specified, but no PCI Display Controller (class 0x03) is leased to this partition",
+                path.display()
+            )));
+        }
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let Some(fw_pool) = fw_pool_opt else {
+        if gpu_rom_override.is_some() {
+            return Err(CoreError::InvalidConfig(String::from(
+                "cannot stage --gpu-rom without a >= 128 MiB < 4 GiB firmware RAM pool",
+            )));
+        }
+        return Ok((Vec::new(), Vec::new()));
+    };
+
+    let stage_base: u64 = fw_pool.base + PCI_ROM_STAGE_OFFSET_IN_FW_POOL;
+    let stage_limit: u64 = stage_base + PCI_ROM_STAGE_WINDOW_BYTES;
+    let mut cursor: u64 = stage_base;
+    let mut placements: Vec<PciOptionRomPlacement> = Vec::<PciOptionRomPlacement>::new();
+    let mut blobs: Vec<KstgBlob> = Vec::<KstgBlob>::new();
+
+    for (idx, dev) in display_devs.iter().enumerate() {
+        let bdf: String = format!(
+            "{:04x}:{:02x}:{:02x}.{}",
+            dev.segment,
+            dev.bus,
+            dev.devfn >> 3,
+            dev.devfn & 0x7
+        );
+        let raw_opt: Option<Vec<u8>> = if idx == 0
+            && let Some(override_path) = gpu_rom_override
+        {
+            let raw: Vec<u8> = fs::read(override_path).map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "failed to read --gpu-rom {}: {e}",
+                    override_path.display()
+                ))
+            })?;
+            Some(raw)
+        } else if is_live {
+            match read_sysfs_pci_option_rom(&bdf) {
+                Ok(raw) => Some(raw),
+                Err(err) => {
+                    // R38-P2-02: Non-fatal on live bare metal (Windows WDDM still initializes GPU),
+                    // but emit a clear operational diagnostic suggesting `--gpu-rom`.
+                    eprintln!(
+                        "[sidekernel-pci-rom] WARN: automatic sysfs Option ROM capture failed for {bdf}: {err} (continuing without UEFI GOP Option ROM; pass --gpu-rom <path> for early display)"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(raw) = raw_opt else {
+            continue;
+        };
+
+        let sanitized: SanitizedPciOptionRom = match sanitize_efi_pci_option_rom(&raw) {
+            Ok(s) => s,
+            Err(err) => {
+                if idx == 0 && gpu_rom_override.is_some() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "invalid --gpu-rom image: {err}"
+                    )));
+                }
+                eprintln!(
+                    "[sidekernel-pci-rom] WARN: sysfs Option ROM for {bdf} rejected ({err}); continuing without UEFI GOP Option ROM (pass --gpu-rom <path> if early display is needed)"
+                );
+                continue;
+            }
+        };
+
+        let rom_byte_len: u64 = sanitized.bytes.len() as u64;
+        let aligned_len: u64 = (rom_byte_len + 0xFFF) & !0xFFF;
+        if cursor.saturating_add(aligned_len) > stage_limit {
+            return Err(CoreError::InvalidConfig(String::from(
+                "staged PCI Option ROM images exceed 4 MiB firmware Option ROM window",
+            )));
+        }
+
+        if is_live {
+            eprintln!(
+                "[sidekernel-pci-rom] INFO: staged UEFI GOP Option ROM for {bdf} at {cursor:#010x} ({rom_byte_len} bytes, stripped_prefix={} bytes, compressed={})",
+                sanitized.stripped_prefix_bytes, sanitized.has_compressed_efi_image
+            );
+        }
+
+        placements.push(PciOptionRomPlacement {
+            segment: dev.segment,
+            bus: dev.bus,
+            devfn: dev.devfn,
+            rom_phys_base: cursor,
+            rom_byte_len,
+        });
+        blobs.push(KstgBlob::Data {
+            phys_addr: cursor,
+            bytes: sanitized.bytes,
+        });
+        cursor = cursor.saturating_add(aligned_len);
+    }
+
+    Ok((placements, blobs))
+}
+
+/// Reads host factory UEFI Secure Boot `db`, `dbx`, `KEK`, and `PK` EFI Signature Lists from
+/// `efivars_dir` (typically `/sys/firmware/efi/efivars`, strictly read-only) so fresh bare-metal
+/// profiles enter `USER_MODE` (`SetupMode = 0, SecureBoot = 1`) and trust BOTH Microsoft Windows
+/// Production PCA AND Microsoft 3rd-Party UEFI CA 2011/2023 (required for NVIDIA/AMD UEFI GOP
+/// Option ROMs under `PcdOptionRomImageVerificationPolicy = 0x04`, `Trap #2` & `R38-P0-01`).
+pub fn read_host_efivars_secure_boot_entries(efivars_dir: &Path) -> Vec<AuthenticatedNvramEntry> {
+    // Cap per-variable size at 48 KiB (safely under EDK II PcdMaxVariableSize = 64 KiB and
+    // keeping total pre-seeded store usage well under the 256 KiB `"SKNV"` store capacity).
+    const MAX_EFIVAR_BYTES: usize = 48 * 1024;
+    const BASELINE_DBX_SENTINEL: [u8; 32] = [0x53u8; 32];
+    const BASELINE_PK_SENTINEL: [u8; 32] = [0x50u8; 32];
+
+    let read_var = |filename: &str| -> Option<Vec<u8>> {
+        let raw: Vec<u8> = fs::read(efivars_dir.join(filename)).ok()?;
+        // Linux efivarfs prepends a 4-byte little-endian UEFI attribute header before the raw ESL.
+        if raw.len() < 4 + 28 || raw.len() > 4 + MAX_EFIVAR_BYTES {
+            return None;
+        }
+        Some(raw[4..].to_vec())
+    };
+
+    let Some(db_esl) = read_var("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f") else {
+        return Vec::<AuthenticatedNvramEntry>::new();
+    };
+
+    let mut out: Vec<AuthenticatedNvramEntry> = Vec::<AuthenticatedNvramEntry>::with_capacity(4);
+    let ts: [u8; 16] = encode_efi_timestamp(2026, 1, 1);
+
+    out.push(AuthenticatedNvramEntry {
+        name: String::from("db"),
+        vendor_guid: GUID_EFI_IMAGE_SECURITY_DATABASE,
+        attributes: VAR_ATTR_AUTH_NV_BS_RT,
+        timestamp: ts,
+        data: db_esl,
+    });
+
+    // R38-P0-01: Always populate `dbx` (host efivar if <= 48 KiB, else non-empty SHA-256 baseline).
+    let dbx_esl: Vec<u8> =
+        read_var("dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f").unwrap_or_else(|| {
+            make_sha256_efi_signature_list(
+                GUID_SIDEKERNEL_SIGNATURE_OWNER,
+                &[BASELINE_DBX_SENTINEL],
+            )
+            .expect("baseline dbx ESL")
+        });
+    out.push(AuthenticatedNvramEntry {
+        name: String::from("dbx"),
+        vendor_guid: GUID_EFI_IMAGE_SECURITY_DATABASE,
+        attributes: VAR_ATTR_AUTH_NV_BS_RT,
+        timestamp: ts,
+        data: dbx_esl,
+    });
+
+    if let Some(kek_esl) = read_var("KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c") {
+        out.push(AuthenticatedNvramEntry {
+            name: String::from("KEK"),
+            vendor_guid: GUID_EFI_GLOBAL_VARIABLE,
+            attributes: VAR_ATTR_AUTH_NV_BS_RT,
+            timestamp: ts,
+            data: kek_esl,
+        });
+    }
+
+    // R38-P0-01: Always populate `PK` (host efivar if present, else sentinel ESL) so EDK II
+    // `AuthVariableLibInitialize()` enters `USER_MODE` (`SetupMode = 0, SecureBoot = 1`)!
+    let pk_esl: Vec<u8> =
+        read_var("PK-8be4df61-93ca-11d2-aa0d-00e098032b8c").unwrap_or_else(|| {
+            make_sha256_efi_signature_list(GUID_SIDEKERNEL_SIGNATURE_OWNER, &[BASELINE_PK_SENTINEL])
+                .expect("baseline PK ESL")
+        });
+    out.push(AuthenticatedNvramEntry {
+        name: String::from("PK"),
+        vendor_guid: GUID_EFI_GLOBAL_VARIABLE,
+        attributes: VAR_ATTR_AUTH_NV_BS_RT,
+        timestamp: ts,
+        data: pk_esl,
+    });
+
+    out
 }
 
 /// Programs QEMU `bochs-display` (`0x1234:0x1111`) VBE DISPI MMIO registers (`BAR2 + 0x500`)
@@ -1769,6 +2051,7 @@ mod tests {
                     display_height: 720,
                     identity_map_gib: 8,
                     extra_kstg_blobs: &[],
+                    gpu_rom_override: None,
                 },
                 kernel_session,
                 shared_mem,
@@ -1856,6 +2139,134 @@ mod tests {
                 .iter()
                 .any(|e: &AuthenticatedNvramEntry| e.name == "Stage11Live"
                     && e.data == b"STAGE11_RUST_OK")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage16_stages_sanitized_gpu_option_rom_into_skor_hob_and_reads_efivars_db() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-stage16-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let efivars_dir: PathBuf = root.join("efivars");
+        fs::create_dir_all(&efivars_dir).expect("mkdir efivars");
+
+        // 1. Verify read_host_efivars_secure_boot_entries harvests {db, dbx, KEK, PK}, strips
+        //    4-byte efivarfs headers, falls back cleanly when PK/dbx are absent, and serializes
+        //    into a valid 256 KiB EDK II authenticated NVRAM store (`R38-P0-01`)!
+        let mut db_raw: Vec<u8> = vec![0x27, 0x00, 0x00, 0x00]; // efivarfs attrs
+        db_raw.extend_from_slice(&[0xABu8; 64]);
+        fs::write(
+            efivars_dir.join("db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"),
+            &db_raw,
+        )
+        .expect("write db");
+        // Fallback path (only `db` present -> still populates `db`, `dbx`, and `PK` for SetupMode=0!):
+        let fallback_entries: Vec<AuthenticatedNvramEntry> =
+            read_host_efivars_secure_boot_entries(&efivars_dir);
+        assert_eq!(fallback_entries.len(), 3);
+        assert!(
+            fallback_entries
+                .iter()
+                .any(|e: &AuthenticatedNvramEntry| e.name == "db" && e.data.len() == 64)
+        );
+        assert!(
+            fallback_entries
+                .iter()
+                .any(|e: &AuthenticatedNvramEntry| e.name == "dbx" && !e.data.is_empty())
+        );
+        assert!(
+            fallback_entries
+                .iter()
+                .any(|e: &AuthenticatedNvramEntry| e.name == "PK" && !e.data.is_empty())
+        );
+        let nvram_fallback: Vec<u8> =
+            build_authenticated_nvram_store(NVRAM_STORE_SIZE_BYTES as usize, &fallback_entries)
+                .expect("serialize fallback NVRAM store");
+        assert_eq!(nvram_fallback.len(), NVRAM_STORE_SIZE_BYTES as usize);
+
+        // Full factory path ({db, dbx, KEK, PK} all present):
+        let mut extra_raw: Vec<u8> = vec![0x27, 0x00, 0x00, 0x00];
+        extra_raw.extend_from_slice(&[0xCDu8; 48]);
+        fs::write(
+            efivars_dir.join("dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f"),
+            &extra_raw,
+        )
+        .expect("write dbx");
+        fs::write(
+            efivars_dir.join("KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+            &extra_raw,
+        )
+        .expect("write KEK");
+        fs::write(
+            efivars_dir.join("PK-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+            &extra_raw,
+        )
+        .expect("write PK");
+        let full_entries: Vec<AuthenticatedNvramEntry> =
+            read_host_efivars_secure_boot_entries(&efivars_dir);
+        assert_eq!(full_entries.len(), 4);
+        let nvram_full: Vec<u8> =
+            build_authenticated_nvram_store(NVRAM_STORE_SIZE_BYTES as usize, &full_entries)
+                .expect("serialize full factory NVRAM store");
+        assert_eq!(nvram_full.len(), NVRAM_STORE_SIZE_BYTES as usize);
+
+        // 2. Build a synthetic NVGI-wrapped X64 UEFI GOP Option ROM and stage via SKOR v1 HOB!
+        let mut rom_file: Vec<u8> = vec![0u8; 0x1000];
+        rom_file[0..4].copy_from_slice(b"NVGI");
+        let mut efi_rom: Vec<u8> = vec![0u8; 1024];
+        efi_rom[0..2].copy_from_slice(&0xAA55u16.to_le_bytes());
+        efi_rom[2..4].copy_from_slice(&2u16.to_le_bytes());
+        efi_rom[4..6].copy_from_slice(&0x0EF1u16.to_le_bytes());
+        efi_rom[6..8].copy_from_slice(&11u16.to_le_bytes()); // BootServiceDriver
+        efi_rom[8..10].copy_from_slice(&0x8664u16.to_le_bytes()); // X64
+        efi_rom[10..12].copy_from_slice(&1u16.to_le_bytes()); // Compressed
+        efi_rom[0x16..0x18].copy_from_slice(&0x40u16.to_le_bytes());
+        efi_rom[0x18..0x1A].copy_from_slice(&0x1Cu16.to_le_bytes());
+        efi_rom[0x1C..0x20].copy_from_slice(b"PCIR");
+        efi_rom[0x2C..0x2E].copy_from_slice(&2u16.to_le_bytes());
+        efi_rom[0x30] = 0x03; // EFI image
+        efi_rom[0x31] = 0x80; // last image
+        rom_file.extend_from_slice(&efi_rom);
+        let rom_path: PathBuf = root.join("rtx_gop.rom");
+        fs::write(&rom_path, &rom_file).expect("write rom");
+
+        let (_, _, mut plan, hob_layout, _, _, _): (
+            PathBuf,
+            PathBuf,
+            PartitionPlan,
+            HobLayoutConfig,
+            Vec<RegisteredHostPool>,
+            SimulatedKernelSession,
+            Vec<AuthenticatedNvramEntry>,
+        ) = setup_fixture(&root);
+        plan.devices[0].class_code = Some(0x030000); // Display Controller (real GPU)
+
+        let fw_pool: sidekernel_partition::PhysicalRange = plan.ram[0];
+        let (placements, blobs): (Vec<PciOptionRomPlacement>, Vec<KstgBlob>) =
+            resolve_and_stage_gpu_option_roms(Some(fw_pool), &plan, false, false, Some(&rom_path))
+                .expect("stage explicit --gpu-rom");
+        assert_eq!(placements.len(), 1);
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(
+            placements[0].rom_phys_base,
+            fw_pool.base + PCI_ROM_STAGE_OFFSET_IN_FW_POOL
+        );
+        assert_eq!(placements[0].rom_byte_len, 1024);
+
+        let elf_bytes: Vec<u8> = sidekernel_payload::build_spec_valid_universal_payload_elf(
+            0x4000_0000,
+            0x20_000,
+            Some(0x10_000),
+        );
+        let staged: StagedPartitionArtifacts =
+            stage_partition_artifacts_with_roms(&plan, &elf_bytes, &hob_layout, &placements)
+                .expect("stage artifacts with SKOR HOB");
+        assert_eq!(staged.decoded_hobs().pci_option_roms.len(), 1);
+        assert_eq!(
+            staged.decoded_hobs().pci_option_roms[0].rom_phys_base,
+            fw_pool.base + PCI_ROM_STAGE_OFFSET_IN_FW_POOL
         );
 
         let _ = fs::remove_dir_all(&root);

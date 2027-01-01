@@ -56,6 +56,10 @@ struct DaemonArgs {
     #[arg(long)]
     nvram_seed: Option<PathBuf>,
 
+    /// Optional explicit GPU PCIe Option ROM / VBIOS `.rom` override (`SKOR` v1 UEFI GOP).
+    #[arg(long)]
+    gpu_rom: Option<PathBuf>,
+
     /// Optional deterministic UTC Unix seconds override for `SKCK` initial clock anchor.
     #[arg(long)]
     clock_unix_secs: Option<i64>,
@@ -270,11 +274,13 @@ fn pixel_format_to_fourcc(fmt: PixelFormat) -> u32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_backend(
     name: &str,
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     nvram_seed: Option<PathBuf>,
+    gpu_rom: Option<PathBuf>,
     clock_unix_secs: Option<i64>,
     pci_bdfs: Vec<String>,
     allow_live_hardware: bool,
@@ -287,6 +293,7 @@ fn select_backend(
         "native" => {
             let native: NativeBackend = NativeBackend::with_paths(firmware_dir, state_dir)
                 .with_nvram_seed(nvram_seed)
+                .with_gpu_rom_path(gpu_rom)
                 .with_initial_clock_unix_secs(clock_unix_secs)
                 .with_extra_pci_bdfs(pci_bdfs)
                 .with_live_hardware(allow_live_hardware);
@@ -403,6 +410,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.firmware_dir.clone(),
         args.state_dir.clone(),
         args.nvram_seed.clone(),
+        args.gpu_rom.clone(),
         args.clock_unix_secs,
         args.pci_bdfs.clone(),
         args.allow_live_hardware,
@@ -489,6 +497,8 @@ mod tests {
             available_memory_mib: 24_576,
             gpus: Vec::new(),
             storage_devices: Vec::new(),
+            usb_controllers: Vec::new(),
+            network_controllers: Vec::new(),
         }
     }
 
@@ -526,6 +536,7 @@ mod tests {
             "native",
             Some(fw_dir.clone()),
             Some(state_dir.clone()),
+            None,
             None,
             None,
             Vec::new(),
@@ -593,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn manager_service_mock_backend_start_status_stop_round_trip() {
         let (kind, backend, native_backend) =
-            select_backend("mock", None, None, None, None, Vec::new(), false);
+            select_backend("mock", None, None, None, None, None, Vec::new(), false);
         assert_eq!(kind, BackendKind::Mock);
         let svc: ManagerService = ManagerService {
             backend,
