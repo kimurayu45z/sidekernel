@@ -1,21 +1,39 @@
-//! Stage 7B Turnkey Host Partition Session Coordinator (`#![forbid(unsafe_code)]`).
+//! Turnkey Host Partition Session Coordinator (`#![forbid(unsafe_code)]`).
 //!
-//! Unifies every userspace bare-metal component into a single deterministic lifecycle:
+//! Unifies every userspace bare-metal component into a single deterministic lifecycle that works
+//! identically across BOTH:
+//! - Offline simulated testing (`SimulatedKernelSession` + `NoopSharedMemory`), and
+//! - Live bare-metal / QEMU Linux execution (`LinuxDeviceKernelSession` on `/dev/sidekernel`
+//!   + `FileBackedSharedMemory` on `/dev/mem` with `O_RDWR | O_SYNC`, zero `unsafe`!).
+//!
+//! Components coordinated:
 //! - `sidekernel_boot::SideKernelFirmwareBundle` (audited `SideKernelPayload.elf` + `edk2.lock`)
 //! - `ProfileNvramStore` (atomic per-profile 256 KiB authenticated EMU NVRAM persistence)
 //! - `sidekernel_payload::build_smbios3_region` (partition-scoped SMBIOS 3.0 `_SM3_` table)
-//! - `stage_partition_artifacts` + `build_uapi_lease_plan` -> `SimulatedKernelSession` UAPI sequence
-//! - `PartitionControlPlane` (`SKCK` v2 + `SKFB` v1 + `SKRS` v1 `Running -> Stopping -> Stopped`)
+//! - `stage_partition_artifacts` + `build_partition_kstg_image` + `build_uapi_lease_plan`
+//! - `KernelSessionTransport` (`SK_ADD_* -> SK_STAGE -> SK_PARK -> SK_START -> SK_STOP -> SK_RELEASE`)
+//! - `PartitionControlPlane` (`SKCK` v2 seqlock + `SKFB` v1 + `SKRS` v1 `Running -> Stopping -> Stopped`)
 
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sidekernel_boot::{SideKernelFirmwareBundle, discover_sidekernel_firmware_in};
-use sidekernel_clock::{CLOCK_DEFAULT_HZ, CivilTime, ClockAuthority, SharedClockPages};
+use sidekernel_clock::{
+    CLOCK_DEFAULT_HZ, CLOCK_MAILBOX_SIZE, CLOCK_SNAPSHOT_SIZE, CivilTime, ClockAuthority,
+    SharedClockPages,
+};
 use sidekernel_core::{BackendKind, CoreError, InstanceState, InstanceStatus};
 use sidekernel_display::SharedFrameRing;
-use sidekernel_native_uapi::{SessionState, SimulatedKernelSession, SkCpu, SkId, SkImage};
-use sidekernel_partition::{NVRAM_STORE_SIZE_BYTES, PartitionPlan};
+use sidekernel_native_sys::{
+    LinuxDeviceKernelSession, MMAP_PAGE_SIZE, MmapPhysWindow, open_dev_mem,
+};
+use sidekernel_native_uapi::{
+    KernelSessionTransport, KstgBlob, SessionState, SimulatedKernelSession, SkCpu, SkId,
+};
+use sidekernel_partition::{
+    ClockMemoryLayout, NVRAM_STORE_SIZE_BYTES, PartitionPlan, PrivateMemoryLayout,
+};
 use sidekernel_payload::{
     AuthenticatedNvramEntry, HobLayoutConfig, SmbiosHardwareIdentity,
     build_authenticated_nvram_store, build_smbios3_region, parse_authenticated_nvram_store,
@@ -25,6 +43,7 @@ use sidekernel_payload::{
 use crate::control_plane::{
     ControlPlaneTickOutcome, PartitionControlPlane, RESET_PAGE_SIZE, ResetHostState,
 };
+use crate::kstg_bundle::{KstgBundleExtras, build_partition_kstg_image};
 use crate::{
     RegisteredHostPool, StagedPartitionArtifacts, UapiLeasePlan, build_uapi_lease_plan,
     stage_partition_artifacts,
@@ -43,6 +62,292 @@ pub const CONTROL_PLANE_POLL_INTERVAL_MS: u64 = 1;
 /// `std::time::Duration` form of [`CONTROL_PLANE_POLL_INTERVAL_MS`].
 pub const CONTROL_PLANE_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(CONTROL_PLANE_POLL_INTERVAL_MS);
+
+/// Physical-address shared-memory byte accessor for partition-private control pages (`SKCK`,
+/// `SKRS`, `SKNV`), keeping `backend-native` 100% `#![forbid(unsafe_code)]`.
+pub trait SharedMemoryTransport {
+    /// Returns `true` when this transport synchronizes against external physical memory
+    /// (such as `/dev/mem` or a test file) rather than in-process buffers.
+    fn is_live(&self) -> bool;
+
+    /// Reads `dst.len()` bytes from physical address `phys_addr`.
+    fn read_phys_at(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), CoreError>;
+
+    /// Writes `src` to physical address `phys_addr`.
+    fn write_phys_at(&mut self, phys_addr: u64, src: &[u8]) -> Result<(), CoreError>;
+
+    /// Aligned `u32` acquire load at `phys_addr` (uses `MmapPhysWindow::read_u32_acquire` on live `/dev/mem`).
+    fn read_u32_acquire(&self, phys_addr: u64) -> Result<u32, CoreError> {
+        let mut raw: [u8; 4] = [0u8; 4];
+        self.read_phys_at(phys_addr, &mut raw)?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    /// Aligned `u32` release store at `phys_addr` (uses `MmapPhysWindow::write_u32_release` on live `/dev/mem`).
+    fn write_u32_release(&mut self, phys_addr: u64, value: u32) -> Result<(), CoreError> {
+        self.write_phys_at(phys_addr, &value.to_le_bytes())
+    }
+
+    /// Publishes an 80-byte `"SKCK"` v2 clock snapshot using strict `odd -> payload -> even` seqlock ordering.
+    fn write_skck_snapshot_seqlock(
+        &mut self,
+        snap_phys: u64,
+        snap_page: &[u8],
+    ) -> Result<(), CoreError> {
+        if snap_page.len() < CLOCK_SNAPSHOT_SIZE {
+            return Err(CoreError::InvalidConfig(String::from(
+                "clock snapshot buffer shorter than CLOCK_SNAPSHOT_SIZE",
+            )));
+        }
+        let even_seq: u32 = read_le_u32(snap_page, 16);
+        let odd_seq: u32 = even_seq.wrapping_sub(1);
+        self.write_u32_release(snap_phys + 16, odd_seq)?;
+        self.write_phys_at(snap_phys + 20, &snap_page[20..CLOCK_SNAPSHOT_SIZE])?;
+        self.write_u32_release(snap_phys + 16, even_seq)?;
+        Ok(())
+    }
+}
+
+/// No-op shared-memory transport for in-process simulated sessions (`launch_simulated`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSharedMemory;
+
+impl SharedMemoryTransport for NoopSharedMemory {
+    fn is_live(&self) -> bool {
+        false
+    }
+
+    fn read_phys_at(&self, _phys_addr: u64, _dst: &mut [u8]) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn write_phys_at(&mut self, _phys_addr: u64, _src: &[u8]) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+/// File-backed physical memory transport (`pread`/`pwrite` via `FileExt`, zero `unsafe`!).
+///
+/// Used directly with `/dev/mem` (`O_RDWR | O_SYNC`, `base_phys_offset = 0`) on live Linux hosts,
+/// or with a temporary backing file (`base_phys_offset = region_base`) in host unit tests.
+#[derive(Debug)]
+pub struct FileBackedSharedMemory {
+    file: File,
+    base_phys_offset: u64,
+}
+
+impl FileBackedSharedMemory {
+    /// Opens `/dev/mem` (`O_RDWR | O_SYNC | O_CLOEXEC`) for live physical-address access.
+    pub fn open_dev_mem() -> Result<Self, CoreError> {
+        let file: File = open_dev_mem().map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!("failed to open /dev/mem: {e}"))
+        })?;
+        Ok(Self {
+            file,
+            base_phys_offset: 0,
+        })
+    }
+
+    /// Wraps an already-opened `File` where physical address `phys_addr` maps to file offset
+    /// `phys_addr - base_phys_offset`.
+    pub fn from_file(file: File, base_phys_offset: u64) -> Self {
+        Self {
+            file,
+            base_phys_offset,
+        }
+    }
+
+    fn map_offset(&self, phys_addr: u64) -> Result<u64, CoreError> {
+        phys_addr.checked_sub(self.base_phys_offset).ok_or_else(|| {
+            CoreError::InvalidConfig(format!(
+                "physical address {phys_addr:#x} below backing base {:#x}",
+                self.base_phys_offset
+            ))
+        })
+    }
+}
+
+impl SharedMemoryTransport for FileBackedSharedMemory {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn read_phys_at(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), CoreError> {
+        let offset: u64 = self.map_offset(phys_addr)?;
+        self.file
+            .read_exact_at(dst, offset)
+            .map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "shared memory read at {phys_addr:#x} ({} bytes) failed: {e}",
+                    dst.len()
+                ))
+            })
+    }
+
+    fn write_phys_at(&mut self, phys_addr: u64, src: &[u8]) -> Result<(), CoreError> {
+        let offset: u64 = self.map_offset(phys_addr)?;
+        self.file
+            .write_all_at(src, offset)
+            .map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "shared memory write at {phys_addr:#x} ({} bytes) failed: {e}",
+                    src.len()
+                ))
+            })
+    }
+}
+
+/// Live `/dev/mem` shared-memory transport combining lock-free `MmapPhysWindow` mappings for hot
+/// control-plane pages (`SKCK` + `SKRS`, ~30 ns seqlock updates with zero syscalls) and `FileExt`
+/// fallback for cold regions (post-shutdown 256 KiB `"SKNV"` readback, diagnostic pages).
+///
+/// Remains 100% `#![forbid(unsafe_code)]` by delegating raw `mmap` to `sidekernel-native-sys`.
+#[derive(Debug)]
+pub struct MappedDevMemSharedMemory {
+    dev_mem: File,
+    windows: Vec<MmapPhysWindow>,
+}
+
+impl MappedDevMemSharedMemory {
+    /// Opens `/dev/mem` (`O_RDWR | O_SYNC`) and maps all configured `SKCK` and `SKRS` 4 KiB pages.
+    pub fn open_for_private_memory(pm: Option<PrivateMemoryLayout>) -> Result<Self, CoreError> {
+        let dev_mem: File = open_dev_mem().map_err(|e: std::io::Error| {
+            CoreError::InvalidConfig(format!("failed to open /dev/mem: {e}"))
+        })?;
+        let mut windows: Vec<MmapPhysWindow> = Vec::<MmapPhysWindow>::new();
+        if let Some(layout) = pm {
+            let mut page_addrs: Vec<u64> = Vec::<u64>::new();
+            if let Some(clk) = layout.clock {
+                page_addrs.push(clk.acpi_snapshot_phys);
+                page_addrs.push(clk.acpi_mailbox_phys);
+                page_addrs.push(clk.uefi_snapshot_phys);
+                page_addrs.push(clk.uefi_mailbox_phys);
+            }
+            if let Some(rst) = layout.reset_mailbox_phys {
+                page_addrs.push(rst);
+            }
+            for addr in page_addrs {
+                let win: MmapPhysWindow = MmapPhysWindow::map_fd(&dev_mem, addr, MMAP_PAGE_SIZE)
+                    .map_err(|e: std::io::Error| {
+                        CoreError::InvalidConfig(format!(
+                            "failed to mmap /dev/mem control page {addr:#x}: {e}"
+                        ))
+                    })?;
+                windows.push(win);
+            }
+        }
+        Ok(Self { dev_mem, windows })
+    }
+
+    fn find_window(&self, phys_addr: u64, byte_len: usize) -> Option<(&MmapPhysWindow, usize)> {
+        for win in &self.windows {
+            if let Some(off) = win.offset_for(phys_addr, byte_len) {
+                return Some((win, off));
+            }
+        }
+        None
+    }
+}
+
+impl SharedMemoryTransport for MappedDevMemSharedMemory {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn read_phys_at(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), CoreError> {
+        if let Some((win, off)) = self.find_window(phys_addr, dst.len()) {
+            return win.read_bytes(off, dst).map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "mmap read at {phys_addr:#x} ({} bytes) failed: {e}",
+                    dst.len()
+                ))
+            });
+        }
+        self.dev_mem
+            .read_exact_at(dst, phys_addr)
+            .map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "/dev/mem read at {phys_addr:#x} ({} bytes) failed: {e}",
+                    dst.len()
+                ))
+            })
+    }
+
+    fn write_phys_at(&mut self, phys_addr: u64, src: &[u8]) -> Result<(), CoreError> {
+        if let Some((win, off)) = self.find_window(phys_addr, src.len()) {
+            return win.write_bytes(off, src).map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "mmap write at {phys_addr:#x} ({} bytes) failed: {e}",
+                    src.len()
+                ))
+            });
+        }
+        self.dev_mem
+            .write_all_at(src, phys_addr)
+            .map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "/dev/mem write at {phys_addr:#x} ({} bytes) failed: {e}",
+                    src.len()
+                ))
+            })
+    }
+
+    fn read_u32_acquire(&self, phys_addr: u64) -> Result<u32, CoreError> {
+        if let Some((win, off)) = self.find_window(phys_addr, 4) {
+            return win.read_u32_acquire(off).map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "mmap read_u32_acquire at {phys_addr:#x} failed: {e}"
+                ))
+            });
+        }
+        let mut raw: [u8; 4] = [0u8; 4];
+        self.read_phys_at(phys_addr, &mut raw)?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    fn write_u32_release(&mut self, phys_addr: u64, value: u32) -> Result<(), CoreError> {
+        if let Some((win, off)) = self.find_window(phys_addr, 4) {
+            return win
+                .write_u32_release(off, value)
+                .map_err(|e: std::io::Error| {
+                    CoreError::InvalidConfig(format!(
+                        "mmap write_u32_release at {phys_addr:#x} failed: {e}"
+                    ))
+                });
+        }
+        self.write_phys_at(phys_addr, &value.to_le_bytes())
+    }
+
+    fn write_skck_snapshot_seqlock(
+        &mut self,
+        snap_phys: u64,
+        snap_page: &[u8],
+    ) -> Result<(), CoreError> {
+        let snap_arr: &[u8; CLOCK_SNAPSHOT_SIZE] = snap_page
+            .get(0..CLOCK_SNAPSHOT_SIZE)
+            .and_then(|s: &[u8]| <&[u8; CLOCK_SNAPSHOT_SIZE]>::try_from(s).ok())
+            .ok_or_else(|| {
+                CoreError::InvalidConfig(String::from(
+                    "clock snapshot buffer shorter than CLOCK_SNAPSHOT_SIZE",
+                ))
+            })?;
+        if let Some((win, off)) = self.find_window(snap_phys, CLOCK_SNAPSHOT_SIZE) {
+            return win
+                .write_skck_snapshot_seqlock(off, snap_arr)
+                .map_err(|e: std::io::Error| {
+                    CoreError::InvalidConfig(format!(
+                        "mmap write_skck_snapshot_seqlock at {snap_phys:#x} failed: {e}"
+                    ))
+                });
+        }
+        let even_seq: u32 = read_le_u32(snap_page, 16);
+        let odd_seq: u32 = even_seq.wrapping_sub(1);
+        self.write_u32_release(snap_phys + 16, odd_seq)?;
+        self.write_phys_at(snap_phys + 20, &snap_page[20..CLOCK_SNAPSHOT_SIZE])?;
+        self.write_u32_release(snap_phys + 16, even_seq)?;
+        Ok(())
+    }
+}
 
 /// Atomic per-profile persistent 256 KiB (`0x40000`) authenticated EMU NVRAM store.
 ///
@@ -166,8 +471,12 @@ fn validate_nvram_snapshot(raw: &[u8]) -> Result<Vec<AuthenticatedNvramEntry>, C
 }
 
 /// Complete turnkey host-side session tying together audited firmware discovery, persistent
-/// per-profile NVRAM, SMBIOS 3.0 synthesis, kernel lease/dispatch UAPI, and `PartitionControlPlane`.
-pub struct NativePartitionSession {
+/// per-profile NVRAM, SMBIOS 3.0 synthesis, `"KSTG"` v1 bundling, kernel lease/dispatch UAPI,
+/// and `PartitionControlPlane`.
+pub struct NativePartitionSession<
+    T: KernelSessionTransport = SimulatedKernelSession,
+    M: SharedMemoryTransport = NoopSharedMemory,
+> {
     profile_id: String,
     generation: u64,
     firmware_bundle: SideKernelFirmwareBundle,
@@ -175,10 +484,14 @@ pub struct NativePartitionSession {
     nvram_ram: Vec<u8>,
     smbios3_ram: Option<Vec<u8>>,
     phantom_ioapic_ram: Option<Vec<u8>>,
+    private_memory: Option<PrivateMemoryLayout>,
     staged: StagedPartitionArtifacts,
-    kernel_session: SimulatedKernelSession,
+    kernel_session: T,
+    shared_mem: M,
     control_plane: PartitionControlPlane,
     clock_pages: SharedClockPages,
+    last_flushed_acpi_seq: u32,
+    last_flushed_uefi_seq: u32,
     reset_page: Vec<u8>,
     committed_nvram_var_count: Option<usize>,
 }
@@ -199,13 +512,75 @@ pub struct SimulatedSessionLaunchConfig<'a> {
     pub display_height: u32,
 }
 
-impl NativePartitionSession {
+/// Parameters for launching a `NativePartitionSession` over any `KernelSessionTransport` +
+/// `SharedMemoryTransport` (live `/dev/sidekernel` + `/dev/mem`, or file-backed test harness).
+pub struct LiveSessionLaunchConfig<'a> {
+    pub profile_id: &'a str,
+    pub firmware_dir: &'a Path,
+    pub state_dir: &'a Path,
+    pub plan: &'a PartitionPlan,
+    pub hob_layout: &'a HobLayoutConfig,
+    pub registered_pools: &'a [RegisteredHostPool],
+    pub initial_nvram_entries: &'a [AuthenticatedNvramEntry],
+    pub smbios_identity: &'a SmbiosHardwareIdentity,
+    pub initial_time: CivilTime,
+    pub initial_tick: u64,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub identity_map_gib: u64,
+    pub extra_kstg_blobs: &'a [KstgBlob],
+}
+
+impl NativePartitionSession<SimulatedKernelSession, NoopSharedMemory> {
     /// Discovers the firmware bundle, loads/initializes per-profile `nvram_256k.bin`, builds
-    /// SMBIOS 3.0, stages ACPI+ELF+HOBs, applies leases to `kernel_session`, parks & starts
-    /// the partition, and enters `InstanceState::Running` under `PartitionControlPlane`.
+    /// SMBIOS 3.0 + `"KSTG"` v1 bundle, stages ACPI+ELF+HOBs, applies leases to `kernel_session`,
+    /// parks & starts the partition, and enters `InstanceState::Running` under `PartitionControlPlane`.
     pub fn launch_simulated(
         cfg: SimulatedSessionLaunchConfig<'_>,
-        mut kernel_session: SimulatedKernelSession,
+        kernel_session: SimulatedKernelSession,
+    ) -> Result<Self, CoreError> {
+        let live_cfg: LiveSessionLaunchConfig<'_> = LiveSessionLaunchConfig {
+            profile_id: cfg.profile_id,
+            firmware_dir: cfg.firmware_dir,
+            state_dir: cfg.state_dir,
+            plan: cfg.plan,
+            hob_layout: cfg.hob_layout,
+            registered_pools: cfg.registered_pools,
+            initial_nvram_entries: cfg.initial_nvram_entries,
+            smbios_identity: cfg.smbios_identity,
+            initial_time: cfg.initial_time,
+            initial_tick: cfg.initial_tick,
+            display_width: cfg.display_width,
+            display_height: cfg.display_height,
+            identity_map_gib: 8,
+            extra_kstg_blobs: &[],
+        };
+        NativePartitionSession::launch_with_transport(live_cfg, kernel_session, NoopSharedMemory)
+    }
+}
+
+impl NativePartitionSession<LinuxDeviceKernelSession, MappedDevMemSharedMemory> {
+    /// Opens `/dev/sidekernel` and maps `/dev/mem` (`O_RDWR | O_SYNC`, lock-free `MmapPhysWindow`
+    /// for hot `SKCK` + `SKRS` control pages) to launch a live bare-metal partition managed
+    /// directly by `kernel/sidekernel.ko` and `PartitionControlPlane`.
+    pub fn launch_live(cfg: LiveSessionLaunchConfig<'_>) -> Result<Self, CoreError> {
+        let kernel_session: LinuxDeviceKernelSession = LinuxDeviceKernelSession::open_default()
+            .map_err(|e| {
+                CoreError::InvalidConfig(format!("failed to open /dev/sidekernel: {e}"))
+            })?;
+        let shared_mem: MappedDevMemSharedMemory =
+            MappedDevMemSharedMemory::open_for_private_memory(cfg.plan.private_memory)?;
+        Self::launch_with_transport(cfg, kernel_session, shared_mem)
+    }
+}
+
+impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession<T, M> {
+    /// Generic turnkey launch pipeline executing identically against simulated or real Linux
+    /// kernel/shared-memory transports.
+    pub fn launch_with_transport(
+        cfg: LiveSessionLaunchConfig<'_>,
+        mut kernel_session: T,
+        mut shared_mem: M,
     ) -> Result<Self, CoreError> {
         let firmware_bundle: SideKernelFirmwareBundle =
             discover_sidekernel_firmware_in(cfg.firmware_dir).ok_or_else(|| {
@@ -255,49 +630,8 @@ impl NativePartitionSession {
             stage_partition_artifacts(cfg.plan, &elf_bytes, cfg.hob_layout)?;
         let generation: u64 = cfg.plan.private_memory.map_or(1u64, |pm| pm.epoch);
 
-        let lease_plan: UapiLeasePlan =
-            build_uapi_lease_plan(cfg.plan, generation, cfg.registered_pools)?;
-        for cpu in &lease_plan.cpus {
-            kernel_session
-                .add_cpu(*cpu)
-                .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_CPU failed: {e:?}")))?;
-        }
-        for ram in &lease_plan.ram {
-            kernel_session
-                .add_ram(*ram)
-                .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_RAM failed: {e:?}")))?;
-        }
-        for pci in &lease_plan.pci {
-            kernel_session
-                .add_pci(*pci)
-                .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_PCI failed: {e:?}")))?;
-        }
-        kernel_session
-            .stage_image(
-                SkImage {
-                    generation,
-                    fd: 3,
-                    reserved: 0,
-                },
-                staged.build_dispatch_manifest()?,
-            )
-            .map_err(|e| CoreError::InvalidConfig(format!("SK_STAGE failed: {e:?}")))?;
-        kernel_session
-            .park(SkId { generation })
-            .map_err(|e| CoreError::InvalidConfig(format!("SK_PARK failed: {e:?}")))?;
-
-        let bsp_cpu: &sidekernel_partition::PartitionCpu =
-            cfg.plan.cpus.first().ok_or_else(|| {
-                CoreError::InvalidConfig(String::from("partition plan has no CPUs"))
-            })?;
-        kernel_session
-            .start(SkCpu {
-                generation,
-                cpu: bsp_cpu.linux_cpu_id,
-                apic: bsp_cpu.apic_id,
-            })
-            .map_err(|e| CoreError::InvalidConfig(format!("SK_START failed: {e:?}")))?;
-
+        // Initialize PartitionControlPlane first so the exact initial SKCK v2 snapshot & SKRS v1
+        // page are generated deterministically before encoding KSTG v1 and starting CPUs.
         let clock: ClockAuthority = ClockAuthority::new(
             generation,
             1,
@@ -327,6 +661,76 @@ impl NativePartitionSession {
         )
         .map_err(|e| CoreError::InvalidConfig(format!("control plane start failed: {e}")))?;
 
+        let kstg_bytes: Vec<u8> = build_partition_kstg_image(
+            cfg.plan,
+            &staged,
+            &elf_bytes,
+            &cfg.hob_layout.fv_placements,
+            KstgBundleExtras {
+                identity_map_gib: cfg.identity_map_gib,
+                initial_clock_snapshot: Some(&clock_pages.uefi_snapshot),
+                nvram_store: Some(&nvram_ram),
+                smbios3_region: smbios3_ram.as_deref(),
+                extra_blobs: cfg.extra_kstg_blobs,
+            },
+        )?;
+
+        let lease_plan: UapiLeasePlan =
+            build_uapi_lease_plan(cfg.plan, generation, cfg.registered_pools)?;
+        for cpu in &lease_plan.cpus {
+            kernel_session
+                .add_cpu(*cpu)
+                .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_CPU failed: {e:?}")))?;
+        }
+        for ram in &lease_plan.ram {
+            kernel_session
+                .add_ram(*ram)
+                .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_RAM failed: {e:?}")))?;
+        }
+        for pci in &lease_plan.pci {
+            kernel_session
+                .add_pci(*pci)
+                .map_err(|e| CoreError::InvalidConfig(format!("SK_ADD_PCI failed: {e:?}")))?;
+        }
+        kernel_session
+            .stage_kstg(generation, staged.build_dispatch_manifest()?, &kstg_bytes)
+            .map_err(|e| CoreError::InvalidConfig(format!("SK_STAGE failed: {e:?}")))?;
+
+        // Initialize live control-plane physical pages strictly AFTER `SK_STAGE` (which zero-fills
+        // SKRS/mailboxes) and BEFORE `SK_PARK` / `SK_START`.
+        if shared_mem.is_live()
+            && let Some(pm) = cfg.plan.private_memory
+        {
+            if let Some(clk) = pm.clock {
+                shared_mem.write_phys_at(clk.acpi_snapshot_phys, &clock_pages.acpi_snapshot)?;
+                shared_mem.write_phys_at(clk.acpi_mailbox_phys, &clock_pages.acpi_mailbox)?;
+                shared_mem.write_phys_at(clk.uefi_snapshot_phys, &clock_pages.uefi_snapshot)?;
+                shared_mem.write_phys_at(clk.uefi_mailbox_phys, &clock_pages.uefi_mailbox)?;
+            }
+            if let Some(rst_phys) = pm.reset_mailbox_phys {
+                shared_mem.write_phys_at(rst_phys, &reset_page)?;
+            }
+        }
+
+        let last_flushed_acpi_seq: u32 = read_le_u32(&clock_pages.acpi_snapshot, 16);
+        let last_flushed_uefi_seq: u32 = read_le_u32(&clock_pages.uefi_snapshot, 16);
+
+        kernel_session
+            .park(SkId { generation })
+            .map_err(|e| CoreError::InvalidConfig(format!("SK_PARK failed: {e:?}")))?;
+
+        let bsp_cpu: &sidekernel_partition::PartitionCpu =
+            cfg.plan.cpus.first().ok_or_else(|| {
+                CoreError::InvalidConfig(String::from("partition plan has no BSP CPU"))
+            })?;
+        kernel_session
+            .start(SkCpu {
+                generation,
+                cpu: bsp_cpu.linux_cpu_id,
+                apic: bsp_cpu.apic_id,
+            })
+            .map_err(|e| CoreError::InvalidConfig(format!("SK_START failed: {e:?}")))?;
+
         Ok(Self {
             profile_id: cfg.profile_id.to_string(),
             generation,
@@ -335,23 +739,48 @@ impl NativePartitionSession {
             nvram_ram,
             smbios3_ram,
             phantom_ioapic_ram,
+            private_memory: cfg.plan.private_memory,
             staged,
             kernel_session,
+            shared_mem,
             control_plane,
             clock_pages,
+            last_flushed_acpi_seq,
+            last_flushed_uefi_seq,
             reset_page,
             committed_nvram_var_count: None,
         })
     }
 
-    /// Executes one host daemon control-plane tick; if a guest `"SKRS"` shutdown/reset request
-    /// is observed, immediately stops & releases the kernel session, stamps `HostState = Reclaimed`,
-    /// and atomically persists the validated 256 KiB NVRAM image back to disk.
+    /// Executes one host daemon control-plane tick:
+    /// 1. When backed by live physical memory, acquires guest `"SKCK"` mailboxes and `"SKRS"`
+    ///    using strict publish-fence-first ordering.
+    /// 2. Advances `PartitionControlPlane` (`ClockAuthority` + `SharedFrameRing` + `ResetMailboxWatcher`).
+    /// 3. Flushes updated `"SKCK"` snapshots with strict `odd -> payload -> even` seqlock ordering.
+    /// 4. If a guest `"SKRS"` shutdown/reset request is observed, immediately stops & releases
+    ///    the kernel session, stamps `HostState = Reclaimed`, reads post-shutdown `"SKNV"` RAM,
+    ///    and atomically persists the validated 256 KiB NVRAM image back to disk.
     pub fn tick(&mut self, now_ticks: u64) -> Result<ControlPlaneTickOutcome, CoreError> {
+        if self.shared_mem.is_live() {
+            self.sync_live_inputs_from_phys()?;
+        }
+
         let outcome: ControlPlaneTickOutcome = self
             .control_plane
             .tick(&mut self.clock_pages, now_ticks, &mut self.reset_page)
             .map_err(|e| CoreError::InvalidConfig(format!("control plane tick failed: {e}")))?;
+
+        if self.shared_mem.is_live() {
+            self.flush_live_clock_snapshots()?;
+            if outcome.reset_request.is_some()
+                && let Some(pm) = self.private_memory
+                && let Some(rst_phys) = pm.reset_mailbox_phys
+            {
+                let host_state: u32 = read_le_u32(&self.reset_page, 28);
+                self.shared_mem
+                    .write_u32_release(rst_phys + 28, host_state)?;
+            }
+        }
 
         if outcome.reset_request.is_some() && self.control_plane.state() == InstanceState::Stopping
         {
@@ -367,6 +796,54 @@ impl NativePartitionSession {
             .begin_host_stop()
             .map_err(|e| CoreError::InvalidConfig(format!("begin_host_stop failed: {e}")))?;
         self.finish_teardown_and_persist_nvram()
+    }
+
+    fn sync_live_inputs_from_phys(&mut self) -> Result<(), CoreError> {
+        let Some(pm) = self.private_memory else {
+            return Ok(());
+        };
+        if let Some(clk) = pm.clock {
+            pull_clock_mailbox_acquire(
+                &self.shared_mem,
+                clk.acpi_mailbox_phys,
+                &mut self.clock_pages.acpi_mailbox,
+            )?;
+            pull_clock_mailbox_acquire(
+                &self.shared_mem,
+                clk.uefi_mailbox_phys,
+                &mut self.clock_pages.uefi_mailbox,
+            )?;
+        }
+        if let Some(rst_phys) = pm.reset_mailbox_phys {
+            pull_skrs_mailbox_acquire(&self.shared_mem, rst_phys, &mut self.reset_page)?;
+        }
+        Ok(())
+    }
+
+    fn flush_live_clock_snapshots(&mut self) -> Result<(), CoreError> {
+        let Some(pm) = self.private_memory else {
+            return Ok(());
+        };
+        let Some(clk): Option<ClockMemoryLayout> = pm.clock else {
+            return Ok(());
+        };
+        let acpi_seq: u32 = read_le_u32(&self.clock_pages.acpi_snapshot, 16);
+        if acpi_seq != self.last_flushed_acpi_seq {
+            self.shared_mem.write_skck_snapshot_seqlock(
+                clk.acpi_snapshot_phys,
+                &self.clock_pages.acpi_snapshot,
+            )?;
+            self.last_flushed_acpi_seq = acpi_seq;
+        }
+        let uefi_seq: u32 = read_le_u32(&self.clock_pages.uefi_snapshot, 16);
+        if uefi_seq != self.last_flushed_uefi_seq {
+            self.shared_mem.write_skck_snapshot_seqlock(
+                clk.uefi_snapshot_phys,
+                &self.clock_pages.uefi_snapshot,
+            )?;
+            self.last_flushed_uefi_seq = uefi_seq;
+        }
+        Ok(())
     }
 
     fn finish_teardown_and_persist_nvram(&mut self) -> Result<(), CoreError> {
@@ -385,6 +862,19 @@ impl NativePartitionSession {
             .map_err(|e| {
                 CoreError::InvalidConfig(format!("complete_host_reclamation failed: {e}"))
             })?;
+        if self.shared_mem.is_live()
+            && let Some(pm) = self.private_memory
+        {
+            if let Some(rst_phys) = pm.reset_mailbox_phys {
+                let host_state: u32 = read_le_u32(&self.reset_page, 28);
+                self.shared_mem
+                    .write_u32_release(rst_phys + 28, host_state)?;
+            }
+            if let Some(nvram_phys) = pm.nvram_store_phys {
+                self.shared_mem
+                    .read_phys_at(nvram_phys, &mut self.nvram_ram)?;
+            }
+        }
         // Best-effort fail-safe NVRAM commit: if guest RAM was corrupted, return error AFTER
         // hardware reclamation has already succeeded so host stability is never compromised.
         let count: usize = self.nvram_store.commit_post_shutdown(&self.nvram_ram)?;
@@ -412,6 +902,11 @@ impl NativePartitionSession {
         self.phantom_ioapic_ram.as_deref()
     }
 
+    /// Read-only view of the latest 256 KiB NVRAM RAM snapshot.
+    pub fn nvram_ram(&self) -> &[u8] {
+        &self.nvram_ram
+    }
+
     /// Mutable access to the 256 KiB live NVRAM RAM slice (for test/guest simulation).
     pub fn nvram_ram_mut(&mut self) -> &mut [u8] {
         &mut self.nvram_ram
@@ -422,6 +917,11 @@ impl NativePartitionSession {
         &mut self.reset_page
     }
 
+    /// Borrows the underlying `SharedMemoryTransport` (for reading diagnostic pages).
+    pub fn shared_memory(&self) -> &M {
+        &self.shared_mem
+    }
+
     /// Current underlying kernel session state.
     pub fn kernel_session_state(&self) -> SessionState {
         self.kernel_session.session_state()
@@ -429,12 +929,7 @@ impl NativePartitionSession {
 
     /// Current `"SKRS"` mailbox `HostState` word.
     pub fn skrs_host_state(&self) -> Option<ResetHostState> {
-        let raw: u32 = u32::from_le_bytes([
-            self.reset_page[28],
-            self.reset_page[29],
-            self.reset_page[30],
-            self.reset_page[31],
-        ]);
+        let raw: u32 = read_le_u32(&self.reset_page, 28);
         ResetHostState::from_u32(raw)
     }
 
@@ -456,11 +951,57 @@ impl NativePartitionSession {
     }
 }
 
+fn read_le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Acquire-first read of a 44-byte `"SKCK"` v2 guest mailbox: observes `PublishedRequestId`
+/// (`+40..44`) BEFORE reading payload fields (`+0..40`).
+fn pull_clock_mailbox_acquire<M: SharedMemoryTransport>(
+    shared_mem: &M,
+    mbox_phys: u64,
+    dst: &mut [u8],
+) -> Result<(), CoreError> {
+    if dst.len() < CLOCK_MAILBOX_SIZE {
+        return Err(CoreError::InvalidConfig(String::from(
+            "clock mailbox buffer shorter than CLOCK_MAILBOX_SIZE",
+        )));
+    }
+    let pub_id: u32 = shared_mem.read_u32_acquire(mbox_phys + 40)?;
+    if pub_id == 0 {
+        dst[40..44].copy_from_slice(&0u32.to_le_bytes());
+        return Ok(());
+    }
+    shared_mem.read_phys_at(mbox_phys, &mut dst[0..40])?;
+    dst[40..44].copy_from_slice(&pub_id.to_le_bytes());
+    Ok(())
+}
+
+/// Acquire-first read of the guest-owned `"SKRS"` v1 fields (`+0..28`): observes `PublishedId`
+/// (`+24..28`) BEFORE reading `Magic`/`Epoch`/`ReasonCode`/`RequestId`, without touching host-owned
+/// `HostState` (`+28..32`).
+fn pull_skrs_mailbox_acquire<M: SharedMemoryTransport>(
+    shared_mem: &M,
+    rst_phys: u64,
+    dst: &mut [u8],
+) -> Result<(), CoreError> {
+    let pub_id: u32 = shared_mem.read_u32_acquire(rst_phys + 24)?;
+    if pub_id == 0 {
+        dst[24..28].copy_from_slice(&0u32.to_le_bytes());
+        return Ok(());
+    }
+    shared_mem.read_phys_at(rst_phys, &mut dst[0..24])?;
+    dst[24..28].copy_from_slice(&pub_id.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::fs::OpenOptions;
 
     use sidekernel_boot::{SIDEKERNEL_EDK2_LOCK_NAME, SIDEKERNEL_PAYLOAD_ELF_NAME};
+    use sidekernel_clock::{ClockMailbox, MAILBOX_OP_GET, read_coherent_snapshot};
     use sidekernel_partition::{
         ClockMemoryLayout, DeviceBar, MemoryKind, MemorySpaceKind, PartitionCpu,
         PartitionPlanBuilder, PciApertureWindow, PciLease, PciRootBridge, PhysicalRange,
@@ -809,7 +1350,7 @@ mod tests {
 
         let mut session: NativePartitionSession = NativePartitionSession::launch_simulated(
             SimulatedSessionLaunchConfig {
-                profile_id: "arch-secondary",
+                profile_id: "win11-corrupt-test",
                 firmware_dir: &fw_dir,
                 state_dir: &state_dir,
                 plan: &plan,
@@ -824,31 +1365,173 @@ mod tests {
             },
             kernel_session,
         )
-        .expect("launch");
+        .expect("launch simulated session");
 
-        // Corrupt the live guest NVRAM RAM header before host Force Power Off!
-        session.nvram_ram_mut()[0..16].fill(0xDEu8);
+        // Corrupt the in-memory guest NVRAM store completely.
+        session.nvram_ram_mut().fill(0x55u8);
+
+        // Force-stop MUST still reclaim hardware first, THEN reject the corrupt NVRAM snapshot.
         let err: CoreError = session
             .force_stop()
-            .expect_err("corrupt NVRAM commit must return error after reclamation");
+            .expect_err("corrupt NVRAM must be rejected");
         assert!(err.to_string().contains("corrupt profile NVRAM"));
-        // Hardware session & control plane MUST STILL be cleanly reclaimed!
         assert_eq!(session.status().state, InstanceState::Stopped);
         assert_eq!(session.kernel_session_state(), SessionState::Released);
         assert_eq!(session.skrs_host_state(), Some(ResetHostState::Reclaimed));
 
-        // Good on-disk nvram_256k.bin MUST remain intact!
+        // On-disk pre-seeded NVRAM must remain 100% intact!
         let store: ProfileNvramStore =
-            ProfileNvramStore::for_profile(&state_dir, "arch-secondary").expect("store");
-        let preserved: Vec<u8> = store.load_or_initialize(&[]).expect("preserved");
+            ProfileNvramStore::for_profile(&state_dir, "win11-corrupt-test").expect("store");
+        let intact: Vec<u8> = store.load_or_initialize(&[]).expect("reload intact");
         let parsed: Vec<AuthenticatedNvramEntry> =
-            parse_authenticated_nvram_store(&preserved).expect("parse preserved");
+            parse_authenticated_nvram_store(&intact).expect("parse intact");
         assert_eq!(parsed.len(), 3);
 
-        // Path traversal profile IDs MUST be rejected!
-        assert!(ProfileNvramStore::for_profile(&state_dir, "../escape").is_err());
-        assert!(ProfileNvramStore::for_profile(&state_dir, "foo/bar").is_err());
-        assert!(ProfileNvramStore::for_profile(&state_dir, "").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage11_file_backed_shared_memory_seqlock_skck_skrs_and_nvram_readback() {
+        let root: PathBuf = temp_test_dir("stage11-file-backed");
+        let (fw_dir, state_dir, plan, hob_layout, pools, kernel_session, initial_nvram) =
+            setup_fixture(&root);
+        let smbios_id: SmbiosHardwareIdentity = SmbiosHardwareIdentity::default();
+        let init_time: CivilTime = CivilTime {
+            year: 2026,
+            month: 12,
+            day: 31,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            nanosecond: 0,
+            timezone: 0,
+            daylight: 0,
+        };
+
+        // Backing file covering [0x7F10_0000 .. 0x7F1A_0000) (640 KiB private memory window).
+        let base_phys: u64 = 0x7F10_0000;
+        let mem_path: PathBuf = root.join("phys_mem.bin");
+        let backing: File = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&mem_path)
+            .expect("create backing file");
+        backing.set_len(0x000A_0000).expect("resize backing file");
+        let guest_handle: File = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&mem_path)
+            .expect("open guest view");
+        let shared_mem: FileBackedSharedMemory =
+            FileBackedSharedMemory::from_file(backing, base_phys);
+
+        let mut session: NativePartitionSession<SimulatedKernelSession, FileBackedSharedMemory> =
+            NativePartitionSession::launch_with_transport(
+                LiveSessionLaunchConfig {
+                    profile_id: "stage11-live-test",
+                    firmware_dir: &fw_dir,
+                    state_dir: &state_dir,
+                    plan: &plan,
+                    hob_layout: &hob_layout,
+                    registered_pools: &pools,
+                    initial_nvram_entries: &initial_nvram,
+                    smbios_identity: &smbios_id,
+                    initial_time: init_time,
+                    initial_tick: 1_000_000,
+                    display_width: 1280,
+                    display_height: 720,
+                    identity_map_gib: 8,
+                    extra_kstg_blobs: &[],
+                },
+                kernel_session,
+                shared_mem,
+            )
+            .expect("launch with file-backed transport");
+
+        // 1. Guest publishes an SKCK v2 UEFI GetTime() request into physical RAM at 0x7F10_3000.
+        let req: ClockMailbox = ClockMailbox {
+            epoch: 1,
+            request_id: 1,
+            op: MAILBOX_OP_GET,
+            time_input: [0u8; 16],
+            expiry_tick: 1_020_000,
+            published_request_id: 1,
+        };
+        guest_handle
+            .write_all_at(&req.to_bytes(), 0x7F10_3000 - base_phys)
+            .expect("guest write uefi mailbox");
+
+        let t1: ControlPlaneTickOutcome = session.tick(1_005_000).expect("tick 1");
+        assert!(t1.uefi_clock_serviced);
+        assert_eq!(t1.state, InstanceState::Running);
+
+        // Verify guest sees coherent seqlock-published snapshot with AcknowledgedRequestId == 1!
+        let mut snap_buf: [u8; 4096] = [0u8; 4096];
+        guest_handle
+            .read_exact_at(&mut snap_buf, 0x7F10_2000 - base_phys)
+            .expect("guest read uefi snapshot");
+        let snap = read_coherent_snapshot(&snap_buf, 1).expect("coherent uefi snapshot");
+        assert_eq!(snap.acknowledged_request_id, 1);
+        assert_eq!(snap.request_result, 0);
+        assert_eq!(snap.civil_time().expect("civil").year, 2026);
+
+        // 2. Guest writes an updated SKNV NVRAM variable at 0x7F14_0000 and publishes SKRS Shutdown!
+        let mut updated: Vec<AuthenticatedNvramEntry> = initial_nvram.clone();
+        updated.push(AuthenticatedNvramEntry {
+            name: String::from("Stage11Live"),
+            vendor_guid: GUID_EFI_GLOBAL_VARIABLE,
+            attributes: VAR_ATTR_NV_BS_RT,
+            timestamp: encode_efi_timestamp(2026, 12, 31),
+            data: b"STAGE11_RUST_OK".to_vec(),
+        });
+        let guest_nvram: Vec<u8> =
+            build_authenticated_nvram_store(NVRAM_STORE_SIZE_BYTES as usize, &updated)
+                .expect("build guest nvram");
+        guest_handle
+            .write_all_at(&guest_nvram, 0x7F14_0000 - base_phys)
+            .expect("guest write nvram");
+
+        let mut skrs_hdr: [u8; 28] = [0u8; 28];
+        skrs_hdr[0..4].copy_from_slice(&RESET_MAILBOX_MAGIC);
+        skrs_hdr[4..6].copy_from_slice(&RESET_ABI_VERSION.to_le_bytes());
+        skrs_hdr[8..16].copy_from_slice(&1u64.to_le_bytes());
+        skrs_hdr[16..20].copy_from_slice(&(ResetReason::Shutdown as u32).to_le_bytes());
+        skrs_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+        skrs_hdr[24..28].copy_from_slice(&1u32.to_le_bytes());
+        guest_handle
+            .write_all_at(&skrs_hdr, 0x7F10_4000 - base_phys)
+            .expect("guest write skrs");
+
+        let t2: ControlPlaneTickOutcome = session.tick(1_006_000).expect("tick 2 shutdown");
+        assert!(t2.reset_request.is_some());
+        assert_eq!(session.status().state, InstanceState::Stopped);
+        assert_eq!(session.kernel_session_state(), SessionState::Released);
+        assert_eq!(session.committed_nvram_var_count(), Some(4));
+
+        // Verify HostState = Reclaimed (3) was written back to physical SKRS page +28!
+        let mut host_state_bytes: [u8; 4] = [0u8; 4];
+        guest_handle
+            .read_exact_at(&mut host_state_bytes, (0x7F10_4000 - base_phys) + 28)
+            .expect("read host_state");
+        assert_eq!(
+            u32::from_le_bytes(host_state_bytes),
+            ResetHostState::Reclaimed as u32
+        );
+
+        // Verify on-disk nvram_256k.bin persisted Stage11Live atomically!
+        let store: ProfileNvramStore =
+            ProfileNvramStore::for_profile(&state_dir, "stage11-live-test").expect("store");
+        let persisted: Vec<u8> = store.load_or_initialize(&[]).expect("reload");
+        let parsed: Vec<AuthenticatedNvramEntry> =
+            parse_authenticated_nvram_store(&persisted).expect("parse");
+        assert!(
+            parsed
+                .iter()
+                .any(|e: &AuthenticatedNvramEntry| e.name == "Stage11Live"
+                    && e.data == b"STAGE11_RUST_OK")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

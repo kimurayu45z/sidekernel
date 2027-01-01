@@ -4,10 +4,8 @@
 //! 1. `sidekernel-partition`: immutable validated `PartitionPlan`
 //! 2. `sidekernel-acpi`: ACPI 6.4 binary table bundle + DSDT AML encoder
 //! 3. `sidekernel-payload`: x86_64 ELF Universal Payload validator + PI HOB binary list + EDK II consumer decoder
-//! 4. `sidekernel-native-uapi`: Linux host kernel module UAPI contract & lease simulator
-//!
-//! Live `ExecutionBackend::start()` stays guarded by `NATIVE_UNIMPLEMENTED` until
-//! the Linux host module and patched EDK II `UefiPayloadPkg` are built and audited.
+//! 4. `sidekernel-native-uapi` & `sidekernel-native-sys`: Linux host kernel module UAPI contract,
+//!    deterministic lease simulator, and live `/dev/sidekernel` + sealed `memfd` transport.
 
 pub mod control_plane;
 pub mod kstg_bundle;
@@ -1134,6 +1132,11 @@ impl NativeBackend {
         }
     }
 
+    /// Returns `true` when `/dev/sidekernel` is loaded and visible on the current Linux host.
+    pub fn kernel_device_ready(&self) -> bool {
+        sidekernel_native_sys::sidekernel_device_exists()
+    }
+
     /// Resolves the per-profile persistent 256 KiB NVRAM store path when `state_dir` is configured.
     pub fn nvram_store_for_profile(
         &self,
@@ -1177,13 +1180,24 @@ impl ExecutionBackend for NativeBackend {
                 message: err.to_string(),
             });
         }
-        issues.push(ValidationIssue {
-            severity: ValidationSeverity::Error,
-            code: String::from("NATIVE_UNIMPLEMENTED"),
-            message: String::from(
-                "NativeBackend host kernel module and patched EDK II UefiPayloadPkg are not yet loaded (see docs/research/feasibility.md and ADR-002).",
-            ),
-        });
+        if !self.kernel_device_ready() {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                code: String::from("NATIVE_MODULE_NOT_LOADED"),
+                message: String::from(
+                    "/dev/sidekernel is not loaded; load kernel/sidekernel.ko with reserved memmap= pools (see docs/architecture/kernel-module.md).",
+                ),
+            });
+        }
+        if self.firmware_bundle().is_none() {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                code: String::from("NATIVE_FIRMWARE_BUNDLE_MISSING"),
+                message: String::from(
+                    "Audited SideKernelPayload.elf + edk2.lock firmware bundle not found in configured or standard search paths.",
+                ),
+            });
+        }
         if !inventory.cpu.iommu_enabled {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Error,

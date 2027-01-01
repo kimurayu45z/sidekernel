@@ -308,6 +308,7 @@ int main(int argc, char **argv)
 		if (memcmp((const void *)skrs_page, "SKRS", 4) == 0 &&
 		    rd_u64(skrs_page, 8) == PARTITION_EPOCH) {
 			uint32_t pub = rd_u32(skrs_page, 24);
+			__sync_synchronize();
 			uint32_t req = rd_u32(skrs_page, 20);
 			if (pub != 0 && pub == req) {
 				skrs_reason = rd_u32(skrs_page, 16);

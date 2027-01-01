@@ -1,0 +1,17 @@
+[package]
+name = "sidekernel-native-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Minimal audited Linux /dev/sidekernel ioctl and sealed memfd transport"
+
+[lints.rust]
+unsafe_code = "deny"
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+libc.workspace = true
+sidekernel-native-uapi.workspace = true

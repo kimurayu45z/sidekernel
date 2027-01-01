@@ -91,6 +91,15 @@ Unifies **live Debian Linux `6.12.123+deb13-amd64` + `kernel/sidekernel.ko` (`dr
 - In `417 ms` (concurrently with live Linux 6.12 CPU 0 running a `1 ms` `"SKCK"` / `"SKRS"` control-plane loop), `SideKernelPayload.elf` woke AP CPU 2 (`MP=2/2`), initialized VT-d-isolated PCIe NVMe `0000:01:00.0`, verified Authenticode-signed `BOOTX64.EFI` (`SecureBoot=1`, `SetupMode=0`), completed a live `gRT->GetTime()` RPC (`year=2026`, `SKCK serviced: uefi=1`), verified SMBIOS 3.0 (`_SM3_`), persisted `Sk10Live = "SK10_LIVE_OK"` into `"SKNV"` NVRAM, and triggered `gRT->ResetSystem(EfiResetShutdown)` (`"SKRS"` v1).
 - Host Linux 6.12 CPU 0 immediately fenced VT-d DMA to 0 pages, FLR'd NVMe `0000:01:00.0`, returned and re-onlined CPUs 1 & 2 (`online: 0-2`), unbound `sidekernel-pci`, released `/proc/iomem`, stamped `SKRS = Reclaimed`, and unloaded `sidekernel.ko` cleanly (`STAGE10_DMESG_FAULTS=0`, `STAGE10_ALL_PASS=1`).
 
+### Stage 11 Production Rust Live Two-Kernel Proof (`crates/native-sys/`, `tools/stage11-rust-live-uefi/`)
+
+Replaces the Stage 10 C prototype launcher with the production Rust orchestration stack running natively as a static `x86_64-unknown-linux-musl` binary on live Debian Linux `6.12.123+deb13-amd64` Host CPU 0:
+
+- **Minimal Audited Syscall Boundary (`crates/native-sys`)**: Isolates the only `unsafe` Linux syscalls (`memfd_create`, `fcntl(F_ADD_SEALS)`, typed `_IOR`/`_IOW` `/dev/sidekernel` ioctls, and RAII `MmapPhysWindow` volatile+fence accessors) under crate-local `unsafe_code = "deny"` so all other workspace crates remain `#![forbid(unsafe_code)]`.
+- **Empirical Lock-Free Seqlock Finding**: Initial Stage 11 live runs proved that splitting `odd -> payload -> even` `"SKCK"` v2 snapshot writes across 3 separate `pwrite(/dev/mem)` syscalls allows concurrent guest `PrivateTimeRuntimeDxe::ReadCoherentSnapshot()` loops (`SIDEKERNEL_CLOCK_MAX_READ_RETRY = 64`) to observe an odd sequence across all 64 retries and return `EFI_DEVICE_ERROR`. Upgrading `MappedDevMemSharedMemory` to use `MmapPhysWindow::write_skck_snapshot_seqlock()` reduces the odd-sequence critical section to ~30 ns with zero syscalls, making live `gRT->GetTime()` pass deterministically (`GetTimeOk=1`, `year=2026`, `req_res=0`).
+- **End-to-End Live Rust Verification (`bash tools/stage11-rust-live-uefi/run-stage11.sh`)**:
+  - `NativePartitionSession::launch_live()` discovers `SideKernelPayload.elf` + `edk2.lock`, synthesizes ACPI 6.4 + PI HOBs + SMBIOS 3.0 + 1 GiB identity page tables + `"KSTG"` v1 on the fly inside live Linux 6.12, leases CPUs 1–2, 9 `memmap=` pools, and VT-d PCIe NVMe `0000:01:00.0`, stages `"KSTG"` via sealed `O_RDONLY` `memfd`, parks & starts CPUs 1–2, services live `1 ms` `PartitionControlPlane` ticks, automatically executes `SK_STOP + SK_RELEASE + SKRS=Reclaimed`, and atomically validates & commits post-shutdown 256 KiB `"SKNV"` NVRAM (`20` UEFI variables including guest-written `Sk10Live = "SK10_LIVE_OK"`) via `ProfileNvramStore::commit_post_shutdown()` (`online: 0-2`, `STAGE11_DMESG_FAULTS=0`, `STAGE11_ALL_PASS=1`).
+
 ### Future Bare-Metal Bring-Up Checklist
 
 Before ever loading `sidekernel.ko` on a dedicated test machine:

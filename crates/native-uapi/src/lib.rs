@@ -5,6 +5,7 @@ pub mod abi;
 pub mod lifecycle;
 pub mod mock_kernel;
 pub mod stage_file;
+pub mod transport;
 
 pub use abi::{
     SK_ADD_CPU, SK_ADD_PCI, SK_ADD_RAM, SK_MAGIC, SK_PARK, SK_RAM_FLAG_ALLOW_DMA,
@@ -24,3 +25,4 @@ pub use stage_file::{
     SK_STAGE_FILE_MAGIC, SK_STAGE_FILE_VERSION, SK_STAGE_MANIFEST_WIRE_SIZE,
     SK_STAGE_RANGE_WIRE_SIZE, decode_kstg_file, encode_kstg_file,
 };
+pub use transport::KernelSessionTransport;

@@ -9,6 +9,7 @@ members = [
     "crates/clock",
     "crates/payload",
     "crates/native-uapi",
+    "crates/native-sys",
     "crates/native-replay",
     "crates/firmware-audit",
     "crates/boot",
@@ -31,6 +32,7 @@ async-trait = "0.1"
 clap = { version = "4.6", features = ["derive"] }
 gtk4 = { version = "0.11", features = ["v4_16"] }
 libadwaita = { version = "0.9", features = ["v1_6"] }
+libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 tokio = { version = "1.55", features = ["full"] }
@@ -49,6 +51,7 @@ sidekernel-clock = { path = "crates/clock" }
 sidekernel-payload = { path = "crates/payload" }
 sidekernel-firmware-audit = { path = "crates/firmware-audit" }
 sidekernel-native-uapi = { path = "crates/native-uapi" }
+sidekernel-native-sys = { path = "crates/native-sys" }
 sidekernel-boot = { path = "crates/boot" }
 sidekernel-display = { path = "crates/display" }
 sidekernel-audio = { path = "crates/audio" }

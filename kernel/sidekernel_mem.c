@@ -285,6 +285,8 @@ static int sk_read_validated_stage_header(
 			    b->file_offset > U64_MAX - b->byte_len ||
 			    b->file_offset + b->byte_len > (u64)file_size)
 				return -EINVAL;
+		} else if (b->file_offset != 0) {
+			return -EINVAL;
 		}
 	}
 	return 0;

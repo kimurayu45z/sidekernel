@@ -16,6 +16,7 @@ sidekernel-clock.workspace = true
 sidekernel-core.workspace = true
 sidekernel-display.workspace = true
 sidekernel-firmware-audit.workspace = true
+sidekernel-native-sys.workspace = true
 sidekernel-native-uapi.workspace = true
 sidekernel-partition.workspace = true
 sidekernel-payload.workspace = true

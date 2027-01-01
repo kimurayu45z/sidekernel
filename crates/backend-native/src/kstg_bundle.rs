@@ -69,7 +69,14 @@ pub fn build_partition_kstg_image(
     let manifest: StagedDispatchImage = staged.build_dispatch_manifest()?;
     let mut blobs: Vec<KstgBlob> = Vec::<KstgBlob>::new();
 
-    // 1. 4-level identity page tables at `manifest.cr3_phys` (< 4 GiB)
+    // 1. 4-level identity page tables at `manifest.cr3_phys` (< 4 GiB, full 8 KiB PML4 + PDPT).
+    if !is_covered_by_usable_staged_ranges(&manifest.staged_ranges, manifest.cr3_phys, 0x2000) {
+        return Err(CoreError::InvalidConfig(format!(
+            "bootstrap CR3 8 KiB page-table range [{:#x}..{:#x}) is not covered by UsableRam staged_ranges",
+            manifest.cr3_phys,
+            manifest.cr3_phys.saturating_add(0x2000),
+        )));
+    }
     let map_gib: u64 = if extras.identity_map_gib == 0 {
         8
     } else {
@@ -156,13 +163,27 @@ pub fn build_partition_kstg_image(
             .ok_or_else(|| CoreError::InvalidConfig(String::from("RSDP below acpi_reclaim")))?,
     )
     .map_err(|_| CoreError::InvalidConfig(String::from("RSDP rel overflow")))?;
-    acpi_buf[rsdp_rel..rsdp_rel + acpi.rsdp_bytes.len()].copy_from_slice(&acpi.rsdp_bytes);
+    let rsdp_end: usize = rsdp_rel
+        .checked_add(acpi.rsdp_bytes.len())
+        .ok_or_else(|| CoreError::InvalidConfig(String::from("RSDP end overflow")))?;
+    let rsdp_dst: &mut [u8] = acpi_buf.get_mut(rsdp_rel..rsdp_end).ok_or_else(|| {
+        CoreError::InvalidConfig(String::from("RSDP exceeds acpi_reclaim buffer bounds"))
+    })?;
+    rsdp_dst.copy_from_slice(&acpi.rsdp_bytes);
     for t in &acpi.tables {
         let rel: usize = usize::try_from(t.phys_addr.checked_sub(acpi_base).ok_or_else(|| {
             CoreError::InvalidConfig(String::from("ACPI table below acpi_reclaim"))
         })?)
         .map_err(|_| CoreError::InvalidConfig(String::from("ACPI table rel overflow")))?;
-        acpi_buf[rel..rel + t.bytes.len()].copy_from_slice(&t.bytes);
+        let end: usize = rel
+            .checked_add(t.bytes.len())
+            .ok_or_else(|| CoreError::InvalidConfig(String::from("ACPI table end overflow")))?;
+        let dst: &mut [u8] = acpi_buf.get_mut(rel..end).ok_or_else(|| {
+            CoreError::InvalidConfig(String::from(
+                "ACPI table exceeds acpi_reclaim buffer bounds",
+            ))
+        })?;
+        dst.copy_from_slice(&t.bytes);
     }
     blobs.push(KstgBlob::Data {
         phys_addr: acpi_base,
@@ -250,6 +271,12 @@ pub fn build_partition_kstg_image(
                 });
             }
         }
+        if let Some(disp) = pm.display {
+            blobs.push(KstgBlob::ZeroFill {
+                phys_addr: disp.base,
+                byte_len: PAGE_SIZE,
+            });
+        }
         if let Some(ioapic_phys) = pm.phantom_ioapic_phys {
             blobs.push(KstgBlob::ZeroFill {
                 phys_addr: ioapic_phys,
@@ -259,9 +286,78 @@ pub fn build_partition_kstg_image(
     }
 
     blobs.extend_from_slice(extras.extra_blobs);
+    validate_disjoint_kstg_blobs(&blobs)?;
 
     encode_kstg_file(&manifest, &blobs)
         .map_err(|e| CoreError::InvalidConfig(format!("failed to encode KSTG v1 bundle: {e}")))
+}
+
+fn is_covered_by_usable_staged_ranges(
+    ranges: &[sidekernel_partition::PhysicalRange],
+    base: u64,
+    len: u64,
+) -> bool {
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    let mut intervals: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter(|r: &&sidekernel_partition::PhysicalRange| {
+            r.kind == sidekernel_partition::MemoryKind::UsableRam
+        })
+        .filter_map(|r: &sidekernel_partition::PhysicalRange| {
+            let r_end: u64 = r.checked_end_exclusive()?;
+            Some((r.base, r_end))
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut cursor: u64 = base;
+    for (s, e) in intervals {
+        if e <= cursor {
+            continue;
+        }
+        if s > cursor {
+            return false;
+        }
+        cursor = cursor.max(e);
+        if cursor >= end {
+            return true;
+        }
+    }
+    cursor >= end
+}
+
+fn validate_disjoint_kstg_blobs(blobs: &[KstgBlob]) -> Result<(), CoreError> {
+    let mut spans: Vec<(u64, u64)> = Vec::<(u64, u64)>::with_capacity(blobs.len());
+    for blob in blobs {
+        let (base, len): (u64, u64) = match blob {
+            KstgBlob::Data { phys_addr, bytes } => (*phys_addr, bytes.len() as u64),
+            KstgBlob::ZeroFill {
+                phys_addr,
+                byte_len,
+            } => (*phys_addr, *byte_len),
+        };
+        if len == 0 {
+            return Err(CoreError::InvalidConfig(format!(
+                "zero-length KSTG blob at {base:#x}"
+            )));
+        }
+        let end: u64 = base.checked_add(len).ok_or_else(|| {
+            CoreError::InvalidConfig(format!("KSTG blob overflow at {base:#x}+{len:#x}"))
+        })?;
+        spans.push((base, end));
+    }
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        let (a_start, a_end): (u64, u64) = pair[0];
+        let (b_start, b_end): (u64, u64) = pair[1];
+        if b_start < a_end {
+            return Err(CoreError::InvalidConfig(format!(
+                "overlapping KSTG blobs [{a_start:#x}..{a_end:#x}) and [{b_start:#x}..{b_end:#x})"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -428,6 +524,143 @@ mod tests {
             b,
             KstgBlob::ZeroFill {
                 phys_addr: 0x5F10_4000,
+                byte_len: 4096
+            }
+        )));
+
+        // R29-P2-01: overlapping extra_blob must be rejected cleanly.
+        let overlap_err: Result<Vec<u8>, CoreError> = build_partition_kstg_image(
+            &plan,
+            &staged,
+            &elf,
+            &fv_placements,
+            KstgBundleExtras {
+                identity_map_gib: 8,
+                initial_clock_snapshot: None,
+                nvram_store: Some(&nvram_bytes),
+                smbios3_region: Some(&smbios_bytes),
+                extra_blobs: &[KstgBlob::ZeroFill {
+                    phys_addr: 0x5F10_4000,
+                    byte_len: 4096,
+                }],
+            },
+        );
+        assert!(overlap_err.is_err());
+    }
+
+    #[test]
+    fn r29_p2_01_rejects_4k_only_page_table_region_and_zero_fills_skfb_header() {
+        let elf: Vec<u8> =
+            build_spec_valid_universal_payload_elf(0x4000_0000, 0x0002_0000, Some(0x0001_0000));
+        let low_ram: PhysicalRange =
+            PhysicalRange::new(0x0001_0000, 0x0004_0000, MemoryKind::LowConventionalRam)
+                .expect("low");
+        let main_ram: PhysicalRange =
+            PhysicalRange::new(0x4000_0000, 0x1E00_0000, MemoryKind::UsableRam).expect("main");
+        let acpi_reclaim: PhysicalRange =
+            PhysicalRange::new(0x5F00_0000, 0x0008_0000, MemoryKind::AcpiReclaim).expect("acpi");
+
+        let plan: PartitionPlan = PartitionPlanBuilder {
+            bsp_apic_id: 1,
+            cpus: vec![PartitionCpu {
+                linux_cpu_id: 1,
+                apic_id: 1,
+                acpi_uid: 0,
+                package_id: 0,
+                core_id: 1,
+            }],
+            host_core_thread_counts: HashMap::<(u32, u32), u32>::new(),
+            ram: vec![main_ram],
+            low_memory: vec![low_ram],
+            acpi_reclaim,
+            pci_roots: Vec::new(),
+            devices: Vec::new(),
+            dma_ranges: vec![main_ram],
+            timer: TimerPolicy::default(),
+            tpm: None,
+            private_memory: Some(PrivateMemoryLayout {
+                epoch: 1,
+                clock: Some(ClockMemoryLayout {
+                    acpi_snapshot_phys: 0x5F10_0000,
+                    acpi_mailbox_phys: 0x5F10_1000,
+                    uefi_snapshot_phys: 0x5F10_2000,
+                    uefi_mailbox_phys: 0x5F10_3000,
+                }),
+                display: Some(sidekernel_partition::DisplayRingLayout {
+                    base: 0x5F20_0000,
+                    slot_count: 3,
+                    slot_capacity: 64 * 1024,
+                }),
+                reset_mailbox_phys: None,
+                nvram_store_phys: None,
+                smbios3_table_phys: None,
+                phantom_ioapic_phys: None,
+            }),
+            direct_physical_msi: true,
+        }
+        .build()
+        .expect("plan");
+
+        let fv_placements: Vec<FirmwareVolumePlacement> = vec![
+            FirmwareVolumePlacement::new("uefi_fv", 0x4100_0000),
+            FirmwareVolumePlacement::new("bds_fv", 0x4200_0000),
+        ];
+        // 1) Directly verify the 8 KiB CR3 coverage helper rejects a 4 KiB-only UsableRam slice
+        //    and accepts an 8 KiB slice (defense-in-depth alongside HOB >= 24 KiB enforcement).
+        let pt_4k: PhysicalRange =
+            PhysicalRange::new(0x4010_0000, 0x0000_1000, MemoryKind::UsableRam).expect("pt4k");
+        let pt_8k: PhysicalRange =
+            PhysicalRange::new(0x4010_0000, 0x0000_2000, MemoryKind::UsableRam).expect("pt8k");
+        assert!(!is_covered_by_usable_staged_ranges(
+            &[pt_4k],
+            0x4010_0000,
+            0x2000
+        ));
+        assert!(is_covered_by_usable_staged_ranges(
+            &[pt_8k],
+            0x4010_0000,
+            0x2000
+        ));
+
+        // 2) Full 64 KiB page_table_region -> succeeds and emits SKFB 4 KiB ZeroFill header!
+        let full_pt_hob: HobLayoutConfig = HobLayoutConfig {
+            hob_pool: PhysicalRange::new(0x4400_0000, 0x0004_0000, MemoryKind::UsableRam)
+                .expect("hob"),
+            fv_placements: fv_placements.clone(),
+            stack_region: PhysicalRange::new(0x4020_0000, 0x0001_0000, MemoryKind::UsableRam)
+                .expect("stack"),
+            page_table_region: PhysicalRange::new(0x4010_0000, 0x0001_0000, MemoryKind::UsableRam)
+                .expect("pt64k"),
+            cpu_phys_address_bits: 39,
+            profile: FirmwareProfile {
+                use_1g_page_tables: true,
+                configured_uefi_region_size: 0x0400_0000,
+                require_below_4g_workspace: true,
+                require_bds_fv: true,
+                require_upld_info: false,
+                allow_no_pci: true,
+                cpu_supports_1g_pages: true,
+                patched_multi_root_segment_info: true,
+                clock_provider_wired: true,
+                expected_elf_sha256: None,
+            },
+            graphics: None,
+        };
+        let staged_full: StagedPartitionArtifacts =
+            stage_partition_artifacts(&plan, &elf, &full_pt_hob).expect("stage full pt");
+        let kstg: Vec<u8> = build_partition_kstg_image(
+            &plan,
+            &staged_full,
+            &elf,
+            &fv_placements,
+            KstgBundleExtras::default(),
+        )
+        .expect("build kstg with skfb");
+        let decoded: DecodedKstgFile = decode_kstg_file(&kstg).expect("decode");
+        assert!(decoded.blobs.iter().any(|b: &KstgBlob| matches!(
+            b,
+            KstgBlob::ZeroFill {
+                phys_addr: 0x5F20_0000,
                 byte_len: 4096
             }
         )));

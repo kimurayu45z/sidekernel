@@ -99,6 +99,10 @@ impl ManagerService {
     async fn control_plane_poll_interval_ms(&self) -> u64 {
         CONTROL_PLANE_POLL_INTERVAL_MS
     }
+
+    async fn kernel_device_ready(&self) -> bool {
+        NativeBackend::new().kernel_device_ready()
+    }
 }
 
 fn select_backend(

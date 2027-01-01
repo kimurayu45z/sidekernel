@@ -227,6 +227,21 @@ pub enum SessionState {
     Released = 5,
 }
 
+impl SessionState {
+    /// Decodes a raw `u32` UAPI `sk_state.state` discriminant.
+    pub fn from_u32(val: u32) -> Option<Self> {
+        match val {
+            0 => Some(Self::Configuring),
+            1 => Some(Self::Parked),
+            2 => Some(Self::Running),
+            3 => Some(Self::Stopped),
+            4 => Some(Self::Quarantined),
+            5 => Some(Self::Released),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
