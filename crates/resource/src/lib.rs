@@ -1,11 +1,17 @@
 //! Read-only host hardware discovery, offline topology snapshot parsing,
 //! recommendation engine, and resource lease tracking.
 
+pub mod bare_metal_plan;
 pub mod discovery;
 pub mod host_memory;
 pub mod lease;
 pub mod topology;
 
+pub use bare_metal_plan::{
+    BareMetalPreflightReport, CmdlineAudit, PlannedBareMetalMemory, PlannedRamPool,
+    audit_kernel_cmdline, build_preflight_report, discover_iommu_group_endpoints_read_only,
+    plan_bare_metal_ram_pools, read_host_e820_memmap,
+};
 pub use discovery::{discover_host_hardware, recommend_allocation};
 pub use host_memory::{
     BareMetalLowMemoryPlan, CONSERVATIVE_EBDA_FLOOR, E820Entry, MIN_HOST_ZONE_DMA_BYTES,

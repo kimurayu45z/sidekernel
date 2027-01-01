@@ -1,18 +1,23 @@
 //! `sidekernelctl` — unprivileged CLI for hardware inspection, configuration, mock tests,
 //! and D-Bus control of `sidekerneld` (`org.sidekernel.Manager1`).
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use sidekernel_backend_mock::{MockBackend, MockBackendConfig};
+use sidekernel_boot::discover_sidekernel_firmware;
 use sidekernel_core::{
     AppConfig, BootProgress, BootSource, ConfigStore, DetectedOs, ExecutionBackend, GpuDevice,
     HardwareInventory, InstanceStatus, OsProfile, ResourceAllocation, ShutdownMode, StorageDevice,
 };
 use sidekernel_protocol::{DBUS_INTERFACE_NAME, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
-use sidekernel_resource::{discover_host_hardware, recommend_allocation};
+use sidekernel_resource::{
+    BareMetalPreflightReport, build_preflight_report, discover_host_hardware,
+    discover_iommu_group_endpoints_read_only, read_host_e820_memmap, recommend_allocation,
+};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -34,6 +39,15 @@ enum Commands {
     Recommend,
     /// List configured OS profiles.
     Profiles,
+    /// Read-only bare-metal preflight audit emitting exact `memmap=` and `sidekernel.ko` `ram_pools=` config.
+    BareMetalPlan {
+        /// Desired guest RAM in GiB (defaults to safe half of host RAM, clamped to 4..=16 GiB).
+        #[arg(long)]
+        ram_gib: Option<u64>,
+        /// Optional explicit secondary GPU PCI BDF (e.g. `0000:06:00.0`).
+        #[arg(long)]
+        gpu: Option<String>,
+    },
     /// Run a headless boot/stop verification against MockBackend.
     MockBoot,
     /// Query live `sidekerneld` backend, firmware, and `/dev/sidekernel` readiness over D-Bus.
@@ -176,6 +190,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::BareMetalPlan { ram_gib, gpu } => {
+            let inv: HardwareInventory = discover_host_hardware();
+            let e820_res = read_host_e820_memmap(Path::new("/sys"));
+            let cmdline: String = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+            let iommu_eps: BTreeMap<u32, Vec<String>> =
+                discover_iommu_group_endpoints_read_only(Path::new("/sys"));
+            let tpm2_present: bool = Path::new("/sys/firmware/acpi/tables/TPM2").exists()
+                || Path::new("/sys/class/tpm/tpm0").exists();
+            let kdev_ready: bool = Path::new("/dev/sidekernel").exists();
+            let fw_ready: bool = discover_sidekernel_firmware().is_some();
+
+            let report: BareMetalPreflightReport = build_preflight_report(
+                &inv,
+                e820_res,
+                &cmdline,
+                ram_gib,
+                gpu.as_deref(),
+                &iommu_eps,
+                tpm2_present,
+                kdev_ready,
+                fw_ready,
+            );
+            print_bare_metal_plan(&report);
+        }
         Commands::MockBoot => {
             let inv: HardwareInventory = discover_host_hardware();
             let rec: ResourceAllocation = recommend_allocation(&inv, &DetectedOs::Windows);
@@ -270,4 +308,133 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn check_tag(ok: bool) -> &'static str {
+    if ok { "[OK]  " } else { "[TODO]" }
+}
+
+fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
+    println!("SideKernel Read-Only Bare-Metal Preflight Plan");
+    println!("==============================================");
+    println!(
+        "Host CPU: {} ({} logical CPUs)",
+        r.cpu_model, r.logical_cpus
+    );
+    println!(
+        "Host RAM: {} MiB ({} GiB)",
+        r.total_memory_mib,
+        r.total_memory_mib / 1024
+    );
+    println!();
+    println!("Checklist:");
+    println!(
+        "  {} IOMMU active (VT-d / AMD-Vi)",
+        check_tag(r.iommu_enabled)
+    );
+    println!(
+        "  {} Kernel cmdline: intel_iommu=on / amd_iommu=on",
+        check_tag(r.cmdline_audit.has_iommu_on)
+    );
+    println!(
+        "  {} Kernel cmdline: intremap=off",
+        check_tag(r.cmdline_audit.has_intremap_off)
+    );
+    println!(
+        "  {} Kernel cmdline: iomem=relaxed",
+        check_tag(r.cmdline_audit.has_iomem_relaxed)
+    );
+    println!(
+        "  {} Kernel cmdline: planned memmap= reservations ({} active, exact match={})",
+        check_tag(r.cmdline_audit.planned_memmap_active),
+        r.cmdline_audit.memmap_arg_count,
+        r.cmdline_audit.planned_memmap_active
+    );
+    println!("  {} TPM 2.0 device detected", check_tag(r.tpm2_present));
+    println!(
+        "  {} Firmware bundle (/usr/share/sidekernel/firmware)",
+        check_tag(r.firmware_bundle_ready)
+    );
+    println!(
+        "  {} Kernel module loaded (/dev/sidekernel)",
+        check_tag(r.kernel_device_ready)
+    );
+
+    println!();
+    println!("GPU Assignment:");
+    match &r.host_primary_gpu {
+        Some(g) => println!(
+            "  Host Primary (kept by Linux): {} [{}]",
+            g.display_name, g.pci_address
+        ),
+        None => println!("  Host Primary (kept by Linux): (not detected)"),
+    }
+    match &r.guest_gpu {
+        Some(g) => {
+            println!(
+                "  Guest Dedicated GPU:          {} [{}] (IOMMU group {:?})",
+                g.display_name, g.pci_address, g.iommu_group
+            );
+            if !r.guest_gpu_group_endpoints.is_empty() {
+                println!(
+                    "  IOMMU Group Endpoints:        {}",
+                    r.guest_gpu_group_endpoints.join(", ")
+                );
+            }
+        }
+        None => println!(
+            "  Guest Dedicated GPU:          (none eligible — requires secondary non-boot_vga GPU)"
+        ),
+    }
+
+    println!();
+    println!("Dedicated Unmounted Storage ({}):", r.unmounted_disks.len());
+    if r.unmounted_disks.is_empty() {
+        println!("  (none detected — attach a dedicated unmounted NVMe/SSD for the second OS)");
+    } else {
+        for d in &r.unmounted_disks {
+            println!(
+                "  - {} ({}, {} GiB, {:?})",
+                d.device_path, d.model, d.size_gib, d.transport
+            );
+        }
+    }
+
+    println!();
+    match &r.memory_plan {
+        Ok(plan) => {
+            println!(
+                "Planned Physical RAM Pools ({} MiB guest usable, {} MiB kept for Host Linux):",
+                plan.total_guest_usable_mib, plan.host_remaining_mib
+            );
+            for p in &plan.pools {
+                println!(
+                    "  pool {:>2} | {:#012x}..{:#012x} | {:>10} KiB | kind={} | {}",
+                    p.pool_id,
+                    p.base,
+                    p.base + p.length,
+                    p.length / 1024,
+                    p.uapi_kind,
+                    p.role
+                );
+            }
+            if let Some(ref cmdline) = r.recommended_cmdline {
+                println!();
+                println!(
+                    "1) Bootloader kernel parameters (systemd-boot /boot/loader/entries/*.conf):"
+                );
+                println!("   {cmdline}");
+                println!("   (For GRUB2 /etc/default/grub, escape every '$' as '\\$'.)");
+            }
+            if let Some(ref modprobe) = r.recommended_modprobe_conf {
+                println!();
+                println!("2) Kernel module configuration (/etc/modprobe.d/sidekernel.conf):");
+                println!("   {modprobe}");
+            }
+        }
+        Err(reason) => {
+            println!("Physical RAM Plan Unavailable:");
+            println!("  {reason}");
+        }
+    }
 }

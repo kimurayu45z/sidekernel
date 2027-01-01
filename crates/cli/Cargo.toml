@@ -16,6 +16,7 @@ workspace = true
 clap.workspace = true
 serde.workspace = true
 sidekernel-backend-mock.workspace = true
+sidekernel-boot.workspace = true
 sidekernel-core.workspace = true
 sidekernel-protocol.workspace = true
 sidekernel-resource.workspace = true

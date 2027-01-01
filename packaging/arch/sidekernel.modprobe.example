@@ -1,0 +1,10 @@
+# Example modprobe configuration for SideKernel (/etc/modprobe.d/sidekernel.conf).
+#
+# NEVER copy sample addresses blindly! Generate exact, E820-validated addresses for your
+# specific motherboard and RAM map by running:
+#
+#   sudo sidekernelctl bare-metal-plan
+#
+# Then paste the generated `options sidekernel ram_pools="..." dry_run=0` line below.
+#
+# options sidekernel ram_pools="0:0x10000:0x40000:1,..." dry_run=0

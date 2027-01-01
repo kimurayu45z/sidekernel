@@ -1,37 +1,121 @@
-# Maintainer: SideKernel Contributors
-pkgname=sidekernel-git
+# Maintainer: SideKernel Contributors <https://github.com/kimurayu45z/sidekernel>
+pkgbase=sidekernel
+pkgname=('sidekernel' 'sidekernel-dkms' 'sidekernel-firmware')
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Two kernels. One machine. No reboot."
 arch=('x86_64')
 url="https://github.com/kimurayu45z/sidekernel"
 license=('Apache-2.0' 'MIT')
-depends=('gtk4' 'libadwaita' 'polkit' 'pipewire')
-makedepends=('rust' 'cargo' 'pkgconf')
-optdepends=(
-  'edk2-ovmf: Reference EDK II UEFI toolchain assets'
-)
+makedepends=('rust' 'cargo' 'pkgconf' 'gtk4' 'libadwaita')
+options=('!lto')
 source=()
 sha256sums=()
 
 build() {
   cd "$startdir/../.."
-  cargo build --release --workspace
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  cargo build --release --locked \
+    -p sidekernel-desktop \
+    -p sidekernel-daemon \
+    -p sidekernel-cli
 }
 
-package() {
+check() {
   cd "$startdir/../.."
-  install -Dm755 target/release/sidekernel-desktop "$pkgdir/usr/bin/sidekernel-desktop"
-  install -Dm755 target/release/sidekerneld "$pkgdir/usr/bin/sidekerneld"
-  install -Dm755 target/release/sidekernelctl "$pkgdir/usr/bin/sidekernelctl"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  cargo test --workspace --locked
+}
+
+package_sidekernel() {
+  pkgdesc="Two kernels. One machine. No reboot. (GTK4 desktop app, sidekerneld daemon, and CLI)"
+  depends=('gtk4' 'libadwaita' 'dbus' 'polkit' 'pipewire')
+  optdepends=(
+    'sidekernel-dkms: Host Linux kernel module (/dev/sidekernel) for bare-metal partitioning'
+    'sidekernel-firmware: Audited EDK II Universal Payload UEFI firmware bundle'
+  )
+  backup=('etc/sidekernel/sidekerneld.conf')
+
+  cd "$startdir/../.."
+  install -Dm755 "${srcdir}/target/release/sidekernel-desktop" \
+    "$pkgdir/usr/bin/sidekernel-desktop"
+  install -Dm755 "${srcdir}/target/release/sidekerneld" \
+    "$pkgdir/usr/bin/sidekerneld"
+  install -Dm755 "${srcdir}/target/release/sidekernelctl" \
+    "$pkgdir/usr/bin/sidekernelctl"
+
   install -Dm644 data/org.sidekernel.Desktop.desktop \
     "$pkgdir/usr/share/applications/org.sidekernel.Desktop.desktop"
   install -Dm644 data/icons/hicolor/scalable/apps/org.sidekernel.Desktop.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.sidekernel.Desktop.svg"
   install -Dm644 data/schemas/org.sidekernel.Desktop.gschema.xml \
     "$pkgdir/usr/share/glib-2.0/schemas/org.sidekernel.Desktop.gschema.xml"
+
   install -Dm644 packaging/systemd/sidekerneld.service \
     "$pkgdir/usr/lib/systemd/system/sidekerneld.service"
+  install -Dm644 packaging/systemd/sidekerneld.conf \
+    "$pkgdir/etc/sidekernel/sidekerneld.conf"
+  install -Dm644 packaging/dbus/org.sidekernel.Manager1.conf \
+    "$pkgdir/usr/share/dbus-1/system.d/org.sidekernel.Manager1.conf"
+  install -Dm644 packaging/dbus/org.sidekernel.Manager1.service \
+    "$pkgdir/usr/share/dbus-1/system-services/org.sidekernel.Manager1.service"
   install -Dm644 packaging/polkit/org.sidekernel.policy \
     "$pkgdir/usr/share/polkit-1/actions/org.sidekernel.policy"
+}
+
+package_sidekernel-dkms() {
+  pkgdesc="SideKernel host Linux kernel module (DKMS sources for /dev/sidekernel)"
+  license=('GPL-2.0-only')
+  depends=('dkms')
+  optdepends=(
+    'linux-headers: Build sidekernel.ko for the default Arch Linux kernel'
+    'linux-lts-headers: Build sidekernel.ko for the Arch Linux LTS kernel'
+  )
+
+  cd "$startdir/../.."
+  local dkms_dir="$pkgdir/usr/src/sidekernel-${pkgver}"
+  install -Dm644 kernel/Kbuild "${dkms_dir}/Kbuild"
+  install -Dm644 kernel/Makefile "${dkms_dir}/Makefile"
+  sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${pkgver}\"/" kernel/dkms.conf \
+    > "${srcdir}/dkms.conf"
+  install -Dm644 "${srcdir}/dkms.conf" "${dkms_dir}/dkms.conf"
+
+  install -Dm644 kernel/include/uapi/linux/*.h \
+    -t "${dkms_dir}/include/uapi/linux/"
+  install -Dm644 \
+    kernel/sidekernel_cpu.c \
+    kernel/sidekernel_internal.h \
+    kernel/sidekernel_main.c \
+    kernel/sidekernel_mem.c \
+    kernel/sidekernel_pci.c \
+    kernel/sidekernel_slot.h \
+    kernel/sidekernel_state.c \
+    kernel/sidekernel_state.h \
+    kernel/sidekernel_trampoline.S \
+    -t "${dkms_dir}/"
+
+  install -Dm644 packaging/arch/sidekernel.modprobe.example \
+    "$pkgdir/usr/share/doc/sidekernel-dkms/sidekernel.conf.example"
+}
+
+package_sidekernel-firmware() {
+  pkgdesc="Audited EDK II Universal Payload UEFI firmware bundle for SideKernel"
+  license=('BSD-2-Clause-Patent' 'Apache-2.0')
+  depends=()
+
+  cd "$startdir/../.."
+  local elf_src="${SIDEKERNEL_PAYLOAD_ELF:-/scratch/worktrees/agy/sidekernel-edk2-out/SideKernelPayload.elf}"
+  if [[ ! -f "${elf_src}" ]]; then
+    error "SideKernelPayload.elf not found at '${elf_src}'."
+    error "Build it hermetically first (see tools/edk2-builder/) or set SIDEKERNEL_PAYLOAD_ELF=/path/to/SideKernelPayload.elf."
+    return 1
+  fi
+  if ! LC_ALL=C readelf -h "${elf_src}" 2>/dev/null | grep -q 'Type:[[:space:]]*EXEC'; then
+    error "'${elf_src}' is not a valid ET_EXEC ELF64 Universal Payload image."
+    return 1
+  fi
+
+  install -Dm644 "${elf_src}" \
+    "$pkgdir/usr/share/sidekernel/firmware/SideKernelPayload.elf"
+  install -Dm644 firmware/edk2.lock \
+    "$pkgdir/usr/share/sidekernel/firmware/edk2.lock"
 }

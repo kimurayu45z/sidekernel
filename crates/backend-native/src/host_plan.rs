@@ -1493,4 +1493,99 @@ apicid\t\t: 2
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn bare_metal_plan_ram_pools_round_trips_into_valid_native_launch_spec() {
+        let e820: Vec<sidekernel_resource::E820Entry> = vec![
+            sidekernel_resource::E820Entry {
+                base: 0x0000_0000,
+                end_exclusive: 0x0009_FC00,
+                kind: String::from("System RAM"),
+            },
+            sidekernel_resource::E820Entry {
+                base: 0x0010_0000,
+                end_exclusive: 0x8000_0000,
+                kind: String::from("System RAM"),
+            },
+            sidekernel_resource::E820Entry {
+                base: 0x1_0000_0000,
+                end_exclusive: 0x8_8000_0000,
+                kind: String::from("System RAM"),
+            },
+        ];
+        let planned: sidekernel_resource::PlannedBareMetalMemory =
+            sidekernel_resource::plan_bare_metal_ram_pools(&e820, 16)
+                .expect("plan 16 GiB workstation RAM");
+        let pools: Vec<RegisteredHostPool> = parse_kernel_ram_pools_param(&planned.ram_pools_param)
+            .expect("parse generated ram_pools");
+
+        let cpus: Vec<PartitionCpu> = vec![
+            PartitionCpu {
+                linux_cpu_id: 2,
+                apic_id: 4,
+                acpi_uid: 0,
+                package_id: 0,
+                core_id: 1,
+            },
+            PartitionCpu {
+                linux_cpu_id: 3,
+                apic_id: 5,
+                acpi_uid: 1,
+                package_id: 0,
+                core_id: 1,
+            },
+        ];
+        let mut counts: HashMap<(u32, u32), u32> = HashMap::<(u32, u32), u32>::new();
+        counts.insert((0, 1), 2);
+
+        let opts: LaunchSynthesisOptions = LaunchSynthesisOptions {
+            cpu_phys_address_bits: 39,
+            display_width: 1920,
+            display_height: 1080,
+            tpm: Some(Tpm2Interface {
+                control_area_address: 0xFED4_0040,
+                start_method: 7,
+                mmio_base: 0xFED4_0000,
+                mmio_length: 0x5000,
+            }),
+            initial_time: resolve_initial_civil_time(Some(FALLBACK_UNIX_SECS)),
+        };
+
+        let spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
+            cpus,
+            counts,
+            pools,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1,
+            opts,
+        )
+        .expect("generated bare-metal-plan ram_pools MUST build a valid NativeLaunchSpec");
+
+        assert!(spec.plan.validate().is_ok());
+        assert!(spec.identity_map_gib >= 34);
+        assert!(spec.plan.tpm.is_some());
+        let pm: PrivateMemoryLayout = spec.plan.private_memory.expect("private_memory");
+        assert!(pm.nvram_store_phys.is_some());
+        assert!(pm.smbios3_table_phys.is_some());
+        assert!(pm.reset_mailbox_phys.is_some());
+        assert!(pm.phantom_ioapic_phys.is_some());
+
+        // R34-P0-01: Prove end-to-end staging compatibility with fixed-address 0x4000_0000 ET_EXEC ELF!
+        let elf_bytes: Vec<u8> = sidekernel_payload::build_spec_valid_universal_payload_elf(
+            sidekernel_resource::bare_metal_plan::PAYLOAD_FIXED_LOAD_ADDR,
+            0x0002_0000,
+            Some(0x0001_0000),
+        );
+        let staged: crate::StagedPartitionArtifacts =
+            crate::stage_partition_artifacts(&spec.plan, &elf_bytes, &spec.hob_layout).expect(
+                "0x4000_0000 ET_EXEC ELF MUST stage cleanly inside bare-metal-plan fw_pool",
+            );
+        assert_eq!(
+            staged.elf().entry_phys,
+            sidekernel_resource::bare_metal_plan::PAYLOAD_FIXED_LOAD_ADDR
+        );
+    }
 }

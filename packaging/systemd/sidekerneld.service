@@ -1,17 +1,32 @@
 [Unit]
-Description=SideKernel OS Orchestration Daemon
+Description=SideKernel Bare-Metal OS Partition Daemon
 After=local-fs.target dbus.service
+Documentation=https://github.com/kimurayu45z/sidekernel
 
 [Service]
 Type=dbus
 BusName=org.sidekernel.Manager1
-ExecStart=/usr/bin/sidekerneld --backend native --session-bus=false
+EnvironmentFile=-/etc/sidekernel/sidekerneld.conf
+ExecStart=/usr/bin/sidekerneld --backend native --firmware-dir /usr/share/sidekernel/firmware --state-dir /var/lib/sidekernel $SIDEKERNEL_EXTRA_ARGS
 Restart=on-failure
 RestartSec=2
+
+StateDirectory=sidekernel
+StateDirectoryMode=0750
+
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
 NoNewPrivileges=true
+ProtectKernelTunables=no
+ReadWritePaths=-/sys/devices -/sys/bus/pci/drivers -/sys/bus/acpi/drivers -/sys/bus/platform/drivers
+
+DevicePolicy=closed
+DeviceAllow=char-misc rw
+DeviceAllow=/dev/sidekernel rw
+DeviceAllow=/dev/mem rw
+
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 
 [Install]
 WantedBy=multi-user.target
