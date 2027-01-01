@@ -10,7 +10,7 @@ system service integration (`systemd` / D-Bus / `polkit`), and read-only host pr
 |---|---|---|
 | `sidekernel` | `sidekernel-desktop`, `sidekerneld`, `sidekernelctl`, `.desktop`, SVG icon, GSettings schema, `sidekerneld.service`, `/etc/sidekernel/sidekerneld.conf`, D-Bus system policy, `polkit` policy | Live hardware execution defaults to **disabled** (`SIDEKERNEL_EXTRA_ARGS=""`) until operator opt-in. |
 | `sidekernel-dkms` | `/usr/src/sidekernel-<pkgver>/{Kbuild,Makefile,dkms.conf,include/,*.c,*.h,*.S}` + `sidekernel.conf.example` | Builds `sidekernel.ko` via DKMS on kernel upgrades. Does **not** auto-load `sidekernel.ko` on install. |
-| `sidekernel-firmware` | `/usr/share/sidekernel/firmware/{SideKernelPayload.elf,edk2.lock}` | Packaged strictly from an audited hermetic EDK II `ET_EXEC` build (`tools/edk2-builder/`). |
+| `sidekernel-firmware` | `/usr/share/sidekernel/firmware/{SideKernelPayload.elf,SideKernelPayload-0x40000000.elf,SideKernelPayload-0x20000000.elf,SideKernelPayload-0x10000000.elf,edk2.lock}` | Multi-slot audited hermetic EDK II `ET_EXEC` bundle (`tools/edk2-builder/`) covering high-TOLUD desktops/QEMU (`0x40000000`), ReBAR LGA1700/AM5 (`0x20000000`), and compact laptops (`0x10000000`). `sidekerneld` and `sidekernelctl bare-metal-plan` select the matching slot automatically from the host E820 / `ram_pools` layout. |
 
 ## System Bus & Hardening Boundaries
 

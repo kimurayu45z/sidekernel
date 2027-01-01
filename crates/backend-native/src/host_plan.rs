@@ -1648,5 +1648,71 @@ apicid\t\t: 2
             .end_exclusive()
             .div_ceil(1u64 << 30);
         assert!(desktop_spec.identity_map_gib >= disp_end_gib);
+
+        // Stage 15A: Verify BOTH LGA1700 ReBAR (`0x2000_0000`) AND compact laptop (`0x1000_0000`)
+        // multi-slot E820 layouts round-trip cleanly into valid NativeLaunchSpec + staged ET_EXEC ELFs!
+        let slot_cases: [(u64, u64); 2] = [
+            (
+                0x444C_9000,
+                sidekernel_resource::bare_metal_plan::PAYLOAD_LOW_TOLUD_LOAD_ADDR,
+            ),
+            (
+                0x3000_0000,
+                sidekernel_resource::bare_metal_plan::PAYLOAD_COMPACT_LOAD_ADDR,
+            ),
+        ];
+        for (tolud, expected_load_addr) in slot_cases {
+            let slot_e820: Vec<sidekernel_resource::E820Entry> = vec![
+                sidekernel_resource::E820Entry {
+                    base: 0x0000_0000,
+                    end_exclusive: 0x0009_E000,
+                    kind: String::from("System RAM"),
+                },
+                sidekernel_resource::E820Entry {
+                    base: 0x0010_0000,
+                    end_exclusive: tolud,
+                    kind: String::from("System RAM"),
+                },
+                sidekernel_resource::E820Entry {
+                    base: 0x1_0000_0000,
+                    end_exclusive: 0x8_8000_0000,
+                    kind: String::from("System RAM"),
+                },
+            ];
+            let slot_plan: sidekernel_resource::PlannedBareMetalMemory =
+                sidekernel_resource::plan_bare_metal_ram_pools(&slot_e820, 16)
+                    .expect("plan multi-slot E820");
+            assert_eq!(slot_plan.payload_load_addr, expected_load_addr);
+            let slot_pools: Vec<RegisteredHostPool> =
+                parse_kernel_ram_pools_param(&slot_plan.ram_pools_param)
+                    .expect("parse multi-slot ram_pools");
+            let slot_spec: NativeLaunchSpec = build_launch_spec_from_pools_with_options(
+                vec![PartitionCpu {
+                    linux_cpu_id: 2,
+                    apic_id: 4,
+                    acpi_uid: 0,
+                    package_id: 0,
+                    core_id: 1,
+                }],
+                HashMap::from([((0u32, 1u32), 1u32)]),
+                slot_pools,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                1,
+                opts,
+            )
+            .expect("multi-slot spec must validate cleanly");
+            let slot_elf: Vec<u8> = sidekernel_payload::build_spec_valid_universal_payload_elf(
+                expected_load_addr,
+                0x0002_0000,
+                Some(0x0001_0000),
+            );
+            let slot_staged: crate::StagedPartitionArtifacts =
+                crate::stage_partition_artifacts(&slot_spec.plan, &slot_elf, &slot_spec.hob_layout)
+                    .expect("multi-slot ET_EXEC ELF must stage cleanly");
+            assert_eq!(slot_staged.elf().entry_phys, expected_load_addr);
+        }
     }
 }

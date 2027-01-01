@@ -7,6 +7,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ELF_PATH="${1:-/scratch/worktrees/agy/sidekernel-edk2-out/SideKernelPayload.elf}"
+FW_SRC_DIR="$(dirname "${ELF_PATH}")"
+SLOT_ADDR="${STAGE12A_SLOT_ADDR:-0x40000000}"
 LOCK_PATH="${REPO_ROOT}/firmware/edk2.lock"
 WORK_DIR="/scratch/worktrees/agy/sidekernel-stage12a-work"
 
@@ -20,9 +22,14 @@ if [[ ! -f "${LOCK_PATH}" ]]; then
 fi
 
 rm -rf "${WORK_DIR}"
-mkdir -p "${WORK_DIR}/build" "${WORK_DIR}/keys"
-cp "${ELF_PATH}" "${WORK_DIR}/SideKernelPayload.elf"
-cp "${LOCK_PATH}" "${WORK_DIR}/edk2.lock"
+mkdir -p "${WORK_DIR}/build" "${WORK_DIR}/keys" "${WORK_DIR}/fw"
+cp "${ELF_PATH}" "${WORK_DIR}/fw/SideKernelPayload.elf"
+for slot_elf in "${FW_SRC_DIR}"/SideKernelPayload-0x*.elf; do
+  if [[ -f "${slot_elf}" ]]; then
+    cp "${slot_elf}" "${WORK_DIR}/fw/"
+  fi
+done
+cp "${LOCK_PATH}" "${WORK_DIR}/fw/edk2.lock"
 
 echo "================ [1/4] Build & Authenticode-Sign UEFI Guest NVMe ESP ================"
 docker run --rm --user "$(id -u):$(id -g)" --network=none --memory=4g --cpus=4 \
@@ -47,8 +54,9 @@ cp "${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/sidekerneld" \
   "${WORK_DIR}/sidekerneld"
 
 echo ""
-echo "================ [4/4] Boot Live Two-Kernel VM (Debian Linux 6.12 + sidekernel.ko + REAL sidekerneld) ================"
+echo "================ [4/4] Boot Live Two-Kernel VM (Debian Linux 6.12 + sidekernel.ko + REAL sidekerneld, slot=${SLOT_ADDR}) ================"
 docker run --rm --user "$(id -u):$(id -g)" --network=none --memory=4g --cpus=4 \
+  -e "STAGE12A_SLOT_ADDR=${SLOT_ADDR}" \
   -v "${REPO_ROOT}/kernel:/inputs/kernel:ro" \
   -v "${REPO_ROOT}/tools/stage12a-daemon-live-uefi:/inputs/stage12a:ro" \
   -v "${WORK_DIR}:/work_shared" \

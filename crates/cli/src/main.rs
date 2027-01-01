@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use sidekernel_backend_mock::{MockBackend, MockBackendConfig};
-use sidekernel_boot::discover_sidekernel_firmware;
+use sidekernel_boot::{
+    discover_sidekernel_firmware, discover_sidekernel_firmware_for_base,
+    payload_elf_filename_for_base,
+};
 use sidekernel_core::{
     AppConfig, BootProgress, BootSource, ConfigStore, DetectedOs, ExecutionBackend, GpuDevice,
     HardwareInventory, InstanceStatus, OsProfile, ResourceAllocation, ShutdownMode, StorageDevice,
@@ -207,11 +210,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tpm2_present: bool = Path::new("/sys/firmware/acpi/tables/TPM2").exists()
                 || Path::new("/sys/class/tpm/tpm0").exists();
             let kdev_ready: bool = Path::new("/dev/sidekernel").exists();
-            let fw_bundle = discover_sidekernel_firmware();
-            let fw_ready: bool = fw_bundle.is_some();
-            let installed_fw_entry: Option<u64> = fw_bundle
+            let default_ram_gib: u64 = ((inv.total_memory_mib / 1024) / 2).clamp(4, 16);
+            let target_ram_gib: u64 = ram_gib.unwrap_or(default_ram_gib);
+            let planned_slot: Option<(u64, u64)> = e820_res
                 .as_ref()
-                .and_then(|b| read_elf64_entry_point(&b.payload_elf_path));
+                .ok()
+                .and_then(|e820: &Vec<sidekernel_resource::E820Entry>| {
+                    sidekernel_resource::plan_bare_metal_ram_pools_with_desktop(
+                        e820,
+                        target_ram_gib,
+                        desktop_mode,
+                    )
+                    .ok()
+                })
+                .map(|p: sidekernel_resource::PlannedBareMetalMemory| {
+                    (p.payload_load_addr, p.payload_usable_bytes)
+                });
+            let fw_bundle: Option<sidekernel_boot::SideKernelFirmwareBundle> = planned_slot
+                .and_then(|(base, len): (u64, u64)| {
+                    discover_sidekernel_firmware_for_base(base, len)
+                })
+                .or_else(discover_sidekernel_firmware);
+            let installed_fw_entry: Option<u64> =
+                fw_bundle
+                    .as_ref()
+                    .and_then(|b: &sidekernel_boot::SideKernelFirmwareBundle| {
+                        read_elf64_entry_point(&b.payload_elf_path)
+                    });
+            let fw_ready: bool = fw_bundle.is_some() && installed_fw_entry.is_some();
 
             let report: BareMetalPreflightReport = build_preflight_report_with_options(
                 &inv,
@@ -447,11 +473,8 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
             if plan.payload_load_addr != PAYLOAD_FIXED_LOAD_ADDR {
                 println!();
                 println!(
-                    "NOTE: Motherboard TOLUD is below 1.5 GiB; build SideKernelPayload.elf with:"
-                );
-                println!(
-                    "   SIDEKERNEL_LOAD_ADDRESS={:#010x} (see tools/edk2-builder/build-in-container.sh)",
-                    plan.payload_load_addr
+                    "NOTE: Motherboard TOLUD selects firmware slot {} (included automatically in `sidekernel-firmware`).",
+                    payload_elf_filename_for_base(plan.payload_load_addr)
                 );
             }
             if let Some(ref cmdline) = r.recommended_cmdline {

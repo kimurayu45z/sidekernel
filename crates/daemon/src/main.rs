@@ -565,8 +565,19 @@ mod tests {
         assert!(svc.start_profile_toml(prof_toml).await.is_err());
 
         // Provision firmware bundle files + initialize per-profile NVRAM store.
-        fs::write(fw_dir.join(SIDEKERNEL_PAYLOAD_ELF_NAME), b"\x7FELF").expect("elf");
+        // R36-P2-03: Truncated ELF must be rejected fail-closed; valid ET_EXEC x86_64 ELF passes!
         fs::write(fw_dir.join(SIDEKERNEL_EDK2_LOCK_NAME), b"# lock").expect("lock");
+        fs::write(fw_dir.join(SIDEKERNEL_PAYLOAD_ELF_NAME), b"\x7FELF").expect("truncated elf");
+        assert!(!svc.firmware_bundle_ready().await);
+
+        let mut valid_elf_hdr: [u8; 64] = [0u8; 64];
+        valid_elf_hdr[0..4].copy_from_slice(b"\x7fELF");
+        valid_elf_hdr[4] = 2; // ELFCLASS64
+        valid_elf_hdr[5] = 1; // ELFDATA2LSB
+        valid_elf_hdr[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        valid_elf_hdr[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        valid_elf_hdr[24..32].copy_from_slice(&0x4000_00bdu64.to_le_bytes());
+        fs::write(fw_dir.join(SIDEKERNEL_PAYLOAD_ELF_NAME), valid_elf_hdr).expect("valid elf");
         let store: ProfileNvramStore =
             ProfileNvramStore::for_profile(&state_dir, "win11-main").expect("store");
         let _raw: Vec<u8> = store.load_or_initialize(&[]).expect("init nvram");

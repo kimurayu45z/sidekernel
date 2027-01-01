@@ -17,13 +17,21 @@ use crate::host_memory::{
 
 const ALIGN_2M: u64 = 0x0020_0000;
 /// Default fixed physical load address of the audited non-relocatable `ET_EXEC`
-/// `SideKernelPayload.elf` (`SIDEKERNEL_LOAD_ADDRESS=0x40000000` in `tools/edk2-builder/`).
+/// `SideKernelPayload.elf` (`0x4000_0000` = 1 GiB, classic desktops / workstations / QEMU).
 pub const PAYLOAD_FIXED_LOAD_ADDR: u64 = 0x4000_0000;
 /// Alternate fixed physical load address (`0x2000_0000` = 512 MiB) used automatically on modern
-/// LGA1700 / AM5 motherboards with ReBAR / Above-4G Decoding where TOLUD is ~1.05 GiB (`< 0x6000_0000`).
+/// LGA1700 / LGA1851 / AM5 motherboards with ReBAR / Above-4G Decoding where TOLUD is ~1.0–1.5 GiB.
 pub const PAYLOAD_LOW_TOLUD_LOAD_ADDR: u64 = 0x2000_0000;
-const LOW4G_BLOCK_BYTES: u64 = 0x2000_0000; // 512 MiB
-const LOW4G_USABLE_BYTES: u64 = 0x1E00_0000; // 480 MiB
+/// Compact fixed physical load address (`0x1000_0000` = 256 MiB, 256 MiB total window = 240 MiB
+/// usable + 16 MiB control plane) used automatically on low-TOLUD laptops and SFF motherboards.
+pub const PAYLOAD_COMPACT_LOAD_ADDR: u64 = 0x1000_0000;
+
+const LOW4G_STD_BLOCK_BYTES: u64 = 0x2000_0000; // 512 MiB
+const LOW4G_STD_USABLE_BYTES: u64 = 0x1E00_0000; // 480 MiB
+const LOW4G_STD_CTRL_OFF: u64 = 0x1F00_0000; // last 16 MiB of 512 MiB block
+const LOW4G_COMPACT_BLOCK_BYTES: u64 = 0x1000_0000; // 256 MiB
+const LOW4G_COMPACT_USABLE_BYTES: u64 = 0x0F00_0000; // 240 MiB
+const LOW4G_COMPACT_CTRL_OFF: u64 = 0x0F00_0000; // last 16 MiB of 256 MiB block
 const HIGH_RAM_TOP_HEADROOM: u64 = 0x0100_0000; // 16 MiB headroom below top-of-RAM
 const MIN_HOST_REMAINING_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB minimum kept for Host Linux
 /// Optional `>= 4 GiB` triple-buffered 4K UHD `SKFB` DisplayRing reservation (112 MiB, `R35-P2-01`).
@@ -34,15 +42,16 @@ const SIPI_DEFAULT_BYTES: u64 = 0x0004_0000; // 256 KiB
 const HAL_LOW_DEFAULT_BASE: u64 = 0x0080_0000;
 const HAL_LOW_DEFAULT_BYTES: u64 = 0x0080_0000; // 8 MiB
 
-const ACPI_RECLAIM_OFF: u64 = 0x1F00_0000;
+// Offsets inside the 16 MiB `< 4 GiB` control-plane tail (`ctrl_base = low4g_base + ctrl_rel_off`):
+const CTRL_ACPI_RECLAIM_OFF: u64 = 0x0000_0000;
 const ACPI_RECLAIM_BYTES: u64 = 0x0008_0000; // 512 KiB
-const CLOCK_NVS_OFF: u64 = 0x1F10_0000;
+const CTRL_CLOCK_NVS_OFF: u64 = 0x0010_0000;
 const CLOCK_NVS_BYTES: u64 = 0x0000_2000; // 8 KiB
-const CLOCK_RT_CORE_OFF: u64 = 0x1F10_2000;
+const CTRL_CLOCK_RT_CORE_OFF: u64 = 0x0010_2000;
 const CLOCK_RT_CORE_BYTES: u64 = 0x0000_3000; // 12 KiB (SKCK + SKRS)
-const CLOCK_RT_NVRAM_OFF: u64 = 0x1F14_0000;
+const CTRL_CLOCK_RT_NVRAM_OFF: u64 = 0x0014_0000;
 const CLOCK_RT_NVRAM_BYTES: u64 = 0x0004_4000; // 272 KiB (256 KiB SKNV + 16 KiB SMBIOS3)
-const PHANTOM_IOAPIC_OFF: u64 = 0x1F19_0000;
+const CTRL_PHANTOM_IOAPIC_OFF: u64 = 0x0019_0000;
 const PHANTOM_IOAPIC_BYTES: u64 = 0x0000_1000; // 4 KiB
 
 /// Single `sidekernel.ko` `ram_pools` pool descriptor (`pool_id:base:len:kind`).
@@ -61,9 +70,12 @@ pub struct PlannedBareMetalMemory {
     pub pools: Vec<PlannedRamPool>,
     pub memmap_args: Vec<String>,
     pub ram_pools_param: String,
-    /// Physical load address (`0x4000_0000` default, or `0x2000_0000` on low-TOLUD motherboards)
-    /// that `SideKernelPayload.elf` must be linked against (`SIDEKERNEL_LOAD_ADDRESS`).
+    /// Physical load address (`0x4000_0000` default, `0x2000_0000` on ReBAR LGA1700/AM5 boards,
+    /// or `0x1000_0000` on compact low-TOLUD laptops) matching the multi-slot `sidekernel-firmware` bundle.
     pub payload_load_addr: u64,
+    /// Usable `< 4 GiB` firmware pool length (`0x1E00_0000` = 480 MiB for 512 MiB slots, or
+    /// `0x0F00_0000` = 240 MiB for the compact `0x1000_0000` slot).
+    pub payload_usable_bytes: u64,
     pub total_guest_usable_mib: u64,
     pub host_remaining_mib: u64,
 }
@@ -103,14 +115,19 @@ pub struct BareMetalPreflightReport {
     pub recommended_modprobe_conf: Option<String>,
 }
 
-/// Reads the 64-bit ELF `e_entry` field (offset `24..32`) from an installed `SideKernelPayload.elf`
-/// without loading the entire binary (`R35-P2-02`).
+/// Reads the 64-bit `ET_EXEC` `EM_X86_64` ELF `e_entry` field (offset `24..32`) from an installed
+/// `SideKernelPayload*.elf` without loading the entire binary (`R35-P2-02`, `R36-P2-03`).
 pub fn read_elf64_entry_point(path: &Path) -> Option<u64> {
     use std::io::Read;
     let mut f: fs::File = fs::File::open(path).ok()?;
     let mut hdr: [u8; 64] = [0u8; 64];
     f.read_exact(&mut hdr).ok()?;
     if &hdr[0..4] != b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 {
+        return None;
+    }
+    let e_type: u16 = u16::from_le_bytes([hdr[16], hdr[17]]);
+    let e_machine: u16 = u16::from_le_bytes([hdr[18], hdr[19]]);
+    if e_type != 2 || e_machine != 62 {
         return None;
     }
     Some(u64::from_le_bytes([
@@ -311,34 +328,54 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
             })?
     };
 
-    // 3. `< 4 GiB` 512 MiB Firmware + Control-Plane + Low-4G UsableRam block:
-    //    Prefer default `PAYLOAD_FIXED_LOAD_ADDR` (`0x4000_0000..0x6000_0000`), and automatically
-    //    fall back to `PAYLOAD_LOW_TOLUD_LOAD_ADDR` (`0x2000_0000..0x4000_0000`) on modern
-    //    LGA1700/AM5 motherboards with ReBAR whose TOLUD sits around ~1.05 GiB (`0x444c_9000`).
-    let low4g_base: u64 = if range_covered(
-        &sys_ram,
-        PAYLOAD_FIXED_LOAD_ADDR,
-        PAYLOAD_FIXED_LOAD_ADDR + LOW4G_BLOCK_BYTES,
-    ) {
-        PAYLOAD_FIXED_LOAD_ADDR
-    } else if range_covered(
-        &sys_ram,
-        PAYLOAD_LOW_TOLUD_LOAD_ADDR,
-        PAYLOAD_LOW_TOLUD_LOAD_ADDR + LOW4G_BLOCK_BYTES,
-    ) {
-        PAYLOAD_LOW_TOLUD_LOAD_ADDR
-    } else {
-        return Err(format!(
-            "sanitized E820 System RAM does not cover a 512 MiB firmware window at [{PAYLOAD_FIXED_LOAD_ADDR:#010x}..{:#010x}) or [{PAYLOAD_LOW_TOLUD_LOAD_ADDR:#010x}..{:#010x}) for ET_EXEC SideKernelPayload.elf",
-            PAYLOAD_FIXED_LOAD_ADDR + LOW4G_BLOCK_BYTES,
-            PAYLOAD_LOW_TOLUD_LOAD_ADDR + LOW4G_BLOCK_BYTES
-        ));
-    };
+    // 3. `< 4 GiB` Firmware + Control-Plane + Low-4G UsableRam slot selection across all 3 standard
+    //    multi-slot firmware archetypes packaged in `sidekernel-firmware`:
+    //      1) `0x4000_0000` (512 MiB block = 480 MiB usable + 16 MiB ctrl) — classic desktops / QEMU
+    //      2) `0x2000_0000` (512 MiB block = 480 MiB usable + 16 MiB ctrl) — ReBAR LGA1700 / AM5
+    //      3) `0x1000_0000` (256 MiB block = 240 MiB usable + 16 MiB ctrl) — compact / laptop TOLUD
+    let slot_candidates: [(u64, u64, u64, u64); 3] = [
+        (
+            PAYLOAD_FIXED_LOAD_ADDR,
+            LOW4G_STD_BLOCK_BYTES,
+            LOW4G_STD_USABLE_BYTES,
+            LOW4G_STD_CTRL_OFF,
+        ),
+        (
+            PAYLOAD_LOW_TOLUD_LOAD_ADDR,
+            LOW4G_STD_BLOCK_BYTES,
+            LOW4G_STD_USABLE_BYTES,
+            LOW4G_STD_CTRL_OFF,
+        ),
+        (
+            PAYLOAD_COMPACT_LOAD_ADDR,
+            LOW4G_COMPACT_BLOCK_BYTES,
+            LOW4G_COMPACT_USABLE_BYTES,
+            LOW4G_COMPACT_CTRL_OFF,
+        ),
+    ];
+    let (low4g_base, low4g_block_bytes, low4g_usable_bytes, low4g_ctrl_off): (u64, u64, u64, u64) =
+        slot_candidates
+            .iter()
+            .copied()
+            .find(|&(base, block, _, _): &(u64, u64, u64, u64)| {
+                range_covered(&sys_ram, base, base + block)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "sanitized E820 System RAM does not cover any standard SideKernel firmware slot: \
+                     [{PAYLOAD_FIXED_LOAD_ADDR:#010x}..{:#010x}), [{PAYLOAD_LOW_TOLUD_LOAD_ADDR:#010x}..{:#010x}), \
+                     or [{PAYLOAD_COMPACT_LOAD_ADDR:#010x}..{:#010x})",
+                    PAYLOAD_FIXED_LOAD_ADDR + LOW4G_STD_BLOCK_BYTES,
+                    PAYLOAD_LOW_TOLUD_LOAD_ADDR + LOW4G_STD_BLOCK_BYTES,
+                    PAYLOAD_COMPACT_LOAD_ADDR + LOW4G_COMPACT_BLOCK_BYTES
+                )
+            })?;
+    let ctrl_base: u64 = low4g_base + low4g_ctrl_off;
 
-    // 4. `>= 4 GiB` High UsableRam block (requested_guest_ram_gib minus 488 MiB, 2 MiB aligned).
+    // 4. `>= 4 GiB` High UsableRam block (requested_guest_ram_gib minus low usable RAM, 2 MiB aligned).
     let clamped_gib: u64 = requested_guest_ram_gib.clamp(2, 128);
     let requested_bytes: u64 = clamped_gib.saturating_mul(1024 * 1024 * 1024);
-    let low_usable_total: u64 = hal_len + LOW4G_USABLE_BYTES;
+    let low_usable_total: u64 = hal_len + low4g_usable_bytes;
     let desired_high_bytes: u64 = requested_bytes
         .saturating_sub(low_usable_total)
         .div_ceil(ALIGN_2M)
@@ -351,7 +388,7 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
     };
     let total_high_block_bytes: u64 = desired_high_bytes.saturating_add(skfb_ring_bytes);
     let total_reserved_target: u64 =
-        sipi_len + hal_len + LOW4G_BLOCK_BYTES + total_high_block_bytes;
+        sipi_len + hal_len + low4g_block_bytes + total_high_block_bytes;
     if total_e820_ram < total_reserved_target.saturating_add(MIN_HOST_REMAINING_RAM_BYTES) {
         return Err(format!(
             "requested {} GiB guest RAM leaves less than 4 GiB for Host Linux (total E820 RAM: {} MiB)",
@@ -408,7 +445,7 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
         PlannedRamPool {
             pool_id: 2,
             base: low4g_base,
-            length: LOW4G_USABLE_BYTES,
+            length: low4g_usable_bytes,
             uapi_kind: 0, // SK_RAM_KIND_USABLE
             role: "Firmware + Low-4G Usable RAM",
         },
@@ -427,35 +464,35 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
     let next_id: u32 = pools.len() as u32;
     pools.push(PlannedRamPool {
         pool_id: next_id,
-        base: low4g_base + ACPI_RECLAIM_OFF,
+        base: ctrl_base + CTRL_ACPI_RECLAIM_OFF,
         length: ACPI_RECLAIM_BYTES,
         uapi_kind: 2, // SK_RAM_KIND_ACPI_RECLAIM
         role: "Synthetic ACPI 6.4 Tables",
     });
     pools.push(PlannedRamPool {
         pool_id: next_id + 1,
-        base: low4g_base + CLOCK_NVS_OFF,
+        base: ctrl_base + CTRL_CLOCK_NVS_OFF,
         length: CLOCK_NVS_BYTES,
         uapi_kind: 4, // SK_RAM_KIND_CLOCK_NVS
         role: "SKCK ACPI Clock NVS",
     });
     pools.push(PlannedRamPool {
         pool_id: next_id + 2,
-        base: low4g_base + CLOCK_RT_CORE_OFF,
+        base: ctrl_base + CTRL_CLOCK_RT_CORE_OFF,
         length: CLOCK_RT_CORE_BYTES,
         uapi_kind: 5, // SK_RAM_KIND_CLOCK_RUNTIME
         role: "SKCK UEFI Runtime + SKRS Reset",
     });
     pools.push(PlannedRamPool {
         pool_id: next_id + 3,
-        base: low4g_base + CLOCK_RT_NVRAM_OFF,
+        base: ctrl_base + CTRL_CLOCK_RT_NVRAM_OFF,
         length: CLOCK_RT_NVRAM_BYTES,
         uapi_kind: 5, // SK_RAM_KIND_CLOCK_RUNTIME
         role: "SKNV 256K NVRAM + SMBIOS 3.0",
     });
     pools.push(PlannedRamPool {
         pool_id: next_id + 4,
-        base: low4g_base + PHANTOM_IOAPIC_OFF,
+        base: ctrl_base + CTRL_PHANTOM_IOAPIC_OFF,
         length: PHANTOM_IOAPIC_BYTES,
         uapi_kind: 6, // SK_RAM_KIND_DISPLAY_RING
         role: "Phantom IOAPIC Page",
@@ -473,7 +510,7 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
     let mut memmap_args: Vec<String> = vec![
         format_memmap_literal(sipi_base, sipi_len),
         format_memmap_literal(hal_base, hal_len),
-        format_memmap_literal(low4g_base, LOW4G_BLOCK_BYTES),
+        format_memmap_literal(low4g_base, low4g_block_bytes),
     ];
     if let Some(high_base) = high_base_opt {
         memmap_args.push(format_memmap_literal(high_base, total_high_block_bytes));
@@ -490,7 +527,7 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
         .collect::<Vec<String>>()
         .join(",");
 
-    let total_guest_usable_bytes: u64 = hal_len + LOW4G_USABLE_BYTES + desired_high_bytes;
+    let total_guest_usable_bytes: u64 = hal_len + low4g_usable_bytes + desired_high_bytes;
     let host_remaining_bytes: u64 = total_e820_ram.saturating_sub(total_reserved_target);
 
     Ok(PlannedBareMetalMemory {
@@ -498,6 +535,7 @@ pub fn plan_bare_metal_ram_pools_with_desktop(
         memmap_args,
         ram_pools_param,
         payload_load_addr: low4g_base,
+        payload_usable_bytes: low4g_usable_bytes,
         total_guest_usable_mib: total_guest_usable_bytes / (1024 * 1024),
         host_remaining_mib: host_remaining_bytes / (1024 * 1024),
     })
@@ -600,7 +638,7 @@ pub fn build_preflight_report_with_options(
                 .all(|arg: &String| cmd_tokens.contains(&arg.as_str()));
         if let Some(entry) = installed_firmware_entry {
             firmware_load_addr_matches = entry >= plan.payload_load_addr
-                && entry < plan.payload_load_addr + LOW4G_USABLE_BYTES;
+                && entry < plan.payload_load_addr + plan.payload_usable_bytes;
         }
     }
 
@@ -799,8 +837,9 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_0x20000000_on_real_lga1700_low_tolud_e820_and_rejects_holes_in_both() {
-        // Real Intel i7-12700F + RTX 5070 Ti LGA1700 E820 where TOLUD = 0x444c_9000 (~1.067 GiB).
+    fn selects_all_three_universal_firmware_slots_and_rejects_when_all_blocked() {
+        // 1. Real Intel i7-12700F + RTX 5070 Ti LGA1700 E820 where TOLUD = 0x444c_9000 (~1.067 GiB)
+        //    -> automatically selects 0x2000_0000 (512 MiB window).
         let lga1700_e820: Vec<E820Entry> = vec![
             E820Entry {
                 base: 0x0,
@@ -823,22 +862,63 @@ mod tests {
                 kind: String::from("System RAM"),
             },
         ];
-        let plan: PlannedBareMetalMemory =
+        let plan_200: PlannedBareMetalMemory =
             plan_bare_metal_ram_pools(&lga1700_e820, 16).expect("LGA1700 low-TOLUD plan");
-        assert_eq!(plan.payload_load_addr, PAYLOAD_LOW_TOLUD_LOAD_ADDR);
-        assert_eq!(plan.memmap_args[2], "memmap=512M$0x20000000");
+        assert_eq!(plan_200.payload_load_addr, PAYLOAD_LOW_TOLUD_LOAD_ADDR);
+        assert_eq!(plan_200.payload_usable_bytes, LOW4G_STD_USABLE_BYTES);
+        assert_eq!(plan_200.memmap_args[2], "memmap=512M$0x20000000");
 
-        // Inject a Reserved hole inside [0x2000_0000..0x4000_0000) too -> must reject cleanly!
-        let mut broken: Vec<E820Entry> = lga1700_e820;
+        // 2. Compact laptop / SFF board where TOLUD is ~768 MiB (`0x3000_0000`, blocking both
+        //    0x4000_0000 and 0x2000_0000 512 MiB slots) -> automatically selects 0x1000_0000 (256 MiB).
+        let compact_e820: Vec<E820Entry> = vec![
+            E820Entry {
+                base: 0x0,
+                end_exclusive: 0x9_E000,
+                kind: String::from("System RAM"),
+            },
+            E820Entry {
+                base: 0x10_0000,
+                end_exclusive: 0x3000_0000,
+                kind: String::from("System RAM"),
+            },
+            E820Entry {
+                base: 0x1_0000_0000,
+                end_exclusive: 0x8_8000_0000,
+                kind: String::from("System RAM"),
+            },
+        ];
+        let plan_100: PlannedBareMetalMemory =
+            plan_bare_metal_ram_pools(&compact_e820, 16).expect("compact low-TOLUD plan");
+        assert_eq!(plan_100.payload_load_addr, PAYLOAD_COMPACT_LOAD_ADDR);
+        assert_eq!(plan_100.payload_usable_bytes, LOW4G_COMPACT_USABLE_BYTES);
+        assert_eq!(plan_100.memmap_args[2], "memmap=256M$0x10000000");
+        let mut sorted: Vec<(u64, u64)> = plan_100
+            .pools
+            .iter()
+            .map(|p: &PlannedRamPool| (p.base, p.base + p.length))
+            .collect();
+        sorted.sort_unstable();
+        for w in sorted.windows(2) {
+            assert!(
+                w[0].1 <= w[1].0,
+                "compact pools overlap: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+
+        // 3. Inject Reserved holes inside ALL 3 windows -> must reject cleanly listing all 3 slots!
+        let mut broken: Vec<E820Entry> = compact_e820;
         broken.push(E820Entry {
-            base: 0x2500_0000,
-            end_exclusive: 0x2510_0000,
+            base: 0x1500_0000,
+            end_exclusive: 0x1510_0000,
             kind: String::from("Reserved"),
         });
         let err: String = plan_bare_metal_ram_pools(&broken, 16)
-            .expect_err("must reject Reserved holes in both firmware windows");
+            .expect_err("must reject Reserved holes in all three firmware windows");
         assert!(err.contains("0x40000000"));
         assert!(err.contains("0x20000000"));
+        assert!(err.contains("0x10000000"));
     }
 
     #[test]

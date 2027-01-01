@@ -98,24 +98,56 @@ package_sidekernel-dkms() {
 }
 
 package_sidekernel-firmware() {
-  pkgdesc="Audited EDK II Universal Payload UEFI firmware bundle for SideKernel"
+  pkgdesc="Audited multi-slot EDK II Universal Payload UEFI firmware bundle for SideKernel"
   license=('BSD-2-Clause-Patent' 'Apache-2.0')
   depends=()
 
   cd "$startdir/../.."
-  local elf_src="${SIDEKERNEL_PAYLOAD_ELF:-/scratch/worktrees/agy/sidekernel-edk2-out/SideKernelPayload.elf}"
-  if [[ ! -f "${elf_src}" ]]; then
-    error "SideKernelPayload.elf not found at '${elf_src}'."
-    error "Build it hermetically first (see tools/edk2-builder/) or set SIDEKERNEL_PAYLOAD_ELF=/path/to/SideKernelPayload.elf."
-    return 1
-  fi
-  if ! LC_ALL=C readelf -h "${elf_src}" 2>/dev/null | grep -q 'Type:[[:space:]]*EXEC'; then
-    error "'${elf_src}' is not a valid ET_EXEC ELF64 Universal Payload image."
-    return 1
+  local fw_dir="${SIDEKERNEL_FIRMWARE_OUT_DIR:-/scratch/worktrees/agy/sidekernel-edk2-out}"
+
+  if [[ -n "${SIDEKERNEL_PAYLOAD_ELF:-}" ]]; then
+    if [[ ! -f "${SIDEKERNEL_PAYLOAD_ELF}" ]]; then
+      error "SIDEKERNEL_PAYLOAD_ELF not found at '${SIDEKERNEL_PAYLOAD_ELF}'."
+      return 1
+    fi
+    if ! LC_ALL=C readelf -h "${SIDEKERNEL_PAYLOAD_ELF}" 2>/dev/null | grep -q 'Type:[[:space:]]*EXEC'; then
+      error "'${SIDEKERNEL_PAYLOAD_ELF}' is not a valid ET_EXEC ELF64 Universal Payload image."
+      return 1
+    fi
+    install -Dm644 "${SIDEKERNEL_PAYLOAD_ELF}" \
+      "$pkgdir/usr/share/sidekernel/firmware/SideKernelPayload.elf"
+  else
+    local spec slot_name expected_prefix src elf_hdr
+    for spec in \
+      "SideKernelPayload.elf:0x400" \
+      "SideKernelPayload-0x40000000.elf:0x400" \
+      "SideKernelPayload-0x20000000.elf:0x200" \
+      "SideKernelPayload-0x10000000.elf:0x100"; do
+      slot_name="${spec%%:*}"
+      expected_prefix="${spec#*:}"
+      src="${fw_dir}/${slot_name}"
+      if [[ ! -f "${src}" ]]; then
+        error "Missing required multi-slot firmware image '${src}'."
+        error "Build all 3 slots hermetically first (see tools/edk2-builder/) or set SIDEKERNEL_FIRMWARE_OUT_DIR."
+        return 1
+      fi
+      elf_hdr="$(LC_ALL=C readelf -h "${src}" 2>/dev/null)" || {
+        error "Failed to inspect ELF header of '${src}'."
+        return 1
+      }
+      if ! grep -q 'Type:[[:space:]]*EXEC' <<< "${elf_hdr}"; then
+        error "'${src}' is not a valid ET_EXEC ELF64 Universal Payload image."
+        return 1
+      fi
+      if ! grep -q "Entry point address:[[:space:]]*${expected_prefix}" <<< "${elf_hdr}"; then
+        error "'${src}' entry point does not match expected load slot prefix '${expected_prefix}'."
+        return 1
+      fi
+      install -Dm644 "${src}" \
+        "$pkgdir/usr/share/sidekernel/firmware/${slot_name}"
+    done
   fi
 
-  install -Dm644 "${elf_src}" \
-    "$pkgdir/usr/share/sidekernel/firmware/SideKernelPayload.elf"
   install -Dm644 firmware/edk2.lock \
     "$pkgdir/usr/share/sidekernel/firmware/edk2.lock"
 }

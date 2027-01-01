@@ -84,6 +84,27 @@ fn run_basic_audit(out_dir: &Path) {
         String::from("SideKernelPayload.elf"),
         out_dir.join("SideKernelPayload.elf"),
     )];
+    // R36-P2-01: Also disassemble and audit every multi-slot `SideKernelPayload-0x*.elf` image!
+    let mut slot_elf_paths: Vec<PathBuf> = fs::read_dir(out_dir)
+        .expect("read out_dir")
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p: &PathBuf| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name: &str| {
+                    name.starts_with("SideKernelPayload-0x") && name.ends_with(".elf")
+                })
+        })
+        .collect();
+    slot_elf_paths.sort();
+    for p in slot_elf_paths {
+        let name: String = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("SideKernelPayload-slot.elf")
+            .to_string();
+        binaries.push((name, p));
+    }
     let mut mod_paths: Vec<PathBuf> = fs::read_dir(out_dir.join("modules"))
         .expect("read modules dir")
         .filter_map(|e| e.ok().map(|de| de.path()))
@@ -271,10 +292,8 @@ fn run_mint_verify(edk2_dir: &Path, patches_dir: &Path, out_dir: &Path, scratch_
     fs::write(staged_out.join("build-report.toml"), br_toml.as_bytes())
         .expect("write build-report.toml");
 
-    // 5. Enumerate real PE32 FFS2 members inside SideKernelPayload.elf to construct exact build-record.toml
-    let elf_bytes: Vec<u8> =
-        fs::read(staged_out.join("SideKernelPayload.elf")).expect("read SideKernelPayload.elf");
-    let ffs_map: BTreeMap<String, (String, u64, u64, String)> = scan_elf_ffs_pe32(&elf_bytes);
+    // 5. Enumerate real PE32 FFS2 members and verify `mint_production_firmware_evidence`
+    //    across `SideKernelPayload.elf` AND every multi-slot `SideKernelPayload-0x*.elf` (`R36-P2-01`)!
     let mut efi_by_sha: BTreeMap<String, String> = BTreeMap::new();
     for ent in fs::read_dir(staged_out.join("modules")).expect("read modules") {
         let p: PathBuf = ent.expect("ent").path();
@@ -292,97 +311,129 @@ fn run_mint_verify(edk2_dir: &Path, patches_dir: &Path, out_dir: &Path, scratch_
         .expect("read patched-tree.sha256")
         .trim()
         .to_string();
-    let elf_sha: String = sha256_hex(&elf_bytes);
     let br_sha: String = sha256_hex(br_toml.as_bytes());
-
-    let mut rec: String = format!(
-        "schema_version = 1\nprofile_id = \"sidekernel-x64-et-exec-lapic-v1\"\nupstream_commit = \"46548b1adac82211d8d11da12dd914f41e7aa775\"\nedk2_lock_sha256 = \"{lock_sha}\"\ndsc_template_sha256 = \"{dsc_sha}\"\npatched_source_tree_sha256 = \"{tree_sha}\"\n\n[payload_elf]\npath = \"SideKernelPayload.elf\"\nsha256 = \"{elf_sha}\"\n\n[build_report]\npath = \"build-report.toml\"\nsha256 = \"{br_sha}\"\n\n"
-    );
-    for (ord, pname, psha) in &patch_shas {
-        rec.push_str(&format!(
-            "[[patches]]\norder = {ord}\nname = \"{pname}\"\nsha256 = \"{psha}\"\n\n"
-        ));
-    }
-    for inf in &parsed.normalized.resolved_modules {
-        if inf == "UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf" {
-            rec.push_str(&format!(
-                "[[modules]]\ninf_path = \"{inf}\"\nbinary_path = \"SideKernelPayload.elf\"\nbinary_sha256 = \"{elf_sha}\"\ncontainer = \"elf_entry\"\n\n"
-            ));
-        } else {
-            let guid: &String = parsed
-                .module_guids
-                .get(inf)
-                .unwrap_or_else(|| panic!("missing GUID for {inf}"));
-            let (fv_id, off, sz, ffs_sha): &(String, u64, u64, String) = ffs_map
-                .get(guid)
-                .unwrap_or_else(|| panic!("missing FFS PE32 member for {inf} ({guid})"));
-            let rel_efi: &String = efi_by_sha
-                .get(ffs_sha)
-                .unwrap_or_else(|| panic!("missing modules/*.efi matching FFS SHA for {inf}"));
-            rec.push_str(&format!(
-                "[[modules]]\ninf_path = \"{inf}\"\nbinary_path = \"{rel_efi}\"\nbinary_sha256 = \"{ffs_sha}\"\ncontainer = \"fv:{fv_id}\"\nfile_guid = \"{guid}\"\nfv_member_offset = {off}\nfv_member_size = {sz}\n\n"
-            ));
-        }
-    }
-    let rec_path: PathBuf = staged_out.join("build-record.toml");
-    fs::write(&rec_path, rec.as_bytes()).expect("write build-record.toml");
-
-    // 6. Sign with tools/edk2-builder/sign-build-record.sh
     let sign_script: PathBuf = repo_root.join("tools/edk2-builder/sign-build-record.sh");
-    let sign_out: Output = Command::new("bash")
-        .arg(&sign_script)
-        .arg(&rec_path)
-        .arg(&priv_key)
-        .output()
-        .expect("run sign-build-record.sh");
-    assert!(
-        sign_out.status.success(),
-        "sign-build-record.sh failed: {}",
-        String::from_utf8_lossy(&sign_out.stderr)
-    );
 
-    // 7. Invoke the REAL production evidence minter against PINNED_EDK2_COMMIT!
-    match mint_production_firmware_evidence(&staged_fw, edk2_dir, &staged_out) {
-        Ok(sealed) => {
-            assert_eq!(sealed.provenance(), EvidenceProvenance::ProductionVerified);
-            println!(
-                "[PASS] mint_production_firmware_evidence -> EvidenceProvenance::ProductionVerified!"
-            );
-            println!(
-                "  elf_sha256                 = {}",
-                hex_bytes(sealed.elf_sha256())
-            );
-            println!(
-                "  build_report_digest        = {}",
-                hex_bytes(sealed.build_report_digest())
-            );
-            println!(
-                "  configured_uefi_region_sz  = {:#x}",
-                sealed.configured_uefi_region_size()
-            );
-            println!(
-                "  use_1g_page_tables={} require_below_4g={} require_bds_fv={} allow_no_pci={} multi_root={} clock={}",
-                sealed.use_1g_page_tables(),
-                sealed.require_below_4g_workspace(),
-                sealed.require_bds_fv(),
-                sealed.allow_no_pci(),
-                sealed.patched_multi_root_segment_info(),
-                sealed.clock_provider_wired()
-            );
-            let _typed: SealedFirmwareAuditEvidence = sealed;
+    let mut slot_candidates: Vec<(String, PathBuf)> = vec![(
+        String::from("SideKernelPayload.elf"),
+        out_dir.join("SideKernelPayload.elf"),
+    )];
+    let mut extra_slots: Vec<PathBuf> = fs::read_dir(out_dir)
+        .expect("read out_dir")
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p: &PathBuf| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name: &str| {
+                    name.starts_with("SideKernelPayload-0x") && name.ends_with(".elf")
+                })
+        })
+        .collect();
+    extra_slots.sort();
+    for p in extra_slots {
+        let name: String = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("SideKernelPayload-slot.elf")
+            .to_string();
+        slot_candidates.push((name, p));
+    }
+
+    for (slot_label, slot_src_path) in &slot_candidates {
+        let elf_bytes: Vec<u8> = fs::read(slot_src_path).expect("read slot ELF");
+        fs::write(staged_out.join("SideKernelPayload.elf"), &elf_bytes)
+            .expect("stage slot ELF as SideKernelPayload.elf");
+        let ffs_map: BTreeMap<String, (String, u64, u64, String)> = scan_elf_ffs_pe32(&elf_bytes);
+        let elf_sha: String = sha256_hex(&elf_bytes);
+
+        let mut rec: String = format!(
+            "schema_version = 1\nprofile_id = \"sidekernel-x64-et-exec-lapic-v1\"\nupstream_commit = \"46548b1adac82211d8d11da12dd914f41e7aa775\"\nedk2_lock_sha256 = \"{lock_sha}\"\ndsc_template_sha256 = \"{dsc_sha}\"\npatched_source_tree_sha256 = \"{tree_sha}\"\n\n[payload_elf]\npath = \"SideKernelPayload.elf\"\nsha256 = \"{elf_sha}\"\n\n[build_report]\npath = \"build-report.toml\"\nsha256 = \"{br_sha}\"\n\n"
+        );
+        for (ord, pname, psha) in &patch_shas {
+            rec.push_str(&format!(
+                "[[patches]]\norder = {ord}\nname = \"{pname}\"\nsha256 = \"{psha}\"\n\n"
+            ));
         }
-        Err(rep) => {
-            eprintln!(
-                "[FAIL] mint_production_firmware_evidence returned {} findings:",
-                rep.findings.len()
-            );
-            for f in &rep.findings {
-                eprintln!(
-                    "  [{:?} {:?}] {}: {}",
-                    f.severity, f.category, f.location, f.message
-                );
+        for inf in &parsed.normalized.resolved_modules {
+            if inf == "UefiPayloadPkg/UefiPayloadEntry/UniversalPayloadEntry.inf" {
+                rec.push_str(&format!(
+                    "[[modules]]\ninf_path = \"{inf}\"\nbinary_path = \"SideKernelPayload.elf\"\nbinary_sha256 = \"{elf_sha}\"\ncontainer = \"elf_entry\"\n\n"
+                ));
+            } else {
+                let guid: &String = parsed
+                    .module_guids
+                    .get(inf)
+                    .unwrap_or_else(|| panic!("missing GUID for {inf}"));
+                let (fv_id, off, sz, ffs_sha): &(String, u64, u64, String) = ffs_map
+                    .get(guid)
+                    .unwrap_or_else(|| panic!("missing FFS PE32 member for {inf} ({guid})"));
+                let rel_efi: &String = efi_by_sha
+                    .get(ffs_sha)
+                    .unwrap_or_else(|| panic!("missing modules/*.efi matching FFS SHA for {inf}"));
+                rec.push_str(&format!(
+                    "[[modules]]\ninf_path = \"{inf}\"\nbinary_path = \"{rel_efi}\"\nbinary_sha256 = \"{ffs_sha}\"\ncontainer = \"fv:{fv_id}\"\nfile_guid = \"{guid}\"\nfv_member_offset = {off}\nfv_member_size = {sz}\n\n"
+                ));
             }
-            std::process::exit(1);
+        }
+        let rec_path: PathBuf = staged_out.join("build-record.toml");
+        fs::write(&rec_path, rec.as_bytes()).expect("write build-record.toml");
+
+        // 6. Sign with tools/edk2-builder/sign-build-record.sh
+        let sign_out: Output = Command::new("bash")
+            .arg(&sign_script)
+            .arg(&rec_path)
+            .arg(&priv_key)
+            .output()
+            .expect("run sign-build-record.sh");
+        assert!(
+            sign_out.status.success(),
+            "sign-build-record.sh failed for {slot_label}: {}",
+            String::from_utf8_lossy(&sign_out.stderr)
+        );
+
+        // 7. Invoke the REAL production evidence minter against PINNED_EDK2_COMMIT!
+        match mint_production_firmware_evidence(&staged_fw, edk2_dir, &staged_out) {
+            Ok(sealed) => {
+                assert_eq!(sealed.provenance(), EvidenceProvenance::ProductionVerified);
+                println!(
+                    "[PASS] {slot_label}: mint_production_firmware_evidence -> EvidenceProvenance::ProductionVerified!"
+                );
+                println!(
+                    "  elf_sha256                 = {}",
+                    hex_bytes(sealed.elf_sha256())
+                );
+                println!(
+                    "  build_report_digest        = {}",
+                    hex_bytes(sealed.build_report_digest())
+                );
+                println!(
+                    "  configured_uefi_region_sz  = {:#x}",
+                    sealed.configured_uefi_region_size()
+                );
+                println!(
+                    "  use_1g_page_tables={} require_below_4g={} require_bds_fv={} allow_no_pci={} multi_root={} clock={}",
+                    sealed.use_1g_page_tables(),
+                    sealed.require_below_4g_workspace(),
+                    sealed.require_bds_fv(),
+                    sealed.allow_no_pci(),
+                    sealed.patched_multi_root_segment_info(),
+                    sealed.clock_provider_wired()
+                );
+                let _typed: SealedFirmwareAuditEvidence = sealed;
+            }
+            Err(rep) => {
+                eprintln!(
+                    "[FAIL] {slot_label}: mint_production_firmware_evidence returned {} findings:",
+                    rep.findings.len()
+                );
+                for f in &rep.findings {
+                    eprintln!(
+                        "  [{:?} {:?}] {}: {}",
+                        f.severity, f.category, f.location, f.message
+                    );
+                }
+                std::process::exit(1);
+            }
         }
     }
 }

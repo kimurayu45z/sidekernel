@@ -105,22 +105,44 @@ build \
   -y /out/BuildReport.raw.txt \
   -Y PCD -Y LIBRARY -Y FLASH -Y DEPEX
 
-# 4. Stage Universal Payload ELF (default fixed load address 0x40000000 = 1 GiB physical)
-#    and compiled X64 module `.efi` binaries into `/out`.
-LOAD_ADDRESS="${SIDEKERNEL_LOAD_ADDRESS:-0x40000000}"
-python3 /work/build_ws/UefiPayloadPkg/UniversalPayloadBuild.py \
-  -a X64 \
-  -b RELEASE \
-  -t CLANGDWARF-NOPIE \
-  --package-only \
-  --LoadAddress "${LOAD_ADDRESS}" \
-  --build-dir /work/build_ws/Build/UefiPayloadPkgX64 \
-  --output /out/SideKernelPayload.elf
+# 4. Stage Multi-Slot Universal Payload ELFs covering all 3 standard `< 4 GiB` TOLUD archetypes
+#    (`0x40000000` classic desktop/QEMU, `0x20000000` modern ReBAR LGA1700/AM5, `0x10000000` compact laptop)
+#    plus default `SideKernelPayload.elf` and compiled X64 module `.efi` binaries into `/out`.
+if [[ -n "${SIDEKERNEL_LOAD_ADDRESS:-}" ]]; then
+  LOAD_ADDRESSES="${SIDEKERNEL_LOAD_ADDRESS}"
+else
+  LOAD_ADDRESSES="${SIDEKERNEL_LOAD_ADDRESSES:-0x40000000 0x20000000 0x10000000}"
+fi
+
+FIRST_SLOT_ELF=""
+for addr in ${LOAD_ADDRESSES}; do
+  slot_out="/out/SideKernelPayload-${addr}.elf"
+  python3 /work/build_ws/UefiPayloadPkg/UniversalPayloadBuild.py \
+    -a X64 \
+    -b RELEASE \
+    -t CLANGDWARF-NOPIE \
+    --package-only \
+    --LoadAddress "${addr}" \
+    --build-dir /work/build_ws/Build/UefiPayloadPkgX64 \
+    --output "${slot_out}"
+  if [[ -z "${FIRST_SLOT_ELF}" ]]; then
+    FIRST_SLOT_ELF="${slot_out}"
+  fi
+done
+
+if [[ -f /out/SideKernelPayload-0x40000000.elf ]]; then
+  cp -f /out/SideKernelPayload-0x40000000.elf /out/SideKernelPayload.elf
+elif [[ -n "${FIRST_SLOT_ELF}" ]]; then
+  cp -f "${FIRST_SLOT_ELF}" /out/SideKernelPayload.elf
+fi
 
 find /work/build_ws/Build/UefiPayloadPkgX64/RELEASE_CLANGDWARF-NOPIE/X64 \
   -path '*/OUTPUT/*.efi' -type f -exec cp -f {} /out/modules/ \;
 
 echo "M7.3c container build complete. Outputs staged in /out:"
+for addr in ${LOAD_ADDRESSES}; do
+  echo "  - /out/SideKernelPayload-${addr}.elf"
+done
 echo "  - /out/SideKernelPayload.elf"
 echo "  - /out/BuildReport.raw.txt"
 echo "  - /out/patched-tree.sha256"

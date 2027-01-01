@@ -11,7 +11,27 @@ if [[ ! -d "${KDIR}" || ! -f "${VMLINUZ}" ]]; then
   exit 1
 fi
 
-echo "================ [Stage 12A Build] KDIR=${KDIR}, VMLINUZ=${VMLINUZ} ================"
+SLOT_ADDR="${STAGE12A_SLOT_ADDR:-0x40000000}"
+case "${SLOT_ADDR}" in
+  0x40000000)
+    MEMMAP_FW="memmap=512M\$0x40000000"
+    RAM_POOLS="0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x40000000:0x1e000000:0,3:0x5f000000:0x80000:2,4:0x5f100000:0x2000:4,5:0x5f102000:0x3000:5,6:0x5f140000:0x44000:5,7:0x5f190000:0x1000:6,8:0x5f200000:0x2000:0"
+    ;;
+  0x20000000)
+    MEMMAP_FW="memmap=512M\$0x20000000"
+    RAM_POOLS="0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x20000000:0x1e000000:0,3:0x3f000000:0x80000:2,4:0x3f100000:0x2000:4,5:0x3f102000:0x3000:5,6:0x3f140000:0x44000:5,7:0x3f190000:0x1000:6,8:0x3f200000:0x2000:0"
+    ;;
+  0x10000000)
+    MEMMAP_FW="memmap=256M\$0x10000000"
+    RAM_POOLS="0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x10000000:0x0f000000:0,3:0x1f000000:0x80000:2,4:0x1f100000:0x2000:4,5:0x1f102000:0x3000:5,6:0x1f140000:0x44000:5,7:0x1f190000:0x1000:6,8:0x1f200000:0x2000:0"
+    ;;
+  *)
+    echo "ERROR: unsupported STAGE12A_SLOT_ADDR=${SLOT_ADDR} (expected 0x40000000, 0x20000000, or 0x10000000)" >&2
+    exit 1
+    ;;
+esac
+
+echo "================ [Stage 12A Build] KDIR=${KDIR}, VMLINUZ=${VMLINUZ}, SLOT=${SLOT_ADDR} ================"
 rm -rf /tmp/s12a_ksrc /tmp/s12a_initrd
 cp -a /inputs/kernel /tmp/s12a_ksrc
 make -C "${KDIR}" M=/tmp/s12a_ksrc KCFLAGS="-Wall -Werror" modules
@@ -24,8 +44,7 @@ done
 cp /tmp/s12a_ksrc/sidekernel.ko /tmp/s12a_initrd/lib/modules/sidekernel.ko
 cp /work_shared/sidekerneld /tmp/s12a_initrd/bin/sidekerneld
 chmod +x /tmp/s12a_initrd/bin/sidekerneld
-cp /work_shared/SideKernelPayload.elf /tmp/s12a_initrd/work/fw/SideKernelPayload.elf
-cp /work_shared/edk2.lock /tmp/s12a_initrd/work/fw/edk2.lock
+cp /work_shared/fw/* /tmp/s12a_initrd/work/fw/
 cp /work_shared/nvram_seed_256k.bin /tmp/s12a_initrd/work/nvram_seed_256k.bin
 
 cat > /tmp/s12a_initrd/work/profile.toml <<'PROF'
@@ -56,19 +75,22 @@ output_enabled = false
 microphone_enabled = false
 PROF
 
-cat > /tmp/s12a_initrd/init <<'INIT'
+cat > /tmp/s12a_initrd/init <<INIT
 #!/bin/sh
 set -eu
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
-echo "=== STAGE12A_VM_START ==="
+echo "=== STAGE12A_VM_START (slot=${SLOT_ADDR}) ==="
 uname -a
+ls -la /work/fw
 
 insmod /lib/modules/sidekernel.ko \
-  ram_pools="0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x40000000:0x1e000000:0,3:0x5f000000:0x80000:2,4:0x5f100000:0x2000:4,5:0x5f102000:0x3000:5,6:0x5f140000:0x44000:5,7:0x5f190000:0x1000:6,8:0x5f200000:0x2000:0" \
+  ram_pools="${RAM_POOLS}" \
   dry_run=0
+INIT
+cat >> /tmp/s12a_initrd/init <<'INIT'
 
 # 1. Verify opt-in safety gate: sidekerneld WITHOUT --allow-live-hardware MUST refuse cleanly!
 if /bin/sidekerneld \
@@ -140,7 +162,7 @@ timeout 120 qemu-system-x86_64 \
   -smp 3 -m 2G -nographic -nic none -vga none -no-reboot \
   -kernel "${VMLINUZ}" \
   -initrd /tmp/s12a_initrd.cpio.gz \
-  -append "console=ttyS0,115200 rdinit=/init panic=-1 nokaslr iomem=relaxed intel_iommu=on iommu=pt intremap=off memmap=256K\$0x00010000 memmap=8M\$0x00800000 memmap=512M\$0x40000000" \
+  -append "console=ttyS0,115200 rdinit=/init panic=-1 nokaslr iomem=relaxed intel_iommu=on iommu=pt intremap=off memmap=256K\$0x00010000 memmap=8M\$0x00800000 ${MEMMAP_FW}" \
   | tee "${LOG}"
 
 tr -d '\r' < "${LOG}" | grep -q "committed_nvram_vars=Some("

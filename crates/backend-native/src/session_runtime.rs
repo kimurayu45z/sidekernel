@@ -18,7 +18,10 @@ use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use sidekernel_boot::{SideKernelFirmwareBundle, discover_sidekernel_firmware_in};
+use sidekernel_boot::{
+    SideKernelFirmwareBundle, discover_sidekernel_firmware_for_base_in,
+    discover_sidekernel_firmware_in,
+};
 use sidekernel_clock::{
     CLOCK_DEFAULT_HZ, CLOCK_MAILBOX_SIZE, CLOCK_SNAPSHOT_SIZE, CivilTime, ClockAuthority,
     SharedClockPages,
@@ -644,13 +647,37 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         mut kernel_session: T,
         mut shared_mem: M,
     ) -> Result<Self, CoreError> {
-        let firmware_bundle: SideKernelFirmwareBundle =
-            discover_sidekernel_firmware_in(cfg.firmware_dir).ok_or_else(|| {
+        let fw_pool_opt: Option<sidekernel_partition::PhysicalRange> = cfg
+            .plan
+            .ram
+            .iter()
+            .copied()
+            .filter(|r: &sidekernel_partition::PhysicalRange| {
+                r.end_exclusive() <= 0x1_0000_0000 && r.length >= 0x0800_0000
+            })
+            .max_by_key(|r: &sidekernel_partition::PhysicalRange| r.length);
+        // R36-P2-02: Never fall back to a wrong-slot ELF when a `< 4 GiB` firmware pool is present.
+        let firmware_bundle: SideKernelFirmwareBundle = match fw_pool_opt {
+            Some(fw) => {
+                discover_sidekernel_firmware_for_base_in(cfg.firmware_dir, fw.base, fw.length)
+                    .ok_or_else(|| {
+                        CoreError::InvalidConfig(format!(
+                            "no audited ET_EXEC SideKernelPayload ELF matching firmware RAM window \
+                             [{:#010x}..{:#010x}) found in {} (expected {} alongside edk2.lock)",
+                            fw.base,
+                            fw.end_exclusive(),
+                            cfg.firmware_dir.display(),
+                            sidekernel_boot::payload_elf_filename_for_base(fw.base),
+                        ))
+                    })?
+            }
+            None => discover_sidekernel_firmware_in(cfg.firmware_dir).ok_or_else(|| {
                 CoreError::InvalidConfig(format!(
                     "SideKernel firmware bundle not found in {}",
                     cfg.firmware_dir.display()
                 ))
-            })?;
+            })?,
+        };
         let elf_bytes: Vec<u8> =
             fs::read(&firmware_bundle.payload_elf_path).map_err(|e: std::io::Error| {
                 CoreError::InvalidConfig(format!(
