@@ -1,8 +1,10 @@
 //! `sidekernel-desktop` — native GNOME GTK4 + libadwaita application for SideKernel.
 //!
-//! Strictly unprivileged: never accesses `/dev/sidekernel`, `/dev/vfio/*`, or raw block devices.
+//! Strictly unprivileged: communicates exclusively with `sidekerneld` (`org.sidekernel.Manager1`)
+//! over D-Bus and never accesses `/dev/sidekernel`, `/dev/vfio/*`, or raw block devices directly.
 
 mod boot_view;
+mod dbus_client;
 mod display_view;
 mod i18n;
 mod library_view;
@@ -19,6 +21,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use tracing_subscriber::EnvFilter;
 
+use crate::dbus_client::DaemonBusKind;
 use crate::state::AppState;
 
 /// Canonical reverse-DNS GNOME application ID.
@@ -35,6 +38,15 @@ fn main() -> glib::ExitCode {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    let raw_args: Vec<String> = std::env::args().collect();
+    let env_session: Option<String> = std::env::var("SIDEKERNEL_SESSION_BUS").ok();
+    let bus_kind: DaemonBusKind =
+        DaemonBusKind::from_args_and_env(&raw_args, env_session.as_deref());
+    let gtk_args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a: &String| a != "--session-bus" && a != "--session")
+        .collect();
+
     let app: adw::Application = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::FLAGS_NONE)
@@ -45,17 +57,17 @@ fn main() -> glib::ExitCode {
         register_app_actions_and_accels(app_ref);
     });
 
-    app.connect_activate(|app_ref: &adw::Application| {
+    app.connect_activate(move |app_ref: &adw::Application| {
         if let Some(existing_window) = app_ref.active_window() {
             existing_window.present();
             return;
         }
-        let shared_state: AppState = AppState::initialize();
+        let shared_state: AppState = AppState::initialize(bus_kind);
         let main_window: adw::ApplicationWindow = window::build_main_window(app_ref, shared_state);
         main_window.present();
     });
 
-    app.run()
+    app.run_with_args(&gtk_args)
 }
 
 fn register_app_actions_and_accels(app: &adw::Application) {

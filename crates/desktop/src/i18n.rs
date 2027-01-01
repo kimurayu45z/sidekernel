@@ -93,7 +93,6 @@ pub struct Strings {
     pub pref_autostart: &'static str,
     pub pref_language: &'static str,
     pub pref_advanced: &'static str,
-    pub pref_backend: &'static str,
     pub pref_secure_boot: &'static str,
     pub pref_tpm2: &'static str,
     pub mode_desktop: &'static str,
@@ -103,6 +102,13 @@ pub struct Strings {
     pub close_ask: &'static str,
     pub virtual_display: &'static str,
     pub lang_restart_toast: &'static str,
+    pub retry: &'static str,
+    pub waiting_display_title: &'static str,
+    pub banner_daemon_offline: &'static str,
+    pub banner_non_native: &'static str,
+    pub banner_kernel_missing: &'static str,
+    pub banner_firmware_missing: &'static str,
+    pub banner_live_disabled: &'static str,
 }
 
 /// Returns the localized string table for `locale`.
@@ -167,7 +173,6 @@ pub fn strings(locale: Locale) -> Strings {
             pref_autostart: "Autostart",
             pref_language: "Language",
             pref_advanced: "Advanced",
-            pref_backend: "Execution Backend",
             pref_secure_boot: "Secure Boot",
             pref_tpm2: "TPM 2.0",
             mode_desktop: "Desktop Mode",
@@ -177,6 +182,13 @@ pub fn strings(locale: Locale) -> Strings {
             close_ask: "Ask",
             virtual_display: "Virtual Display",
             lang_restart_toast: "Restart SideKernel to apply language change",
+            retry: "Retry",
+            waiting_display_title: "Waiting for Display",
+            banner_daemon_offline: "sidekerneld is not running",
+            banner_non_native: "sidekerneld requires Native backend",
+            banner_kernel_missing: "/dev/sidekernel is not loaded",
+            banner_firmware_missing: "Firmware bundle missing",
+            banner_live_disabled: "Live hardware execution disabled in sidekerneld",
         },
         Locale::Ja => Strings {
             app_name: "SideKernel",
@@ -237,7 +249,6 @@ pub fn strings(locale: Locale) -> Strings {
             pref_autostart: "自動起動",
             pref_language: "言語",
             pref_advanced: "詳細設定",
-            pref_backend: "実行バックエンド",
             pref_secure_boot: "セキュアブート",
             pref_tpm2: "TPM 2.0",
             mode_desktop: "デスクトップモード",
@@ -247,6 +258,13 @@ pub fn strings(locale: Locale) -> Strings {
             close_ask: "毎回確認",
             virtual_display: "仮想ディスプレイ",
             lang_restart_toast: "言語変更は次回起動時に反映されます",
+            retry: "再接続",
+            waiting_display_title: "映像を待機中",
+            banner_daemon_offline: "sidekerneld が起動していません",
+            banner_non_native: "sidekerneld が Native バックエンドではありません",
+            banner_kernel_missing: "/dev/sidekernel が未ロードです",
+            banner_firmware_missing: "ファームウェアが見つかりません",
+            banner_live_disabled: "sidekerneld のハードウェア実行が無効です",
         },
     }
 }
@@ -293,7 +311,7 @@ mod tests {
     fn localized_tables_have_no_empty_labels_or_fullwidth_parens() {
         for loc in [Locale::En, Locale::Ja] {
             let s: Strings = strings(loc);
-            let fields: [&str; 23] = [
+            let fields: [&str; 29] = [
                 s.app_name,
                 s.setup_title,
                 s.launch,
@@ -317,6 +335,12 @@ mod tests {
                 s.mode_direct,
                 s.close_keep_running,
                 s.close_power_off,
+                s.retry,
+                s.waiting_display_title,
+                s.banner_daemon_offline,
+                s.banner_kernel_missing,
+                s.banner_firmware_missing,
+                s.banner_live_disabled,
             ];
             for field in fields {
                 assert!(!field.is_empty());

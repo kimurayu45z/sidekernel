@@ -153,6 +153,14 @@ impl NativeRuntimeRegistry {
         }
     }
 
+    /// Returns the currently active profile ID (if a worker thread is live).
+    pub fn active_profile_id(&mut self) -> Option<String> {
+        self.reap_finished();
+        self.active
+            .as_ref()
+            .map(|w: &ActiveWorker| w.profile_id.clone())
+    }
+
     /// Returns live or archived `WorkerTelemetry` for `profile_id`.
     pub fn telemetry_for(&mut self, profile_id: &str) -> Option<WorkerTelemetry> {
         self.reap_finished();

@@ -84,9 +84,19 @@ void sk_hw_topology_populate_pci(struct sk_topology *topo)
 
 	topo->group_count = 0;
 	for_each_pci_dev(pdev) {
-		struct iommu_group *grp = iommu_group_get(&pdev->dev);
+		struct iommu_group *grp;
 		struct sk_pci_bdf bdf;
 
+		/*
+		 * R33-P1-01: Skip PCI-to-PCI / CardBus bridge headers (`hdr_type != 0`).
+		 * On Intel consumer PEG slots without ACS, Linux places the Root Port
+		 * (`pcieport`, `driver_managed_dma = true`) in the same IOMMU group as
+		 * the discrete GPU. Only Type-0 endpoints are leased via `SK_ADD_PCI`.
+		 */
+		if (pci_is_bridge(pdev) || pdev->hdr_type != PCI_HEADER_TYPE_NORMAL)
+			continue;
+
+		grp = iommu_group_get(&pdev->dev);
 		if (!grp)
 			continue;
 
@@ -123,6 +133,12 @@ int sk_hw_pci_record_and_check(struct sk_hw_session *hw, const struct sk_pci *re
 	pdev = pci_get_domain_bus_and_slot(req->seg, req->bus, req->devfn);
 	if (!pdev)
 		return -ENODEV;
+
+	/* R33-P1-01: Never lease, unbind, or FLR PCI-to-PCI / CardBus bridges. */
+	if (pci_is_bridge(pdev) || pdev->hdr_type != PCI_HEADER_TYPE_NORMAL) {
+		pci_dev_put(pdev);
+		return -EINVAL;
+	}
 
 	/* R26-P1-02: Lock device to verify unbound state, then bind `sidekernel-pci`. */
 	device_lock(&pdev->dev);

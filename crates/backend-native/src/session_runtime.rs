@@ -43,6 +43,7 @@ use sidekernel_payload::{
 use crate::control_plane::{
     ControlPlaneTickOutcome, PartitionControlPlane, RESET_PAGE_SIZE, ResetHostState,
 };
+use crate::host_driver::HostDriverUnbindGuard;
 use crate::kstg_bundle::{KstgBundleExtras, build_partition_kstg_image};
 use crate::{
     RegisteredHostPool, StagedPartitionArtifacts, UapiLeasePlan, build_uapi_lease_plan,
@@ -487,13 +488,18 @@ pub struct NativePartitionSession<
     phantom_ioapic_ram: Option<Vec<u8>>,
     private_memory: Option<PrivateMemoryLayout>,
     staged: StagedPartitionArtifacts,
+    // FIELD ORDER INVARIANT: `kernel_session` MUST precede `host_driver_guard` so on Drop
+    // `/dev/sidekernel` closes & releases hardware BEFORE host drivers attempt to rebind!
     kernel_session: T,
+    host_driver_guard: Option<HostDriverUnbindGuard>,
     shared_mem: M,
     control_plane: PartitionControlPlane,
     clock_pages: SharedClockPages,
     last_flushed_acpi_seq: u32,
     last_flushed_uefi_seq: u32,
     reset_page: Vec<u8>,
+    display_width: u32,
+    display_height: u32,
     committed_nvram_var_count: Option<usize>,
 }
 
@@ -565,13 +571,20 @@ impl NativePartitionSession<LinuxDeviceKernelSession, MappedDevMemSharedMemory> 
     /// for hot `SKCK` + `SKRS` control pages) to launch a live bare-metal partition managed
     /// directly by `kernel/sidekernel.ko` and `PartitionControlPlane`.
     pub fn launch_live(cfg: LiveSessionLaunchConfig<'_>) -> Result<Self, CoreError> {
+        let host_driver_guard: HostDriverUnbindGuard =
+            HostDriverUnbindGuard::acquire_for_plan(cfg.plan)?;
         let kernel_session: LinuxDeviceKernelSession = LinuxDeviceKernelSession::open_default()
             .map_err(|e| {
                 CoreError::InvalidConfig(format!("failed to open /dev/sidekernel: {e}"))
             })?;
         let shared_mem: MappedDevMemSharedMemory =
             MappedDevMemSharedMemory::open_for_private_memory(cfg.plan.private_memory)?;
-        Self::launch_with_transport(cfg, kernel_session, shared_mem)
+        Self::launch_with_transport_and_guard(
+            cfg,
+            Some(host_driver_guard),
+            kernel_session,
+            shared_mem,
+        )
     }
 }
 
@@ -580,6 +593,18 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
     /// kernel/shared-memory transports.
     pub fn launch_with_transport(
         cfg: LiveSessionLaunchConfig<'_>,
+        kernel_session: T,
+        shared_mem: M,
+    ) -> Result<Self, CoreError> {
+        Self::launch_with_transport_and_guard(cfg, None, kernel_session, shared_mem)
+    }
+
+    // PARAMETER DROP ORDER INVARIANT: `host_driver_guard` MUST precede `kernel_session` because
+    // function parameters drop in reverse order on early `Err` return — closing `/dev/sidekernel`
+    // strictly BEFORE `host_driver_guard` attempts to rebind detached host PCI/TPM drivers!
+    fn launch_with_transport_and_guard(
+        cfg: LiveSessionLaunchConfig<'_>,
+        host_driver_guard: Option<HostDriverUnbindGuard>,
         mut kernel_session: T,
         mut shared_mem: M,
     ) -> Result<Self, CoreError> {
@@ -756,6 +781,11 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             })
             .map_err(|e| CoreError::InvalidConfig(format!("SK_START failed: {e:?}")))?;
 
+        let (display_width, display_height): (u32, u32) = match cfg.hob_layout.graphics {
+            Some(gfx) => (gfx.width, gfx.height),
+            None => (cfg.display_width, cfg.display_height),
+        };
+
         Ok(Self {
             profile_id: cfg.profile_id.to_string(),
             uapi_generation,
@@ -768,12 +798,15 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             private_memory: cfg.plan.private_memory,
             staged,
             kernel_session,
+            host_driver_guard,
             shared_mem,
             control_plane,
             clock_pages,
             last_flushed_acpi_seq,
             last_flushed_uefi_seq,
             reset_page,
+            display_width,
+            display_height,
             committed_nvram_var_count: None,
         })
     }
@@ -873,16 +906,41 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
     }
 
     fn finish_teardown_and_persist_nvram(&mut self) -> Result<(), CoreError> {
-        self.kernel_session
-            .stop(SkId {
-                generation: self.uapi_generation,
-            })
-            .map_err(|e| CoreError::InvalidConfig(format!("SK_STOP failed: {e:?}")))?;
-        self.kernel_session
-            .release(SkId {
-                generation: self.uapi_generation,
-            })
-            .map_err(|e| CoreError::InvalidConfig(format!("SK_RELEASE failed: {e:?}")))?;
+        let stop_res = self.kernel_session.stop(SkId {
+            generation: self.uapi_generation,
+        });
+        if let Err(e) = stop_res {
+            // R33-P1-02: Disarm host driver rebind guard on stop failure / quarantine so host
+            // drivers (especially `tpm_crb`) are never rebound while a guest CPU could still run!
+            if let Some(ref mut guard) = self.host_driver_guard {
+                guard.disarm();
+            }
+            return Err(CoreError::InvalidConfig(format!("SK_STOP failed: {e:?}")));
+        }
+        let release_res = self.kernel_session.release(SkId {
+            generation: self.uapi_generation,
+        });
+        if let Err(e) = release_res {
+            if let Some(ref mut guard) = self.host_driver_guard {
+                guard.disarm();
+            }
+            return Err(CoreError::InvalidConfig(format!(
+                "SK_RELEASE failed: {e:?}"
+            )));
+        }
+        if self.kernel_session.session_state() == SessionState::Quarantined {
+            if let Some(ref mut guard) = self.host_driver_guard {
+                guard.disarm();
+            }
+            return Err(CoreError::InvalidConfig(String::from(
+                "kernel session entered Quarantined state during teardown; host drivers disarmed",
+            )));
+        }
+        // Hardware is now cleanly back under Host Linux IOMMU ownership: rebind detached host
+        // PCI / TPM2 drivers immediately so Host Linux regains normal access.
+        if let Some(mut guard) = self.host_driver_guard.take() {
+            guard.rebind_all();
+        }
         self.control_plane
             .complete_host_reclamation(&mut self.reset_page)
             .map_err(|e| {
@@ -974,14 +1032,14 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         self.committed_nvram_var_count
     }
 
-    /// Returns an `InstanceStatus` snapshot suitable for `sidekerneld` D-Bus reporting.
+    /// Returns an `InstanceStatus` snapshot suitable for `sidekerneld` D-Bus reporting (`R32-P2-02`).
     pub fn status(&self) -> InstanceStatus {
         InstanceStatus {
             profile_id: self.profile_id.clone(),
             backend: BackendKind::Native,
             state: self.control_plane.state(),
-            display_width: 0,
-            display_height: 0,
+            display_width: self.display_width,
+            display_height: self.display_height,
             last_error: None,
         }
     }
@@ -1401,7 +1459,10 @@ mod tests {
         )
         .expect("launch simulated session");
 
-        assert_eq!(session.status().state, InstanceState::Running);
+        let st: InstanceStatus = session.status();
+        assert_eq!(st.state, InstanceState::Running);
+        assert_eq!(st.display_width, 1280);
+        assert_eq!(st.display_height, 720);
         assert_eq!(session.kernel_session_state(), SessionState::Running);
         assert!(session.smbios3_ram().is_some());
         assert_eq!(

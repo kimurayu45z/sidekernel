@@ -315,19 +315,6 @@ pub fn present_preferences(
     let adv_group: adw::PreferencesGroup = adw::PreferencesGroup::new();
     let adv_expander: adw::ExpanderRow = adw::ExpanderRow::builder().title(s.pref_advanced).build();
 
-    let backend_list: gtk4::StringList =
-        gtk4::StringList::new(&[BackendKind::Mock.label(), BackendKind::Native.label()]);
-    let cur_backend_idx: u32 = match state.config.borrow().backend {
-        BackendKind::Mock => 0,
-        BackendKind::Native => 1,
-    };
-    let backend_row: adw::ComboRow = adw::ComboRow::builder()
-        .title(s.pref_backend)
-        .model(&backend_list)
-        .selected(cur_backend_idx)
-        .build();
-    adv_expander.add_row(&backend_row);
-
     if let Some(ref secure_boot_row) = secure_boot_row_opt {
         adv_expander.add_row(secure_boot_row);
     }
@@ -335,8 +322,10 @@ pub fn present_preferences(
         adv_expander.add_row(tpm2_row);
     }
 
-    adv_group.add(&adv_expander);
-    beh_page.add(&adv_group);
+    if secure_boot_row_opt.is_some() || tpm2_row_opt.is_some() {
+        adv_group.add(&adv_expander);
+        beh_page.add(&adv_group);
+    }
     dialog.add(&beh_page);
 
     // Save changes cleanly when the dialog closes.
@@ -358,10 +347,7 @@ pub fn present_preferences(
                     _ => CloseBehavior::KeepRunning,
                 };
                 cfg.language = new_language;
-                cfg.backend = match backend_row.selected() {
-                    1 => BackendKind::Native,
-                    _ => BackendKind::Mock,
-                };
+                cfg.backend = BackendKind::Native;
 
                 if let Some(ref pc) = profile_controls
                     && let Some(profile) = cfg.find_profile_mut(&pc.profile_id)

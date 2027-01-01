@@ -8,6 +8,7 @@
 //!    deterministic lease simulator, and live `/dev/sidekernel` + sealed `memfd` transport.
 
 pub mod control_plane;
+pub mod host_driver;
 pub mod host_plan;
 pub mod kstg_bundle;
 pub mod live_worker;
@@ -1197,6 +1198,14 @@ impl NativeBackend {
             .lock()
             .ok()
             .and_then(|mut reg| reg.telemetry_for(profile_id))
+    }
+
+    /// Returns the currently active (starting/running/stopping) profile ID, if any.
+    pub fn active_profile_id(&self) -> Option<String> {
+        self.runtime
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.active_profile_id())
     }
 
     /// Resolves the per-profile persistent 256 KiB NVRAM store path when `state_dir` is configured.

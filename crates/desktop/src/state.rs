@@ -1,38 +1,41 @@
-//! Shared desktop application state connecting UI widgets, config persistence, and MockBackend.
+//! Shared desktop application state connecting UI widgets, config persistence, and `sidekerneld`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use sidekernel_backend_mock::MockBackend;
 use sidekernel_core::{
-    AppConfig, ConfigStore, GpuDevice, HardwareInventory, InstanceState, OsProfile,
+    AppConfig, BackendKind, ConfigStore, GpuDevice, HardwareInventory, InstanceState, OsProfile,
 };
 use sidekernel_resource::discover_host_hardware;
 
+use crate::dbus_client::{DaemonBusKind, DaemonClient, DaemonReadiness};
 use crate::i18n::{Locale, Strings, strings};
 
-/// Reference-counted desktop application state (main-thread UI handle + thread-safe runtime/backend).
+/// Reference-counted desktop application state (main-thread UI handle + thread-safe D-Bus client).
 #[derive(Clone)]
 pub struct AppState {
     pub store: ConfigStore,
     pub config: Rc<RefCell<AppConfig>>,
     pub inventory: Arc<HardwareInventory>,
-    pub backend: MockBackend,
+    pub daemon: DaemonClient,
+    pub readiness: Rc<RefCell<DaemonReadiness>>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub active_profile_id: Rc<RefCell<Option<String>>>,
     pub active_state: Rc<RefCell<InstanceState>>,
     /// Monotonic generation token invalidating stale boot-progress pollers on cancel/switch/remove.
     pub launch_generation: Rc<Cell<u64>>,
-    /// Abort handle for any in-flight `backend.start()` Tokio task.
+    /// Abort handle for any in-flight `daemon.start_profile()` Tokio task.
     pub launch_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
 }
 
 impl AppState {
-    /// Initializes host discovery, configuration store, Tokio runtime, and `MockBackend` shell preview.
-    pub fn initialize() -> Self {
+    /// Initializes host discovery, configuration store, Tokio runtime, and `sidekerneld` D-Bus client.
+    pub fn initialize(bus_kind: DaemonBusKind) -> Self {
         let store: ConfigStore = ConfigStore::xdg_default();
-        let loaded_config: AppConfig = store.load().unwrap_or_default();
+        let mut loaded_config: AppConfig = store.load().unwrap_or_default();
+        // Production desktop app strictly targets the Native bare-metal backend.
+        loaded_config.backend = BackendKind::Native;
         let initial_profile_id: Option<String> = loaded_config
             .default_profile()
             .map(|p: &OsProfile| p.id.clone());
@@ -44,11 +47,15 @@ impl AppState {
             .build()
             .expect("failed to build Tokio runtime");
 
+        let daemon: DaemonClient = DaemonClient::new(bus_kind);
+        tracing::info!(bus = ?daemon.bus_kind(), "Initialized SideKernel desktop D-Bus client");
+
         Self {
             store,
             config: Rc::new(RefCell::new(loaded_config)),
             inventory: Arc::new(inventory),
-            backend: MockBackend::default(),
+            daemon,
+            readiness: Rc::new(RefCell::new(DaemonReadiness::disconnected(None))),
             runtime: Arc::new(runtime),
             active_profile_id: Rc::new(RefCell::new(initial_profile_id)),
             active_state: Rc::new(RefCell::new(InstanceState::Stopped)),
@@ -57,7 +64,7 @@ impl AppState {
         }
     }
 
-    /// Advances the launch generation token and aborts any in-flight `backend.start()` task.
+    /// Advances the launch generation token and aborts any in-flight D-Bus start task.
     pub fn cancel_inflight_launch(&self) -> u64 {
         let next_gen: u64 = self.launch_generation.get().wrapping_add(1);
         self.launch_generation.set(next_gen);
@@ -78,16 +85,18 @@ impl AppState {
         strings(self.locale())
     }
 
-    /// Returns a cloned copy of the currently active profile, if any.
+    /// Returns a cloned copy of the currently active profile, if configured locally.
+    ///
+    /// When `active_profile_id` is explicitly set (e.g. re-attached to a CLI-started profile not
+    /// present in `AppConfig`), strictly looks up that exact ID without silently falling back to
+    /// an unrelated default profile (`R33-P2-01`).
     pub fn active_profile(&self) -> Option<OsProfile> {
         let active_id: Option<String> = self.active_profile_id.borrow().clone();
         let cfg = self.config.borrow();
-        if let Some(id) = active_id
-            && let Some(profile) = cfg.find_profile(&id)
-        {
-            return Some(profile.clone());
+        match active_id {
+            Some(id) => cfg.find_profile(&id).cloned(),
+            None => cfg.default_profile().cloned(),
         }
-        cfg.default_profile().cloned()
     }
 
     /// Saves the current in-memory `AppConfig` to disk.

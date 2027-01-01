@@ -11,13 +11,14 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use sidekernel_core::{
-    BootProgress, CloseBehavior, DetectedOs, DisplayMode, ExecutionBackend, InputEvent,
-    InstanceState, OsProfile, ShutdownMode,
+    BootProgress, BootStage, CloseBehavior, DetectedOs, DisplayMode, InstanceState, InstanceStatus,
+    OsProfile, ShutdownMode,
 };
 use tokio::sync::mpsc;
 
 use crate::APP_ID;
 use crate::boot_view::BootView;
+use crate::dbus_client::{DaemonReadiness, ReadinessIssue};
 use crate::display_view::DisplayView;
 use crate::i18n::{Strings, state_label};
 use crate::library_view::{LibraryCallbacks, LibraryView};
@@ -27,6 +28,18 @@ use crate::setup_view::build_setup_view;
 use crate::state::{AppState, idle_view_name};
 
 type LaunchResult = Result<(), String>;
+type StatusPollItem = (String, Result<InstanceStatus, String>);
+type RebootResult = Result<(), String>;
+
+fn banner_message_for_issue(s: Strings, issue: ReadinessIssue) -> &'static str {
+    match issue {
+        ReadinessIssue::DaemonUnreachable => s.banner_daemon_offline,
+        ReadinessIssue::NonNativeBackend => s.banner_non_native,
+        ReadinessIssue::KernelModuleMissing => s.banner_kernel_missing,
+        ReadinessIssue::FirmwareMissing => s.banner_firmware_missing,
+        ReadinessIssue::LiveHardwareDisabled => s.banner_live_disabled,
+    }
+}
 
 /// Builds the main SideKernel GNOME application window.
 pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::ApplicationWindow {
@@ -160,12 +173,70 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         .child(&header_bar)
         .build();
 
+    let readiness_banner: adw::Banner = adw::Banner::builder()
+        .button_label(s.retry)
+        .revealed(false)
+        .build();
+
     let toolbar_view: adw::ToolbarView = adw::ToolbarView::new();
     toolbar_view.add_top_bar(&header_revealer);
+    toolbar_view.add_top_bar(&readiness_banner);
     toolbar_view.set_content(Some(&main_stack));
 
     toast_overlay.set_child(Some(&toolbar_view));
     window.set_content(Some(&toast_overlay));
+
+    // Apply latest `sidekerneld` readiness snapshot to the non-intrusive libadwaita banner.
+    let apply_readiness: Rc<dyn Fn(DaemonReadiness)> = {
+        let state_ref: AppState = state.clone();
+        let banner_ref: adw::Banner = readiness_banner.clone();
+        Rc::new(move |rd: DaemonReadiness| {
+            let issue_opt: Option<ReadinessIssue> = rd.blocking_issue();
+            *state_ref.readiness.borrow_mut() = rd;
+            match issue_opt {
+                Some(issue) => {
+                    let s_cur: Strings = state_ref.strings();
+                    banner_ref.set_title(banner_message_for_issue(s_cur, issue));
+                    banner_ref.set_revealed(true);
+                }
+                None => {
+                    banner_ref.set_revealed(false);
+                }
+            }
+        })
+    };
+
+    // Trigger an asynchronous readiness probe against `sidekerneld`.
+    let refresh_readiness: Rc<dyn Fn()> = {
+        let state_ref: AppState = state.clone();
+        let apply_cb: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_readiness);
+        Rc::new(move || {
+            let (tx, mut rx): (
+                mpsc::Sender<DaemonReadiness>,
+                mpsc::Receiver<DaemonReadiness>,
+            ) = mpsc::channel(1);
+            let daemon = state_ref.daemon.clone();
+            state_ref.runtime.spawn(async move {
+                let rd: DaemonReadiness = daemon.probe_readiness().await;
+                let _ = tx.send(rd).await;
+            });
+            let apply_done: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_cb);
+            glib::timeout_add_local(Duration::from_millis(40), move || -> glib::ControlFlow {
+                if let Ok(rd) = rx.try_recv() {
+                    apply_done(rd);
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        })
+    };
+
+    {
+        let probe_cb: Rc<dyn Fn()> = Rc::clone(&refresh_readiness);
+        readiness_banner.connect_button_clicked(move |_banner: &adw::Banner| {
+            probe_cb();
+        });
+    }
 
     // Deferred view handles for mutual callbacks.
     let library_view_holder: Rc<RefCell<Option<LibraryView>>> = Rc::new(RefCell::new(None));
@@ -251,6 +322,14 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 apply_os_icon(&icon_ref, &prof.detected_os);
                 icon_ref.set_visible(true);
                 title_ref.set_label(&prof.name);
+                true
+            } else if new_state != InstanceState::Stopped
+                && let Some(active_id) = state_ref.active_profile_id.borrow().clone()
+            {
+                // R33-P2-01: Re-attached to a CLI-started profile not in local AppConfig.
+                apply_os_icon(&icon_ref, &DetectedOs::Unknown);
+                icon_ref.set_visible(true);
+                title_ref.set_label(&active_id);
                 true
             } else {
                 icon_ref.set_visible(false);
@@ -387,9 +466,9 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             // Invalidate in-flight boot poller & abort Tokio start task so UI never teleports!
             let _next_gen: u64 = state_ref.cancel_inflight_launch();
             if let Some(pid) = state_ref.active_profile_id.borrow().clone() {
-                let backend = state_ref.backend.clone();
+                let daemon = state_ref.daemon.clone();
                 state_ref.runtime.spawn(async move {
-                    let _ = backend.stop(&pid, ShutdownMode::Force).await;
+                    let _ = daemon.stop_profile(&pid, true).await;
                 });
             }
             let target: &str = idle_view_name(state_ref.config.borrow().profiles.len());
@@ -399,7 +478,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
     };
     let boot_view: BootView = BootView::new(s, on_boot_cancel);
 
-    // Core launch function (shared by direct launch on open, Setup completion, Library cards, and Switcher).
+    // Core launch function (wired directly to `sidekerneld` over D-Bus; ZERO mock fallback).
     let launch_profile: Rc<dyn Fn(OsProfile)> = {
         let state_ref: AppState = state.clone();
         let stack_ref: gtk4::Stack = main_stack.clone();
@@ -407,6 +486,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         let disp_ref: DisplayView = display_view.clone();
         let header_cb: Rc<dyn Fn(InstanceState)> = Rc::clone(&update_header_state);
         let toast_ref: adw::ToastOverlay = toast_overlay.clone();
+        let probe_cb: Rc<dyn Fn()> = Rc::clone(&refresh_readiness);
 
         Rc::new(move |profile: OsProfile| {
             let cur_state: InstanceState = *state_ref.active_state.borrow();
@@ -429,7 +509,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             }
 
             // Cancel any in-flight boot poller and stop any previously active partition cleanly
-            // so switching OSes never leaves an orphaned running instance in the backend!
+            // so switching OSes never leaves an orphaned running instance in `sidekerneld`!
             let my_gen: u64 = state_ref.cancel_inflight_launch();
             let stop_prev: Option<String> = if matches!(
                 cur_state,
@@ -447,24 +527,44 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 DisplayMode::Desktop
             };
             boot_ref.reset(&profile);
+            disp_ref.reset_stream();
             disp_ref.set_mode(effective_mode);
             stack_ref.set_visible_child_name("boot");
             header_cb(InstanceState::Starting);
 
             let (tx, mut rx): (mpsc::Sender<BootProgress>, mpsc::Receiver<BootProgress>) =
-                mpsc::channel(16);
+                mpsc::channel(8);
             let (done_tx, mut done_rx): (mpsc::Sender<LaunchResult>, mpsc::Receiver<LaunchResult>) =
                 mpsc::channel(1);
 
-            let backend = state_ref.backend.clone();
+            let daemon = state_ref.daemon.clone();
             let profile_bg: OsProfile = profile.clone();
             let join_handle: tokio::task::JoinHandle<()> = state_ref.runtime.spawn(async move {
+                let _ = tx
+                    .send(BootProgress {
+                        stage: BootStage::AllocatingResources,
+                        fraction: 0.2,
+                    })
+                    .await;
                 if let Some(prev_id) = stop_prev {
-                    let _ = backend.stop(&prev_id, ShutdownMode::Force).await;
+                    let _ = daemon.stop_profile(&prev_id, true).await;
                 }
-                let res = backend.start(&profile_bg, Some(tx)).await;
-                let mapped: Result<(), String> = res.map(|_| ()).map_err(|e| e.to_string());
-                let _ = done_tx.send(mapped).await;
+                let _ = tx
+                    .send(BootProgress {
+                        stage: BootStage::StartingKernel,
+                        fraction: 0.55,
+                    })
+                    .await;
+                let res: LaunchResult = daemon.start_profile(&profile_bg).await.map(|_| ());
+                if res.is_ok() {
+                    let _ = tx
+                        .send(BootProgress {
+                            stage: BootStage::Ready,
+                            fraction: 1.0,
+                        })
+                        .await;
+                }
+                let _ = done_tx.send(res).await;
             });
             *state_ref.launch_abort.borrow_mut() = Some(join_handle.abort_handle());
 
@@ -474,6 +574,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let stack_poll: gtk4::Stack = stack_ref.clone();
             let header_poll: Rc<dyn Fn(InstanceState)> = Rc::clone(&header_cb);
             let toast_poll: adw::ToastOverlay = toast_ref.clone();
+            let probe_poll: Rc<dyn Fn()> = Rc::clone(&probe_cb);
 
             glib::timeout_add_local(Duration::from_millis(33), move || -> glib::ControlFlow {
                 // Stale launch superseded by cancel / OS switch / profile removal: exit immediately!
@@ -493,6 +594,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                             stack_poll.set_visible_child_name("display");
                             header_poll(InstanceState::Running);
                             disp_poll.grab_focus_viewport();
+                            probe_poll();
                         }
                         Err(err_msg) => {
                             let target: &str =
@@ -501,6 +603,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                             header_poll(InstanceState::Failed);
                             let toast: adw::Toast = adw::Toast::new(&err_msg);
                             toast_poll.add_toast(toast);
+                            probe_poll();
                         }
                     }
                     return glib::ControlFlow::Break;
@@ -621,20 +724,13 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 state_ref.clone(),
                 target_id,
                 Rc::new(move |edited_pid: Option<String>, lang_changed: bool| {
-                    // Only apply live display updates if the edited profile is the currently active one!
+                    // Only apply live display mode updates if the edited profile is currently active!
                     let active_id: Option<String> = state_cb.active_profile_id.borrow().clone();
                     if let Some(ref pid) = edited_pid
                         && active_id.as_deref() == Some(pid.as_str())
                         && let Some(profile) = state_cb.config.borrow().find_profile(pid).cloned()
                     {
                         disp_cb.set_mode(profile.display.mode);
-                        state_cb.backend.push_input_sync(
-                            &profile.id,
-                            InputEvent::ResizeDisplay {
-                                width: profile.display.width,
-                                height: profile.display.height,
-                            },
-                        );
                     }
                     sw_cb();
                     let cur_st: InstanceState = *state_cb.active_state.borrow();
@@ -710,10 +806,10 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                         st_rm.active_profile_id.borrow().as_deref() == Some(pid.as_str());
                     if was_active {
                         let _next_gen: u64 = st_rm.cancel_inflight_launch();
-                        let backend = st_rm.backend.clone();
+                        let daemon = st_rm.daemon.clone();
                         let pid_stop: String = pid.clone();
                         st_rm.runtime.spawn(async move {
-                            let _ = backend.stop(&pid_stop, ShutdownMode::Force).await;
+                            let _ = daemon.stop_profile(&pid_stop, true).await;
                         });
                     }
                     let (remaining, next_default_id): (usize, Option<String>) = {
@@ -775,16 +871,68 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
     main_stack.add_named(&boot_view.root, Some("boot"));
     main_stack.add_named(&display_view.root, Some("display"));
 
-    // Live 30 FPS display refresh loop for Desktop Mode frames (`MockBackend` shell preview).
+    // Authoritative `sidekerneld` status poller (500 ms while running): detects guest-initiated
+    // shutdown (`SKRS` -> `SK_STOP` -> `SK_RELEASE`), runtime errors, or daemon disconnect (`R33-P2-01`).
     {
-        let state_frame: AppState = state.clone();
-        let disp_frame: DisplayView = display_view.clone();
-        glib::timeout_add_local(Duration::from_millis(33), move || -> glib::ControlFlow {
-            if *state_frame.active_state.borrow() == InstanceState::Running
-                && let Some(pid) = state_frame.active_profile_id.borrow().clone()
-                && let Some(frame) = state_frame.backend.render_frame(&pid)
+        let state_poll: AppState = state.clone();
+        let stack_poll: gtk4::Stack = main_stack.clone();
+        let header_poll: Rc<dyn Fn(InstanceState)> = Rc::clone(&update_header_state);
+        let toast_poll: adw::ToastOverlay = toast_overlay.clone();
+        let probe_poll: Rc<dyn Fn()> = Rc::clone(&refresh_readiness);
+        let poll_in_flight: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let (st_tx, mut st_rx): (mpsc::Sender<StatusPollItem>, mpsc::Receiver<StatusPollItem>) =
+            mpsc::channel(2);
+
+        glib::timeout_add_local(Duration::from_millis(500), move || -> glib::ControlFlow {
+            while let Ok((polled_pid, res)) = st_rx.try_recv() {
+                poll_in_flight.set(false);
+                let cur_pid: Option<String> = state_poll.active_profile_id.borrow().clone();
+                if cur_pid.as_deref() != Some(polled_pid.as_str()) {
+                    continue;
+                }
+                let prev_state: InstanceState = *state_poll.active_state.borrow();
+                if prev_state != InstanceState::Running {
+                    continue;
+                }
+                match res {
+                    Ok(inst_status) => {
+                        if matches!(
+                            inst_status.state,
+                            InstanceState::Stopped | InstanceState::Failed
+                        ) {
+                            let target: &str =
+                                idle_view_name(state_poll.config.borrow().profiles.len());
+                            stack_poll.set_visible_child_name(target);
+                            header_poll(inst_status.state);
+                            if let Some(err_msg) = inst_status.last_error {
+                                toast_poll.add_toast(adw::Toast::new(&err_msg));
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        // R33-P2-01: Daemon exited or disconnected while running — update UI & banner!
+                        let target: &str =
+                            idle_view_name(state_poll.config.borrow().profiles.len());
+                        stack_poll.set_visible_child_name(target);
+                        header_poll(InstanceState::Failed);
+                        toast_poll.add_toast(adw::Toast::new(&err_msg));
+                        probe_poll();
+                    }
+                }
+            }
+
+            let cur_state: InstanceState = *state_poll.active_state.borrow();
+            if cur_state == InstanceState::Running
+                && !poll_in_flight.get()
+                && let Some(pid) = state_poll.active_profile_id.borrow().clone()
             {
-                disp_frame.present_software_frame(frame);
+                poll_in_flight.set(true);
+                let daemon = state_poll.daemon.clone();
+                let tx_clone: mpsc::Sender<StatusPollItem> = st_tx.clone();
+                state_poll.runtime.spawn(async move {
+                    let res: Result<InstanceStatus, String> = daemon.instance_status(&pid).await;
+                    let _ = tx_clone.send((pid, res)).await;
+                });
             }
             glib::ControlFlow::Continue
         });
@@ -871,10 +1019,10 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 hdr(InstanceState::Stopping);
                 let (tx, mut rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
                 let pid_opt: Option<String> = st.active_profile_id.borrow().clone();
-                let backend = st.backend.clone();
+                let daemon = st.daemon.clone();
                 st.runtime.spawn(async move {
                     if let Some(pid) = pid_opt {
-                        let _ = backend.stop(&pid, ShutdownMode::Graceful).await;
+                        let _ = daemon.stop_profile(&pid, false).await;
                     }
                     let _ = tx.send(()).await;
                 });
@@ -965,12 +1113,73 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
 
     rebuild_switcher();
 
-    // Zero-friction normal launch: if a default profile exists, boot immediately; otherwise first-run Setup.
-    if let Some(default_profile) = state.config.borrow().default_profile().cloned() {
-        launch_profile(default_profile);
-    } else {
-        main_stack.set_visible_child_name("setup");
-        update_header_state(InstanceState::Stopped);
+    // Initial landing view (instant, non-blocking) while probing live `sidekerneld` over D-Bus:
+    // - If `sidekerneld` already runs an OS -> re-attach directly to its display surface!
+    // - Else if `sidekerneld` is ready & a default profile exists -> zero-friction auto-launch!
+    // - Else -> stay cleanly on Library/Setup with the non-intrusive `adw::Banner` (zero Mock!).
+    let initial_view: &str = idle_view_name(state.config.borrow().profiles.len());
+    main_stack.set_visible_child_name(initial_view);
+    update_header_state(InstanceState::Stopped);
+
+    {
+        let (init_tx, mut init_rx): (
+            mpsc::Sender<DaemonReadiness>,
+            mpsc::Receiver<DaemonReadiness>,
+        ) = mpsc::channel(1);
+        let daemon = state.daemon.clone();
+        state.runtime.spawn(async move {
+            let rd: DaemonReadiness = daemon.probe_readiness().await;
+            let _ = init_tx.send(rd).await;
+        });
+
+        let state_init: AppState = state.clone();
+        let stack_init: gtk4::Stack = main_stack.clone();
+        let disp_init: DisplayView = display_view.clone();
+        let apply_init: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_readiness);
+        let header_init: Rc<dyn Fn(InstanceState)> = Rc::clone(&update_header_state);
+        let launch_init: Rc<dyn Fn(OsProfile)> = Rc::clone(&launch_profile);
+        glib::timeout_add_local(Duration::from_millis(33), move || -> glib::ControlFlow {
+            if let Ok(rd) = init_rx.try_recv() {
+                let is_ready: bool = rd.is_launch_ready();
+                let running_id: Option<String> = rd.active_profile_id.clone();
+                apply_init(rd);
+
+                // R33-P2-01: Never interrupt a launch or Setup flow the user already started
+                // while the initial D-Bus readiness probe was in flight!
+                if state_init.launch_generation.get() != 0
+                    || *state_init.active_state.borrow() != InstanceState::Stopped
+                {
+                    return glib::ControlFlow::Break;
+                }
+
+                if let Some(active_id) = running_id {
+                    *state_init.active_profile_id.borrow_mut() = Some(active_id.clone());
+                    let mode: DisplayMode = state_init
+                        .config
+                        .borrow()
+                        .find_profile(&active_id)
+                        .map(|p: &OsProfile| {
+                            if p.resources.gpu_pci_address.is_some() {
+                                p.display.mode
+                            } else {
+                                DisplayMode::Desktop
+                            }
+                        })
+                        .unwrap_or(DisplayMode::Direct);
+                    disp_init.set_mode(mode);
+                    stack_init.set_visible_child_name("display");
+                    header_init(InstanceState::Running);
+                } else if is_ready
+                    && stack_init.visible_child_name().as_deref() != Some("setup")
+                    && let Some(default_profile) =
+                        state_init.config.borrow().default_profile().cloned()
+                {
+                    launch_init(default_profile);
+                }
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     window
@@ -1110,11 +1319,12 @@ fn register_window_actions(
                 if let Some(pid) = state_ref.active_profile_id.borrow().clone() {
                     let my_gen: u64 = state_ref.cancel_inflight_launch();
                     header_cb(InstanceState::Starting);
-                    let (tx, mut rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
-                    let backend = state_ref.backend.clone();
+                    let (tx, mut rx): (mpsc::Sender<RebootResult>, mpsc::Receiver<RebootResult>) =
+                        mpsc::channel(1);
+                    let daemon = state_ref.daemon.clone();
                     state_ref.runtime.spawn(async move {
-                        let _ = backend.reboot(&pid).await;
-                        let _ = tx.send(()).await;
+                        let res: Result<(), String> = daemon.reboot_profile(&pid).await;
+                        let _ = tx.send(res).await;
                     });
                     let st_poll: AppState = state_ref.clone();
                     let cb_done: Rc<dyn Fn(InstanceState)> = Rc::clone(&header_cb);
@@ -1124,8 +1334,11 @@ fn register_window_actions(
                             if st_poll.launch_generation.get() != my_gen {
                                 return glib::ControlFlow::Break;
                             }
-                            if rx.try_recv().is_ok() {
-                                cb_done(InstanceState::Running);
+                            if let Ok(res) = rx.try_recv() {
+                                match res {
+                                    Ok(()) => cb_done(InstanceState::Running),
+                                    Err(_) => cb_done(InstanceState::Failed),
+                                }
                                 return glib::ControlFlow::Break;
                             }
                             glib::ControlFlow::Continue
@@ -1268,9 +1481,10 @@ fn stop_active_instance(
     let my_gen: u64 = state.cancel_inflight_launch();
     update_header_state(InstanceState::Stopping);
     let (tx, mut rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel(1);
-    let backend = state.backend.clone();
+    let daemon = state.daemon.clone();
+    let force: bool = mode == ShutdownMode::Force;
     state.runtime.spawn(async move {
-        let _ = backend.stop(&pid, mode).await;
+        let _ = daemon.stop_profile(&pid, force).await;
         let _ = tx.send(()).await;
     });
 

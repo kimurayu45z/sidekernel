@@ -5,13 +5,13 @@
 //! `/sys/bus/pci/devices/<bdf>/`) plus an `OsProfile` into a validated `NativeLaunchSpec`
 //! ready for `NativePartitionSession::launch_live()`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sidekernel_clock::CivilTime;
-use sidekernel_core::{CoreError, OsProfile};
+use sidekernel_core::{BootSource, CoreError, OsProfile};
 use sidekernel_native_uapi::{
     KstgBlob, SK_RAM_KIND_ACPI_RECLAIM, SK_RAM_KIND_CLOCK_NVS, SK_RAM_KIND_CLOCK_RUNTIME,
     SK_RAM_KIND_DISPLAY_RING, SK_RAM_KIND_LOW_CONVENTIONAL, SK_RAM_KIND_USABLE,
@@ -402,6 +402,201 @@ pub fn resolve_initial_civil_time(override_unix_secs: Option<i64>) -> CivilTime 
     })
 }
 
+/// Descriptor of one PCI function belonging to a Linux IOMMU group (`R32-P2-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciGroupMemberInfo {
+    /// Canonical PCI BDF (`"ssss:bb:dd.f"`).
+    pub bdf: String,
+    /// `true` for PCI-to-PCI / CardBus bridge headers (`header_type != 0x00`), which are never
+    /// leased directly as partition endpoints.
+    pub is_bridge: bool,
+}
+
+/// Expands requested PCIe BDFs to include all sibling endpoint functions sharing the same
+/// `(segment, bus, device)` multi-function slot inside their IOMMU group (e.g. discrete GPU `.0`
+/// plus HDMI Audio `.1`), skipping bridge functions and rejecting unisolated foreign-slot endpoints
+/// (`R32-P2-01`).
+pub fn expand_iommu_group_endpoints(
+    requested_bdfs: &[String],
+    groups: &BTreeMap<u32, Vec<PciGroupMemberInfo>>,
+    bdf_to_group: &BTreeMap<String, u32>,
+) -> Result<Vec<String>, CoreError> {
+    let mut requested_canonical: Vec<String> = Vec::<String>::with_capacity(requested_bdfs.len());
+    let mut requested_set: BTreeSet<String> = BTreeSet::<String>::new();
+    let mut requested_slots: BTreeSet<(u16, u8, u8)> = BTreeSet::<(u16, u8, u8)>::new();
+
+    for raw in requested_bdfs {
+        let (seg, bus, devfn): (u16, u8, u8) = parse_pci_bdf(raw)?;
+        let canon: String = format!("{seg:04x}:{bus:02x}:{:02x}.{}", devfn >> 3, devfn & 0x7);
+        if requested_set.insert(canon.clone()) {
+            requested_canonical.push(canon);
+        }
+        requested_slots.insert((seg, bus, devfn >> 3));
+    }
+
+    let mut expanded: Vec<String> = Vec::<String>::new();
+    let mut seen: BTreeSet<String> = BTreeSet::<String>::new();
+
+    for req_bdf in &requested_canonical {
+        let Some(&group_id) = bdf_to_group.get(req_bdf) else {
+            if seen.insert(req_bdf.clone()) {
+                expanded.push(req_bdf.clone());
+            }
+            continue;
+        };
+        let Some(members) = groups.get(&group_id) else {
+            if seen.insert(req_bdf.clone()) {
+                expanded.push(req_bdf.clone());
+            }
+            continue;
+        };
+        let mut sorted_members: Vec<&PciGroupMemberInfo> = members.iter().collect();
+        sorted_members
+            .sort_by(|a: &&PciGroupMemberInfo, b: &&PciGroupMemberInfo| a.bdf.cmp(&b.bdf));
+
+        for member in sorted_members {
+            if member.is_bridge {
+                continue;
+            }
+            let (m_seg, m_bus, m_devfn): (u16, u8, u8) = parse_pci_bdf(&member.bdf)?;
+            let m_canon: String = format!(
+                "{m_seg:04x}:{m_bus:02x}:{:02x}.{}",
+                m_devfn >> 3,
+                m_devfn & 0x7
+            );
+            let same_slot: bool = requested_slots.contains(&(m_seg, m_bus, m_devfn >> 3));
+            let explicitly_requested: bool = requested_set.contains(&m_canon);
+            if same_slot || explicitly_requested {
+                if seen.insert(m_canon.clone()) {
+                    expanded.push(m_canon);
+                }
+            } else {
+                return Err(CoreError::InvalidConfig(format!(
+                    "PCI device {req_bdf} shares IOMMU group {group_id} with unrequested non-bridge endpoint {m_canon}; assign both devices explicitly or move the device to an ACS-isolated PCIe slot"
+                )));
+            }
+        }
+    }
+
+    Ok(expanded)
+}
+
+/// Discovers IOMMU group siblings from `sysfs_root` (typically `/sys`) and expands multi-function
+/// endpoint groups via [`expand_iommu_group_endpoints`] (`R32-P2-01`).
+pub fn expand_requested_pci_bdfs_from_sysfs(
+    requested_bdfs: &[String],
+    sysfs_root: &Path,
+) -> Result<Vec<String>, CoreError> {
+    if requested_bdfs.is_empty() {
+        return Ok(Vec::<String>::new());
+    }
+    let mut groups: BTreeMap<u32, Vec<PciGroupMemberInfo>> =
+        BTreeMap::<u32, Vec<PciGroupMemberInfo>>::new();
+    let mut bdf_to_group: BTreeMap<String, u32> = BTreeMap::<String, u32>::new();
+
+    for raw in requested_bdfs {
+        let (seg, bus, devfn): (u16, u8, u8) = parse_pci_bdf(raw)?;
+        let canon: String = format!("{seg:04x}:{bus:02x}:{:02x}.{}", devfn >> 3, devfn & 0x7);
+        let dev_dir: PathBuf = sysfs_root.join("bus/pci/devices").join(&canon);
+        let group_link: PathBuf = fs::read_link(dev_dir.join("iommu_group")).map_err(|e| {
+            CoreError::InvalidConfig(format!("PCI device {canon} missing iommu_group: {e}"))
+        })?;
+        let group_id: u32 = group_link
+            .file_name()
+            .and_then(|s: &std::ffi::OsStr| s.to_str())
+            .and_then(|s: &str| s.parse::<u32>().ok())
+            .ok_or_else(|| {
+                CoreError::InvalidConfig(format!("failed to parse iommu_group for {canon}"))
+            })?;
+        bdf_to_group.insert(canon.clone(), group_id);
+
+        if groups.contains_key(&group_id) {
+            continue;
+        }
+        let group_devs_dir: PathBuf = sysfs_root
+            .join("kernel/iommu_groups")
+            .join(group_id.to_string())
+            .join("devices");
+        let fallback_devs_dir: PathBuf = dev_dir.join("iommu_group/devices");
+        let scan_dir: &Path = if group_devs_dir.is_dir() {
+            &group_devs_dir
+        } else {
+            &fallback_devs_dir
+        };
+        let mut members: Vec<PciGroupMemberInfo> = Vec::<PciGroupMemberInfo>::new();
+        if let Ok(entries) = fs::read_dir(scan_dir) {
+            for entry in entries.flatten() {
+                let name: String = entry.file_name().to_string_lossy().to_string();
+                if parse_pci_bdf(&name).is_err() {
+                    continue;
+                }
+                let m_dir: PathBuf = sysfs_root.join("bus/pci/devices").join(&name);
+                let is_bridge: bool = is_pci_bridge_sysfs(&m_dir);
+                members.push(PciGroupMemberInfo {
+                    bdf: name,
+                    is_bridge,
+                });
+            }
+        }
+        if members.is_empty() {
+            members.push(PciGroupMemberInfo {
+                bdf: canon,
+                is_bridge: is_pci_bridge_sysfs(&dev_dir),
+            });
+        }
+        groups.insert(group_id, members);
+    }
+
+    expand_iommu_group_endpoints(requested_bdfs, &groups, &bdf_to_group)
+}
+
+fn is_pci_bridge_sysfs(dev_dir: &Path) -> bool {
+    // Prefer PCI config header type byte at offset 0x0e (`bits[6:0] != 0` => bridge).
+    if let Ok(cfg) = fs::read(dev_dir.join("config"))
+        && cfg.len() > 0x0e
+    {
+        return (cfg[0x0e] & 0x7f) != 0;
+    }
+    // Fallback to PCI class code (`0x0604xx` PCI-to-PCI bridge, `0x0607xx` CardBus bridge).
+    if let Ok(raw) = fs::read_to_string(dev_dir.join("class"))
+        && let Ok(cls) = parse_u32_auto(raw.trim())
+    {
+        let base_sub: u32 = (cls >> 8) & 0xFFFF;
+        return base_sub == 0x0604 || base_sub == 0x0607;
+    }
+    false
+}
+
+/// Resolves the innermost owning PCIe endpoint BDF (`"ssss:bb:dd.f"`) for a Linux block device
+/// path such as `"/dev/nvme1n1"` via `<sysfs_root>/class/block/<name>` (`R33-P1-03`).
+///
+/// Returns `None` for non-`/dev/` paths (e.g. image files) or virtual block devices without a
+/// PCI parent.
+pub fn resolve_pci_bdf_for_block_device(dev_path: &str, sysfs_root: &Path) -> Option<String> {
+    let trimmed: &str = dev_path.trim();
+    let leaf: &str = trimmed.strip_prefix("/dev/")?;
+    if leaf.is_empty() || leaf.contains('/') {
+        return None;
+    }
+    let class_entry: PathBuf = sysfs_root.join("class/block").join(leaf);
+    let resolved: PathBuf = fs::canonicalize(&class_entry)
+        .or_else(|_| fs::read_link(&class_entry))
+        .ok()?;
+    // Walk components in order and keep the LAST valid PCI BDF (innermost endpoint, not upstream bridge).
+    let mut innermost: Option<String> = None;
+    for comp in resolved.components() {
+        let name: &str = comp.as_os_str().to_str()?;
+        if let Ok((seg, bus, devfn)) = parse_pci_bdf(name) {
+            innermost = Some(format!(
+                "{seg:04x}:{bus:02x}:{:02x}.{}",
+                devfn >> 3,
+                devfn & 0x7
+            ));
+        }
+    }
+    innermost
+}
+
 /// Discovers live Linux host `ram_pools`, CPU topology, ACPI MCFG/TPM2, and requested PCIe BDFs
 /// from `/sys` and `/proc`, returning a validated `NativeLaunchSpec` ready for
 /// `NativePartitionSession::launch_live()`.
@@ -436,17 +631,42 @@ pub fn discover_live_launch_spec(
     }
 
     let mut pci_bdfs: Vec<String> = Vec::<String>::new();
+    let mut push_unique_bdf = |raw: &str| {
+        let canonical: String = match parse_pci_bdf(raw) {
+            Ok((seg, bus, devfn)) => {
+                format!("{seg:04x}:{bus:02x}:{:02x}.{}", devfn >> 3, devfn & 0x7)
+            }
+            Err(_) => raw.trim().to_string(),
+        };
+        if !pci_bdfs
+            .iter()
+            .any(|existing: &String| existing == &canonical)
+        {
+            pci_bdfs.push(canonical);
+        }
+    };
     if let Some(ref gpu) = profile.resources.gpu_pci_address {
-        pci_bdfs.push(gpu.clone());
+        push_unique_bdf(gpu);
+    }
+    // R33-P1-03: Automatically resolve the owning PCIe storage controller for `/dev/...` boot disks
+    // so `sidekerneld` requires zero static `--pci` CLI flags when launched from `sidekernel-desktop`!
+    let boot_disk_path: &str = match &profile.boot_source {
+        BootSource::ExistingDisk { disk_path, .. } => disk_path.as_str(),
+        BootSource::InstallIso {
+            target_disk_path, ..
+        } => target_disk_path.as_str(),
+    };
+    if let Some(storage_bdf) = resolve_pci_bdf_for_block_device(boot_disk_path, Path::new("/sys")) {
+        push_unique_bdf(&storage_bdf);
     }
     for extra in extra_pci_bdfs {
-        if !pci_bdfs.iter().any(|existing: &String| existing == extra) {
-            pci_bdfs.push(extra.clone());
-        }
+        push_unique_bdf(extra);
     }
 
+    let expanded_pci_bdfs: Vec<String> =
+        expand_requested_pci_bdfs_from_sysfs(&pci_bdfs, Path::new("/sys"))?;
     let (pci_roots, devices): (Vec<PciRootBridge>, Vec<PciLease>) =
-        discover_pci_leases_from_sysfs(&pci_bdfs, &ecam_by_seg)?;
+        discover_pci_leases_from_sysfs(&expanded_pci_bdfs, &ecam_by_seg)?;
 
     let tpm: Option<Tpm2Interface> = if profile.resources.tpm2_enabled {
         let has_acpi_tpm2: bool = Path::new("/sys/firmware/acpi/tables/TPM2").exists();
@@ -1175,5 +1395,102 @@ apicid\t\t: 2
                 (0x2_0000_0000, 0x1000_0000, MemorySpaceKind::PrefetchMem64),
             ]
         );
+    }
+
+    #[test]
+    fn expands_multifunction_gpu_iommu_siblings_and_rejects_foreign_slot_endpoints() {
+        let mut groups: BTreeMap<u32, Vec<PciGroupMemberInfo>> =
+            BTreeMap::<u32, Vec<PciGroupMemberInfo>>::new();
+        let mut bdf_to_group: BTreeMap<String, u32> = BTreeMap::<String, u32>::new();
+
+        // Group 12: Upstream PCIe bridge + RTX GPU (.0) + GPU HDMI Audio (.1).
+        groups.insert(
+            12,
+            vec![
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:00:01.0"),
+                    is_bridge: true,
+                },
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:06:00.0"),
+                    is_bridge: false,
+                },
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:06:00.1"),
+                    is_bridge: false,
+                },
+            ],
+        );
+        bdf_to_group.insert(String::from("0000:06:00.0"), 12);
+
+        let expanded: Vec<String> =
+            expand_iommu_group_endpoints(&[String::from("0000:06:00.0")], &groups, &bdf_to_group)
+                .expect("expand multi-function GPU");
+        assert_eq!(
+            expanded,
+            vec![String::from("0000:06:00.0"), String::from("0000:06:00.1")]
+        );
+
+        // Group 15: Unisolated foreign-slot sibling endpoint (must reject unless explicitly listed!).
+        groups.insert(
+            15,
+            vec![
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:08:00.0"),
+                    is_bridge: false,
+                },
+                PciGroupMemberInfo {
+                    bdf: String::from("0000:09:00.0"),
+                    is_bridge: false,
+                },
+            ],
+        );
+        bdf_to_group.insert(String::from("0000:08:00.0"), 15);
+        bdf_to_group.insert(String::from("0000:09:00.0"), 15);
+
+        let err: CoreError =
+            expand_iommu_group_endpoints(&[String::from("0000:08:00.0")], &groups, &bdf_to_group)
+                .expect_err("must reject unisolated foreign-slot sibling");
+        assert!(err.to_string().contains("0000:09:00.0"));
+
+        // Explicit opt-in for both devices succeeds cleanly.
+        let both: Vec<String> = expand_iommu_group_endpoints(
+            &[String::from("0000:08:00.0"), String::from("0000:09:00.0")],
+            &groups,
+            &bdf_to_group,
+        )
+        .expect("explicit both");
+        assert_eq!(
+            both,
+            vec![String::from("0000:08:00.0"), String::from("0000:09:00.0")]
+        );
+    }
+
+    #[test]
+    fn resolves_innermost_pci_bdf_for_block_device_via_sysfs() {
+        use std::os::unix::fs::symlink;
+
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-blk2pci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sys: PathBuf = root.join("sys");
+        let nvme_target: PathBuf =
+            sys.join("devices/pci0000:00/0000:00:01.1/0000:01:00.0/nvme/nvme0/nvme0n1");
+        fs::create_dir_all(&nvme_target).expect("mkdir nvme target");
+        fs::create_dir_all(sys.join("class/block")).expect("mkdir class/block");
+        symlink(&nvme_target, sys.join("class/block/nvme0n1")).expect("symlink nvme0n1");
+
+        // Must pick innermost endpoint `0000:01:00.0`, NOT upstream bridge `0000:00:01.1`!
+        assert_eq!(
+            resolve_pci_bdf_for_block_device("/dev/nvme0n1", &sys),
+            Some(String::from("0000:01:00.0"))
+        );
+        // Non-/dev image files cleanly return None.
+        assert_eq!(
+            resolve_pci_bdf_for_block_device("/var/lib/sidekernel/os.img", &sys),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

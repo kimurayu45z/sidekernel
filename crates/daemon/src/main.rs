@@ -34,12 +34,12 @@ use zbus::interface;
 #[derive(Debug, Parser)]
 #[command(name = "sidekerneld", about = "SideKernel background system service")]
 struct DaemonArgs {
-    /// Execution backend to activate (`mock` or `native`).
-    #[arg(long, default_value = "mock")]
+    /// Execution backend to activate (`native` by default; `mock` strictly for offline tests).
+    #[arg(long, default_value = "native")]
     backend: String,
 
     /// Connect to the session bus instead of the system bus (useful for local development).
-    #[arg(long, default_value_t = true)]
+    #[arg(long, default_value_t = false)]
     session_bus: bool,
 
     /// Optional directory containing audited `SideKernelPayload.elf` + `edk2.lock`.
@@ -189,6 +189,13 @@ impl ManagerService {
 
     async fn live_hardware_allowed(&self) -> bool {
         self.allow_live_hardware
+    }
+
+    async fn active_profile_id(&self) -> String {
+        self.native_backend
+            .as_ref()
+            .and_then(|nb: &NativeBackend| nb.active_profile_id())
+            .unwrap_or_default()
     }
 }
 
@@ -466,6 +473,7 @@ mod tests {
 
         assert!(!svc.live_hardware_allowed().await);
         assert!(!svc.firmware_bundle_ready().await);
+        assert!(svc.active_profile_id().await.is_empty());
         assert!(!svc.profile_nvram_exists(String::from("win11-main")).await);
         assert_eq!(
             svc.instance_state(String::from("win11-main")).await,

@@ -15,10 +15,13 @@ workspace = true
 [dependencies]
 gtk4.workspace = true
 libadwaita.workspace = true
-sidekernel-backend-mock.workspace = true
+serde.workspace = true
 sidekernel-core.workspace = true
 sidekernel-display.workspace = true
+sidekernel-protocol.workspace = true
 sidekernel-resource.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zbus.workspace = true
