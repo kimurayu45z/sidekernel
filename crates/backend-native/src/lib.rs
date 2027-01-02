@@ -8,6 +8,7 @@
 //!    deterministic lease simulator, and live `/dev/sidekernel` + sealed `memfd` transport.
 
 pub mod control_plane;
+pub mod display_handoff;
 pub mod host_driver;
 pub mod host_plan;
 pub mod kstg_bundle;
@@ -1151,6 +1152,7 @@ pub struct NativeBackend {
     initial_clock_unix_secs: Option<i64>,
     extra_pci_bdfs: Vec<String>,
     allow_live_hardware: bool,
+    allow_single_gpu_handoff: bool,
     runtime: Arc<Mutex<live_worker::NativeRuntimeRegistry>>,
 }
 
@@ -1170,6 +1172,7 @@ impl NativeBackend {
             initial_clock_unix_secs: None,
             extra_pci_bdfs: Vec::<String>::new(),
             allow_live_hardware: false,
+            allow_single_gpu_handoff: false,
             runtime: Arc::new(Mutex::new(live_worker::NativeRuntimeRegistry::default())),
         }
     }
@@ -1177,6 +1180,12 @@ impl NativeBackend {
     /// Explicitly enables or disables live `/dev/sidekernel` hardware execution.
     pub fn with_live_hardware(mut self, allow: bool) -> Self {
         self.allow_live_hardware = allow;
+        self
+    }
+
+    /// Explicitly enables or disables Single-GPU Handoff mode (`--allow-single-gpu-handoff`).
+    pub fn with_single_gpu_handoff(mut self, allow: bool) -> Self {
+        self.allow_single_gpu_handoff = allow;
         self
     }
 
@@ -1212,9 +1221,25 @@ impl NativeBackend {
         self
     }
 
+    /// Installs an offline fake `DisplayHandoffOps` factory strictly for unit tests.
+    pub fn with_simulated_handoff_factory(
+        self,
+        factory: live_worker::SimulatedDisplayHandoffFactory,
+    ) -> Self {
+        if let Ok(mut reg) = self.runtime.lock() {
+            reg.set_simulated_handoff_factory(factory);
+        }
+        self
+    }
+
     /// Returns `true` when explicit live hardware opt-in is enabled.
     pub fn live_hardware_allowed(&self) -> bool {
         self.allow_live_hardware
+    }
+
+    /// Returns `true` when explicit Single-GPU Handoff opt-in is enabled.
+    pub fn single_gpu_handoff_allowed(&self) -> bool {
+        self.allow_single_gpu_handoff
     }
 
     /// Discovers the audited SideKernel firmware bundle (`SideKernelPayload.elf` + `edk2.lock`).
@@ -1352,12 +1377,32 @@ impl ExecutionBackend for NativeBackend {
                 ),
             });
         }
-        if profile.resources.gpu_pci_address.is_none() {
+        if profile.resources.single_gpu_handoff {
+            if inventory.gpus.len() != 1 {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    code: String::from("NATIVE_HANDOFF_REQUIRES_SINGLE_GPU"),
+                    message: format!(
+                        "Single-GPU Handoff is only allowed on single-GPU hosts (detected {} GPUs).",
+                        inventory.gpus.len()
+                    ),
+                });
+            }
+            if !self.allow_single_gpu_handoff {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Warning,
+                    code: String::from("NATIVE_SINGLE_GPU_HANDOFF_DISABLED"),
+                    message: String::from(
+                        "Single-GPU Handoff requires starting sidekerneld with --allow-single-gpu-handoff.",
+                    ),
+                });
+            }
+        } else if profile.resources.gpu_pci_address.is_none() {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Warning,
                 code: String::from("NATIVE_DEDICATED_GPU_RECOMMENDED"),
                 message: String::from(
-                    "Bare-metal Windows execution requires a dedicated secondary physical GPU.",
+                    "Bare-metal Windows execution requires a dedicated secondary physical GPU or Single-GPU Handoff.",
                 ),
             });
         }
@@ -1377,6 +1422,11 @@ impl ExecutionBackend for NativeBackend {
         if !self.allow_live_hardware && !has_sim_hook {
             return Err(CoreError::UnsupportedBackend(String::from(
                 "NativeBackend live hardware execution requires explicit --allow-live-hardware opt-in",
+            )));
+        }
+        if profile.resources.single_gpu_handoff && !self.allow_single_gpu_handoff && !has_sim_hook {
+            return Err(CoreError::UnsupportedBackend(String::from(
+                "Single-GPU Handoff requires explicit --allow-single-gpu-handoff opt-in on sidekerneld",
             )));
         }
         if !has_sim_hook && !self.kernel_device_ready() {

@@ -72,6 +72,11 @@ struct DaemonArgs {
     #[arg(long, default_value_t = false)]
     allow_live_hardware: bool,
 
+    /// Explicit opt-in required before `NativeBackend` may stop the host display manager (e.g. GDM)
+    /// and hand the sole `boot_vga=1` GPU to the second OS in Single-GPU Handoff mode.
+    #[arg(long, default_value_t = false)]
+    allow_single_gpu_handoff: bool,
+
     /// Optional headless oneshot mode: launch a TOML `OsProfile` directly without requiring D-Bus,
     /// monitor it until guest shutdown (`Stopped`) or `--timeout-secs`, and exit cleanly.
     #[arg(long)]
@@ -94,6 +99,7 @@ struct ManagerService {
     firmware_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     allow_live_hardware: bool,
+    allow_single_gpu_handoff: bool,
 }
 
 #[interface(name = "org.sidekernel.Manager1")]
@@ -197,6 +203,10 @@ impl ManagerService {
         self.allow_live_hardware
     }
 
+    async fn single_gpu_handoff_allowed(&self) -> bool {
+        self.allow_single_gpu_handoff
+    }
+
     async fn active_profile_id(&self) -> String {
         self.native_backend
             .as_ref()
@@ -284,6 +294,7 @@ fn select_backend(
     clock_unix_secs: Option<i64>,
     pci_bdfs: Vec<String>,
     allow_live_hardware: bool,
+    allow_single_gpu_handoff: bool,
 ) -> (
     BackendKind,
     Arc<dyn ExecutionBackend>,
@@ -296,7 +307,8 @@ fn select_backend(
                 .with_gpu_rom_path(gpu_rom)
                 .with_initial_clock_unix_secs(clock_unix_secs)
                 .with_extra_pci_bdfs(pci_bdfs)
-                .with_live_hardware(allow_live_hardware);
+                .with_live_hardware(allow_live_hardware)
+                .with_single_gpu_handoff(allow_single_gpu_handoff);
             (BackendKind::Native, Arc::new(native.clone()), Some(native))
         }
         _ => (BackendKind::Mock, Arc::new(MockBackend::default()), None),
@@ -414,6 +426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.clock_unix_secs,
         args.pci_bdfs.clone(),
         args.allow_live_hardware,
+        args.allow_single_gpu_handoff,
     );
 
     if let Some(profile_path) = args.run_profile {
@@ -452,6 +465,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firmware_dir: args.firmware_dir,
         state_dir: args.state_dir,
         allow_live_hardware: args.allow_live_hardware,
+        allow_single_gpu_handoff: args.allow_single_gpu_handoff,
     };
 
     let connection_builder: zbus::connection::Builder<'_> = if args.session_bus {
@@ -518,6 +532,7 @@ mod tests {
                 memory_mib: 512,
                 gpu_pci_address: None,
                 extra_pci_addresses: Vec::new(),
+                single_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: false,
             },
@@ -545,6 +560,7 @@ mod tests {
             None,
             Vec::new(),
             false,
+            false,
         );
         assert_eq!(kind, BackendKind::Native);
 
@@ -555,9 +571,11 @@ mod tests {
             firmware_dir: Some(fw_dir.clone()),
             state_dir: Some(state_dir.clone()),
             allow_live_hardware: false,
+            allow_single_gpu_handoff: false,
         };
 
         assert!(!svc.live_hardware_allowed().await);
+        assert!(!svc.single_gpu_handoff_allowed().await);
         assert!(!svc.firmware_bundle_ready().await);
         assert!(svc.active_profile_id().await.is_empty());
         assert_eq!(
@@ -607,8 +625,17 @@ mod tests {
 
     #[tokio::test]
     async fn manager_service_mock_backend_start_status_stop_round_trip() {
-        let (kind, backend, native_backend) =
-            select_backend("mock", None, None, None, None, None, Vec::new(), false);
+        let (kind, backend, native_backend) = select_backend(
+            "mock",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+            false,
+        );
         assert_eq!(kind, BackendKind::Mock);
         let svc: ManagerService = ManagerService {
             backend,
@@ -617,6 +644,7 @@ mod tests {
             firmware_dir: None,
             state_dir: None,
             allow_live_hardware: false,
+            allow_single_gpu_handoff: false,
         };
         let prof: OsProfile = dummy_profile("mock-test-1");
         let prof_toml: String = toml::to_string(&prof).expect("toml");

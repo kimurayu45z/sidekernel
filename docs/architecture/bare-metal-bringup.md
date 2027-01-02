@@ -72,4 +72,17 @@ This guide defines the staged, lowest-risk bring-up sequence for testing SideKer
 ## Emergency Recovery / Rollback
 
 - If a hardware experiment hangs or quarantines a slot (`dmesg | grep sidekernel`), reboot and select your untouched default Arch Linux bootloader entry (no `memmap=`, no `sidekernel.ko`).
-- Host Linux filesystems and disks are never modified by SideKernel (`HostDriverUnbindGuard` hard-blocks `boot_vga`, mounted disks, active swap, and LUKS/LVM/RAID holders).
+- Host Linux filesystems and disks are never modified by SideKernel (`HostDriverUnbindGuard` hard-blocks `boot_vga` unless explicitly authorized by an active Single-GPU Handoff guard, mounted disks, active swap, and LUKS/LVM/RAID holders).
+
+## Single-GPU Handoff Checklist (1-GPU Hosts Without iGPU)
+
+On hosts with exactly one GPU (e.g. Intel F-series CPU + single RTX 5070 Ti), `sidekernelctl bare-metal-plan` automatically reports `Single-GPU Handoff Mode: ELIGIBLE`. Before running live Single-GPU Handoff:
+
+1. **Keep remote SSH active** (`sshd.service` / Tailscale) so you can inspect `journalctl -u sidekerneld` or reboot cleanly if a guest BSOD wedges the GPU and triggers quarantine disarm.
+2. **Stage a clean UEFI GOP VBIOS dump** at `/var/lib/sidekernel/roms/<canonical_bdf>.rom` (e.g. `/var/lib/sidekernel/roms/0000:01:00.0.rom`) because Linux sysfs `rom` reads on `boot_vga=1` GPUs often fail or return a POST-shadowed image.
+3. **Assign an isolated USB xHCI controller** (shown under `Dedicated USB xHCI Controllers` in `sidekernelctl bare-metal-plan`, via `extra_pci_addresses`) so Windows has physical keyboard/mouse input while GNOME is paused.
+4. **Enable both opt-ins** in `/etc/sidekernel/sidekerneld.conf`:
+   ```bash
+   SIDEKERNEL_EXTRA_ARGS="--allow-live-hardware --allow-single-gpu-handoff"
+   ```
+5. See [single-gpu-handoff.md](single-gpu-handoff.md) and [ADR-006](decisions/2027-01-02-006-single-gpu-handoff.md) for the complete teardown, rollback, and quarantine specification.

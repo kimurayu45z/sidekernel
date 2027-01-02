@@ -57,15 +57,21 @@ pub fn recommend_allocation(
     let max_safe_mem: u64 = inventory.total_memory_mib.saturating_sub(8_192).max(4_096);
     let rounded_mib: u64 = ((target_mem.min(max_safe_mem) / 1_024) * 1_024).max(4_096);
 
-    let gpu_pci_address: Option<String> = inventory
-        .recommended_dedicated_gpu()
-        .map(|gpu: &GpuDevice| gpu.pci_address.clone());
+    let (gpu_pci_address, single_gpu_handoff): (Option<String>, bool) =
+        if let Some(gpu) = inventory.recommended_dedicated_gpu() {
+            (Some(gpu.pci_address.clone()), false)
+        } else if let Some(gpu) = inventory.single_gpu_handoff_candidate() {
+            (Some(gpu.pci_address.clone()), true)
+        } else {
+            (None, false)
+        };
 
     ResourceAllocation {
         cpu_count,
         memory_mib: rounded_mib,
         gpu_pci_address,
         extra_pci_addresses: Vec::<String>::new(),
+        single_gpu_handoff,
         secure_boot: matches!(detected_os, DetectedOs::Windows),
         tpm2_enabled: detected_os.prefers_tpm2(),
     }
@@ -1088,5 +1094,47 @@ wlp6s0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
         };
         let rec: ResourceAllocation = recommend_allocation(&laptop, &DetectedOs::Windows);
         assert_eq!(rec.cpu_count, 4);
+        assert!(!rec.single_gpu_handoff);
+        assert_eq!(rec.gpu_pci_address, None);
+
+        // Single-GPU workstation (e.g. i7-12700F + sole RTX 5070 Ti): recommends Single-GPU Handoff.
+        let mut single_gpu_host: HardwareInventory = laptop.clone();
+        single_gpu_host.gpus.push(GpuDevice {
+            pci_address: String::from("0000:01:00.0"),
+            vendor_id: 0x10de,
+            device_id: 0x2c05,
+            vendor_name: String::from("NVIDIA"),
+            display_name: String::from("NVIDIA RTX 5070 Ti"),
+            bound_driver: Some(String::from("nvidia")),
+            iommu_group: Some(15),
+            is_primary_host_gpu: true,
+            passthrough_eligible: true,
+            option_rom_present: true,
+            option_rom_size_bytes: 512 * 1024,
+        });
+        let single_rec: ResourceAllocation =
+            recommend_allocation(&single_gpu_host, &DetectedOs::Windows);
+        assert!(single_rec.single_gpu_handoff);
+        assert_eq!(single_rec.gpu_pci_address.as_deref(), Some("0000:01:00.0"));
+
+        // Dual-GPU workstation: strictly recommends secondary GPU with single_gpu_handoff=false.
+        let mut dual_gpu_host: HardwareInventory = single_gpu_host;
+        dual_gpu_host.gpus.push(GpuDevice {
+            pci_address: String::from("0000:06:00.0"),
+            vendor_id: 0x10de,
+            device_id: 0x2507,
+            vendor_name: String::from("NVIDIA"),
+            display_name: String::from("NVIDIA RTX 3050"),
+            bound_driver: None,
+            iommu_group: Some(18),
+            is_primary_host_gpu: false,
+            passthrough_eligible: true,
+            option_rom_present: true,
+            option_rom_size_bytes: 512 * 1024,
+        });
+        let dual_rec: ResourceAllocation =
+            recommend_allocation(&dual_gpu_host, &DetectedOs::Windows);
+        assert!(!dual_rec.single_gpu_handoff);
+        assert_eq!(dual_rec.gpu_pci_address.as_deref(), Some("0000:06:00.0"));
     }
 }

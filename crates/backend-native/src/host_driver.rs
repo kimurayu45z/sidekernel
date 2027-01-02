@@ -22,6 +22,18 @@ use std::path::{Path, PathBuf};
 use sidekernel_core::CoreError;
 use sidekernel_partition::PartitionPlan;
 
+use crate::display_handoff::SingleGpuHandoffToken;
+
+/// Policy controlling whether `HostDriverUnbindGuard` may unbind a `boot_vga == 1` display GPU.
+#[derive(Debug, Clone, Copy)]
+pub enum PrimaryGpuPolicy<'a> {
+    /// Default multi-GPU policy: unconditionally refuse to unbind `boot_vga == 1`.
+    Forbid,
+    /// Single-GPU Handoff policy: permit unbinding ONLY the exact BDF authorized by a live
+    /// [`crate::display_handoff::HostDisplayHandoffGuard`].
+    AuthorizedSingleGpu(&'a SingleGpuHandoffToken),
+}
+
 /// One host Linux driver binding detached prior to `SK_ADD_PCI` / TPM CRB lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnboundDriverRecord {
@@ -38,6 +50,7 @@ pub struct UnboundDriverRecord {
 #[derive(Debug, Default)]
 pub struct HostDriverUnbindGuard {
     unbound: Vec<UnboundDriverRecord>,
+    disarmed: bool,
 }
 
 impl HostDriverUnbindGuard {
@@ -45,27 +58,55 @@ impl HostDriverUnbindGuard {
     pub fn empty() -> Self {
         Self {
             unbound: Vec::<UnboundDriverRecord>::new(),
+            disarmed: false,
         }
     }
 
     /// Safely unbinds host Linux drivers from all PCI endpoints and (if leased) TPM 2.0 CRB
-    /// referenced by `plan`, enforcing `boot_vga`, `/proc/mounts`, `/proc/swaps`, and sysfs
-    /// `holders` (LUKS/LVM/dm-crypt/MD-RAID) protections (`R33-P0-01`).
+    /// referenced by `plan`, enforcing `boot_vga` (`Forbid`), `/proc/mounts`, `/proc/swaps`, and
+    /// sysfs `holders` (LUKS/LVM/dm-crypt/MD-RAID) protections (`R33-P0-01`).
     pub fn acquire_for_plan(plan: &PartitionPlan) -> Result<Self, CoreError> {
-        Self::acquire_for_plan_in(
+        Self::acquire_for_plan_with_policy(plan, PrimaryGpuPolicy::Forbid)
+    }
+
+    /// Policy-aware variant permitting `boot_vga == 1` unbind strictly when an active
+    /// [`SingleGpuHandoffToken`] authorizes that exact BDF.
+    pub fn acquire_for_plan_with_policy(
+        plan: &PartitionPlan,
+        primary_gpu_policy: PrimaryGpuPolicy<'_>,
+    ) -> Result<Self, CoreError> {
+        Self::acquire_for_plan_in_with_policy(
             Path::new("/sys"),
             Path::new("/proc/mounts"),
             Path::new("/proc/swaps"),
             plan,
+            primary_gpu_policy,
         )
     }
 
-    /// Testable sysfs/proc-root variant of [`Self::acquire_for_plan`].
+    /// Testable sysfs/proc-root variant of [`Self::acquire_for_plan`] (`PrimaryGpuPolicy::Forbid`).
     pub fn acquire_for_plan_in(
         sysfs_root: &Path,
         proc_mounts_path: &Path,
         proc_swaps_path: &Path,
         plan: &PartitionPlan,
+    ) -> Result<Self, CoreError> {
+        Self::acquire_for_plan_in_with_policy(
+            sysfs_root,
+            proc_mounts_path,
+            proc_swaps_path,
+            plan,
+            PrimaryGpuPolicy::Forbid,
+        )
+    }
+
+    /// Testable sysfs/proc-root variant of [`Self::acquire_for_plan_with_policy`].
+    pub fn acquire_for_plan_in_with_policy(
+        sysfs_root: &Path,
+        proc_mounts_path: &Path,
+        proc_swaps_path: &Path,
+        plan: &PartitionPlan,
+        primary_gpu_policy: PrimaryGpuPolicy<'_>,
     ) -> Result<Self, CoreError> {
         let mut active_dev_nodes: BTreeSet<String> = fs::read_to_string(proc_mounts_path)
             .map(|raw: String| parse_active_dev_nodes(&raw, false))
@@ -88,13 +129,22 @@ impl HostDriverUnbindGuard {
             );
             let dev_dir: PathBuf = sysfs_root.join("bus/pci/devices").join(&bdf);
 
-            // Hard guard #1: never unbind the host's primary boot VGA display!
+            // Hard guard #1: never unbind the host's primary boot VGA display unless an active
+            // `HostDisplayHandoffGuard` minted a matching `SingleGpuHandoffToken` for this BDF!
             if let Ok(boot_vga) = fs::read_to_string(dev_dir.join("boot_vga"))
                 && boot_vga.trim() == "1"
             {
-                return Err(CoreError::InvalidConfig(format!(
-                    "refusing to unbind host primary boot_vga GPU {bdf}"
-                )));
+                let authorized: bool = match primary_gpu_policy {
+                    PrimaryGpuPolicy::Forbid => false,
+                    PrimaryGpuPolicy::AuthorizedSingleGpu(tok) => {
+                        tok.authorized_bdf().eq_ignore_ascii_case(&bdf)
+                    }
+                };
+                if !authorized {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "refusing to unbind host primary boot_vga GPU {bdf}"
+                    )));
+                }
             }
 
             // Hard guard #2: never unbind a PCI storage controller hosting mounted partitions,
@@ -254,7 +304,13 @@ impl HostDriverUnbindGuard {
     /// host drivers (especially `tpm_crb`) are never rebound while a quarantined guest CPU may
     /// still hold device MMIO mappings.
     pub fn disarm(&mut self) {
+        self.disarmed = true;
         self.unbound.clear();
+    }
+
+    /// Returns `true` if this guard was disarmed due to partition stop/release failure or quarantine.
+    pub fn is_disarmed(&self) -> bool {
+        self.disarmed
     }
 
     /// Explicitly attempts LIFO rebind of all detached host drivers and empties the guard.
@@ -633,6 +689,51 @@ mod tests {
             HostDriverUnbindGuard::acquire_for_plan_in(&sys, &mounts, &swaps, &gpu_plan)
                 .expect_err("must reject boot_vga GPU");
         assert!(err_gpu.to_string().contains("boot_vga"));
+
+        // Mismatched SingleGpuHandoffToken must STILL reject boot_vga=1.
+        let mut fake_wrong: crate::display_handoff::tests::FakeDisplayHandoffOps =
+            crate::display_handoff::tests::FakeDisplayHandoffOps::arch_nvidia_workstation();
+        fake_wrong.loaded_modules.clear();
+        let wrong_guard = crate::display_handoff::HostDisplayHandoffGuard::acquire(
+            fake_wrong,
+            "0000:01:00.0",
+            crate::display_handoff::tests::FakeDisplayHandoffOps::fast_config(),
+        )
+        .expect("wrong token guard");
+        let wrong_tok = wrong_guard.authorization_token();
+        assert!(
+            HostDriverUnbindGuard::acquire_for_plan_in_with_policy(
+                &sys,
+                &mounts,
+                &swaps,
+                &gpu_plan,
+                PrimaryGpuPolicy::AuthorizedSingleGpu(&wrong_tok),
+            )
+            .is_err()
+        );
+        drop(wrong_guard);
+
+        // Matching SingleGpuHandoffToken for 0000:02:00.0 authorizes unbind cleanly.
+        let mut fake_ok: crate::display_handoff::tests::FakeDisplayHandoffOps =
+            crate::display_handoff::tests::FakeDisplayHandoffOps::arch_nvidia_workstation();
+        fake_ok.loaded_modules.clear();
+        let ok_guard = crate::display_handoff::HostDisplayHandoffGuard::acquire(
+            fake_ok,
+            "0000:02:00.0",
+            crate::display_handoff::tests::FakeDisplayHandoffOps::fast_config(),
+        )
+        .expect("matching token guard");
+        let ok_tok = ok_guard.authorization_token();
+        let drv_guard = HostDriverUnbindGuard::acquire_for_plan_in_with_policy(
+            &sys,
+            &mounts,
+            &swaps,
+            &gpu_plan,
+            PrimaryGpuPolicy::AuthorizedSingleGpu(&ok_tok),
+        )
+        .expect("matching token must authorize boot_vga=1 unbind");
+        drop(drv_guard);
+        drop(ok_guard);
 
         // R33-P0-01 (a): LUKS / dm-crypt holder on nvme0n1p2 while /proc/mounts only shows /dev/mapper/cryptroot!
         let nvme_dev: PathBuf = sys.join("devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1");

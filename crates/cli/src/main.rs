@@ -503,7 +503,23 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
                 g.option_rom_present,
                 g.option_rom_size_bytes / 1024
             );
-            if matches!(
+            if r.single_gpu_handoff_eligible {
+                println!(
+                    "  Single-GPU Handoff Mode:      ELIGIBLE (1 GPU detected; suspends host DM & reloads on exit)"
+                );
+                println!(
+                    "  Staged VBIOS Option ROM:      {} (/var/lib/sidekernel/roms/{}.rom)",
+                    if r.single_gpu_rom_staged {
+                        "PRESENT"
+                    } else {
+                        "NOT STAGED (recommended for boot_vga=1 GPU — pass --gpu-rom or place clean VBIOS here)"
+                    },
+                    g.pci_address
+                );
+                println!(
+                    "  Daemon Opt-In Required:       --allow-live-hardware --allow-single-gpu-handoff"
+                );
+            } else if matches!(
                 g.bound_driver.as_deref(),
                 Some("nvidia") | Some("nouveau") | Some("amdgpu")
             ) {
@@ -520,7 +536,7 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
             }
         }
         None => println!(
-            "  Guest Dedicated GPU:          (none eligible — requires secondary non-boot_vga GPU)"
+            "  Guest Dedicated GPU:          (none eligible — requires passthrough-eligible GPU)"
         ),
     }
 

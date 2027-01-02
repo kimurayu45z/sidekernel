@@ -70,6 +70,13 @@ impl ResourceLeaseManager {
             )));
         }
 
+        if alloc.single_gpu_handoff && inventory.gpus.len() != 1 {
+            return Err(CoreError::ResourceUnavailable(format!(
+                "single-GPU handoff is only permitted on single-GPU hosts (detected {} GPUs)",
+                inventory.gpus.len()
+            )));
+        }
+
         if let Some(gpu_addr) = &alloc.gpu_pci_address {
             if self.reserved_gpus.contains(gpu_addr) {
                 return Err(CoreError::ResourceUnavailable(format!(
@@ -82,9 +89,14 @@ impl ResourceLeaseManager {
                 .find(|g: &&sidekernel_core::GpuDevice| &g.pci_address == gpu_addr)
                 && gpu.is_primary_host_gpu
             {
-                return Err(CoreError::ResourceUnavailable(format!(
-                    "refusing to lease primary host GPU {gpu_addr}"
-                )));
+                let handoff_allowed: bool = alloc.single_gpu_handoff
+                    && inventory.gpus.len() == 1
+                    && gpu.passthrough_eligible;
+                if !handoff_allowed {
+                    return Err(CoreError::ResourceUnavailable(format!(
+                        "refusing to lease primary host GPU {gpu_addr}"
+                    )));
+                }
             }
         }
 
@@ -181,16 +193,25 @@ mod tests {
             memory_mib: 8_192,
             gpu_pci_address: Some(String::from("0000:01:00.0")),
             extra_pci_addresses: Vec::new(),
+            single_gpu_handoff: false,
             secure_boot: true,
             tpm2_enabled: true,
         };
         assert!(mgr.acquire("p1", &primary_req, &inv).is_err());
+
+        // Even with single_gpu_handoff=true, a 2-GPU host must strictly reject primary GPU lease.
+        let primary_handoff_on_dual: ResourceAllocation = ResourceAllocation {
+            single_gpu_handoff: true,
+            ..primary_req.clone()
+        };
+        assert!(mgr.acquire("p1", &primary_handoff_on_dual, &inv).is_err());
 
         let secondary_req: ResourceAllocation = ResourceAllocation {
             cpu_count: 4,
             memory_mib: 8_192,
             gpu_pci_address: Some(String::from("0000:02:00.0")),
             extra_pci_addresses: Vec::new(),
+            single_gpu_handoff: false,
             secure_boot: true,
             tpm2_enabled: true,
         };
@@ -198,5 +219,30 @@ mod tests {
         assert!(mgr.acquire("p2", &secondary_req, &inv).is_err());
         assert!(mgr.release("p1").is_some());
         assert!(mgr.acquire("p2", &secondary_req, &inv).is_ok());
+    }
+
+    #[test]
+    fn allows_primary_gpu_lease_only_on_single_gpu_host_with_explicit_handoff() {
+        let mut single_inv: HardwareInventory = sample_inventory();
+        single_inv.gpus.truncate(1);
+        let mut mgr: ResourceLeaseManager = ResourceLeaseManager::new();
+
+        let without_handoff: ResourceAllocation = ResourceAllocation {
+            cpu_count: 4,
+            memory_mib: 8_192,
+            gpu_pci_address: Some(String::from("0000:01:00.0")),
+            extra_pci_addresses: Vec::new(),
+            single_gpu_handoff: false,
+            secure_boot: true,
+            tpm2_enabled: true,
+        };
+        assert!(mgr.acquire("p1", &without_handoff, &single_inv).is_err());
+
+        let with_handoff: ResourceAllocation = ResourceAllocation {
+            single_gpu_handoff: true,
+            ..without_handoff
+        };
+        assert!(mgr.acquire("p1", &with_handoff, &single_inv).is_ok());
+        assert!(mgr.release("p1").is_some());
     }
 }

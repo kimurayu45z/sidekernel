@@ -39,6 +39,7 @@ fn banner_message_for_issue(s: Strings, issue: ReadinessIssue) -> &'static str {
         ReadinessIssue::KernelModuleMissing => s.banner_kernel_missing,
         ReadinessIssue::FirmwareMissing => s.banner_firmware_missing,
         ReadinessIssue::LiveHardwareDisabled => s.banner_live_disabled,
+        ReadinessIssue::SingleGpuHandoffDisabled => s.banner_handoff_disabled,
     }
 }
 
@@ -192,7 +193,12 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         let state_ref: AppState = state.clone();
         let banner_ref: adw::Banner = readiness_banner.clone();
         Rc::new(move |rd: DaemonReadiness| {
-            let issue_opt: Option<ReadinessIssue> = rd.blocking_issue();
+            let needs_handoff: bool = state_ref
+                .config
+                .borrow()
+                .default_profile()
+                .is_some_and(|p: &OsProfile| p.resources.single_gpu_handoff);
+            let issue_opt: Option<ReadinessIssue> = rd.blocking_issue_for_profile(needs_handoff);
             *state_ref.readiness.borrow_mut() = rd;
             match issue_opt {
                 Some(issue) => {
@@ -260,20 +266,23 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 .unwrap_or_default();
             let is_running: bool = *state_ref.active_state.borrow() == InstanceState::Running;
             let active_prof: Option<OsProfile> = state_ref.active_profile();
-            let has_dedicated_gpu: bool = active_prof
-                .as_ref()
-                .is_some_and(|p: &OsProfile| p.resources.gpu_pci_address.is_some());
+            let can_toggle_display_mode: bool =
+                active_prof.as_ref().is_some_and(|p: &OsProfile| {
+                    p.resources.gpu_pci_address.is_some() && !p.resources.single_gpu_handoff
+                });
             let is_desktop_mode: bool = active_prof
                 .as_ref()
                 .is_some_and(|p: &OsProfile| p.display.mode == DisplayMode::Desktop);
 
-            // Direct Mode quick toggle only appears when a dedicated GPU is assigned.
-            mode_btn.set_visible(view_name == "display" && is_running && has_dedicated_gpu);
+            // Direct Mode quick toggle only appears for multi-GPU dedicated assignments (never
+            // for Single-GPU Handoff profiles where Desktop Mode is impossible, `R44-P1-02`).
+            mode_btn.set_visible(view_name == "display" && is_running && can_toggle_display_mode);
             grab_btn.set_visible(view_name == "display" && is_running && is_desktop_mode);
-            if view_name != "display"
-                && let Some(dv) = dv_holder.borrow().as_ref()
-            {
-                dv.set_input_grabbed(false);
+            if let Some(dv) = dv_holder.borrow().as_ref() {
+                dv.set_allow_desktop_switch(can_toggle_display_mode);
+                if view_name != "display" {
+                    dv.set_input_grabbed(false);
+                }
             }
 
             match view_name.as_str() {
@@ -411,11 +420,18 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         let dv_holder: Rc<RefCell<Option<DisplayView>>> = Rc::clone(&display_view_holder);
         let chrome_cb: Rc<dyn Fn()> = Rc::clone(&sync_chrome_for_view);
         Rc::new(move || {
+            let mut switched: bool = false;
             if let Some(pid) = state_ref.active_profile_id.borrow().clone() {
                 let mut cfg = state_ref.config.borrow_mut();
-                if let Some(profile) = cfg.find_profile_mut(&pid) {
+                if let Some(profile) = cfg.find_profile_mut(&pid)
+                    && !profile.resources.single_gpu_handoff
+                {
                     profile.display.mode = DisplayMode::Desktop;
+                    switched = true;
                 }
+            }
+            if !switched {
+                return;
             }
             state_ref.persist_config();
             if let Some(dv) = dv_holder.borrow().as_ref() {
@@ -480,7 +496,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
     let boot_view: BootView = BootView::new(s, on_boot_cancel);
 
     // Core launch function (wired directly to `sidekerneld` over D-Bus; ZERO mock fallback).
-    let launch_profile: Rc<dyn Fn(OsProfile)> = {
+    let execute_launch: Rc<dyn Fn(OsProfile)> = {
         let state_ref: AppState = state.clone();
         let stack_ref: gtk4::Stack = main_stack.clone();
         let boot_ref: BootView = boot_view.clone();
@@ -614,6 +630,54 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         })
     };
 
+    // Public launch entry point: gates Single-GPU Handoff profiles behind daemon readiness +
+    // an explicit GNOME confirmation dialog before pausing the display manager.
+    let launch_profile: Rc<dyn Fn(OsProfile)> = {
+        let state_ref: AppState = state.clone();
+        let win_weak: glib::WeakRef<adw::ApplicationWindow> = window.downgrade();
+        let toast_ref: adw::ToastOverlay = toast_overlay.clone();
+        let exec_cb: Rc<dyn Fn(OsProfile)> = Rc::clone(&execute_launch);
+        Rc::new(move |profile: OsProfile| {
+            let already_running_same: bool = *state_ref.active_state.borrow()
+                == InstanceState::Running
+                && state_ref.active_profile_id.borrow().as_deref() == Some(profile.id.as_str());
+            if !profile.resources.single_gpu_handoff || already_running_same {
+                exec_cb(profile);
+                return;
+            }
+            if let Some(issue) = state_ref
+                .readiness
+                .borrow()
+                .blocking_issue_for_profile(true)
+            {
+                let toast: adw::Toast = adw::Toast::new(banner_message_for_issue(s, issue));
+                toast_ref.add_toast(toast);
+                return;
+            }
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let dialog: adw::AlertDialog = adw::AlertDialog::builder()
+                .heading(s.handoff_confirm_heading)
+                .body(s.handoff_confirm_body)
+                .build();
+            dialog.add_response("cancel", s.cancel);
+            dialog.add_response("launch", s.launch);
+            dialog.set_response_appearance("launch", adw::ResponseAppearance::Suggested);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+
+            let exec_confirm: Rc<dyn Fn(OsProfile)> = Rc::clone(&exec_cb);
+            let prof_confirm: OsProfile = profile;
+            dialog.connect_response(None, move |_dlg: &adw::AlertDialog, resp: &str| {
+                if resp == "launch" {
+                    exec_confirm(prof_confirm.clone());
+                }
+            });
+            dialog.present(Some(&win));
+        })
+    };
+
     // Refresh OS switcher popover entries (installed OSes ONLY + Library + Add OS).
     let rebuild_switcher: Rc<dyn Fn()> = {
         let state_ref: AppState = state.clone();
@@ -711,6 +775,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         let toast_ref: adw::ToastOverlay = toast_overlay.clone();
         let switcher_cb: Rc<dyn Fn()> = Rc::clone(&rebuild_switcher);
         let header_cb: Rc<dyn Fn(InstanceState)> = Rc::clone(&update_header_state);
+        let apply_outer: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_readiness);
         Rc::new(move |target_id: Option<String>| {
             let Some(win) = win_weak.upgrade() else {
                 return;
@@ -720,6 +785,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let toast_cb: adw::ToastOverlay = toast_ref.clone();
             let sw_cb: Rc<dyn Fn()> = Rc::clone(&switcher_cb);
             let hdr_cb: Rc<dyn Fn(InstanceState)> = Rc::clone(&header_cb);
+            let apply_cb: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_outer);
             present_preferences(
                 &win,
                 state_ref.clone(),
@@ -732,10 +798,16 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                         && let Some(profile) = state_cb.config.borrow().find_profile(pid).cloned()
                     {
                         disp_cb.set_mode(profile.display.mode);
+                        disp_cb.set_allow_desktop_switch(
+                            profile.resources.gpu_pci_address.is_some()
+                                && !profile.resources.single_gpu_handoff,
+                        );
                     }
                     sw_cb();
                     let cur_st: InstanceState = *state_cb.active_state.borrow();
                     hdr_cb(cur_st);
+                    let cached_rd: DaemonReadiness = state_cb.readiness.borrow().clone();
+                    apply_cb(cached_rd);
                     if lang_changed {
                         let toast: adw::Toast =
                             adw::Toast::new(state_cb.strings().lang_restart_toast);
@@ -757,6 +829,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let state_ref: AppState = state.clone();
             let lib_holder: Rc<RefCell<Option<LibraryView>>> = Rc::clone(&library_view_holder);
             let sw_cb: Rc<dyn Fn()> = Rc::clone(&rebuild_switcher);
+            let apply_cb: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_readiness);
             Rc::new(move |pid: String| {
                 state_ref.config.borrow_mut().default_profile_id = Some(pid);
                 state_ref.persist_config();
@@ -764,6 +837,8 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 if let Some(lib) = lib_holder.borrow().as_ref() {
                     lib.refresh();
                 }
+                let cached_rd: DaemonReadiness = state_ref.readiness.borrow().clone();
+                apply_cb(cached_rd);
             })
         },
         on_remove_profile: {
@@ -844,11 +919,14 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
     let library_view: LibraryView = LibraryView::new(state.clone(), library_callbacks);
     *library_view_holder.borrow_mut() = Some(library_view.clone());
 
-    // SetupView: persists new profile as default and launches immediately.
+    // SetupView: persists new profile as default, navigates to Library, and launches.
     let on_profile_created: Rc<dyn Fn(OsProfile)> = {
         let state_ref: AppState = state.clone();
+        let stack_ref: gtk4::Stack = main_stack.clone();
         let launch_cb: Rc<dyn Fn(OsProfile)> = Rc::clone(&launch_profile);
         let switcher_cb: Rc<dyn Fn()> = Rc::clone(&rebuild_switcher);
+        let chrome_cb: Rc<dyn Fn()> = Rc::clone(&sync_chrome_for_view);
+        let apply_cb: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_readiness);
         let lib_holder: Rc<RefCell<Option<LibraryView>>> = Rc::clone(&library_view_holder);
         Rc::new(move |profile: OsProfile| {
             {
@@ -861,6 +939,12 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             if let Some(lib) = lib_holder.borrow().as_ref() {
                 lib.refresh();
             }
+            // R44-P2-01: Transition out of Setup before launching so canceling a Single-GPU
+            // Handoff confirmation dialog lands cleanly in Library without duplicating profiles.
+            stack_ref.set_visible_child_name("library");
+            chrome_cb();
+            let cached_rd: DaemonReadiness = state_ref.readiness.borrow().clone();
+            apply_cb(cached_rd);
             launch_cb(profile);
         })
     };
@@ -1208,6 +1292,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
         let apply_init: Rc<dyn Fn(DaemonReadiness)> = Rc::clone(&apply_readiness);
         let header_init: Rc<dyn Fn(InstanceState)> = Rc::clone(&update_header_state);
         let launch_init: Rc<dyn Fn(OsProfile)> = Rc::clone(&launch_profile);
+        let toast_init: adw::ToastOverlay = toast_overlay.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || -> glib::ControlFlow {
             if let Ok(rd) = init_rx.try_recv() {
                 let is_ready: bool = rd.is_launch_ready();
@@ -1244,7 +1329,41 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                     && let Some(default_profile) =
                         state_init.config.borrow().default_profile().cloned()
                 {
-                    launch_init(default_profile);
+                    // R43-P0-05: Never auto-launch Single-GPU Handoff profiles on startup so
+                    // restarting GDM after guest exit (or pre-start rollback) never triggers an
+                    // infinite GNOME teardown loop. Instead surface any last_error toast cleanly.
+                    if default_profile.resources.single_gpu_handoff {
+                        let daemon_err = state_init.daemon.clone();
+                        let pid_err: String = default_profile.id.clone();
+                        let toast_err: adw::ToastOverlay = toast_init.clone();
+                        let (etx, mut erx): (
+                            mpsc::Sender<Option<String>>,
+                            mpsc::Receiver<Option<String>>,
+                        ) = mpsc::channel(1);
+                        state_init.runtime.spawn(async move {
+                            let msg: Option<String> = daemon_err
+                                .instance_status(&pid_err)
+                                .await
+                                .ok()
+                                .and_then(|st: InstanceStatus| st.last_error);
+                            let _ = etx.send(msg).await;
+                        });
+                        glib::timeout_add_local(Duration::from_millis(40), move || {
+                            if let Ok(opt_msg) = erx.try_recv() {
+                                if let Some(msg) = opt_msg
+                                    && !msg.trim().is_empty()
+                                {
+                                    let toast: adw::Toast = adw::Toast::new(&msg);
+                                    toast.set_timeout(8);
+                                    toast_err.add_toast(toast);
+                                }
+                                return glib::ControlFlow::Break;
+                            }
+                            glib::ControlFlow::Continue
+                        });
+                    } else {
+                        launch_init(default_profile);
+                    }
                 }
                 return glib::ControlFlow::Break;
             }
@@ -1297,6 +1416,7 @@ fn register_window_actions(
                     let mut cfg = state_ref.config.borrow_mut();
                     if let Some(profile) = cfg.find_profile_mut(&pid)
                         && profile.resources.gpu_pci_address.is_some()
+                        && !profile.resources.single_gpu_handoff
                     {
                         let toggled: DisplayMode = match profile.display.mode {
                             DisplayMode::Desktop => DisplayMode::Direct,

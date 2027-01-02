@@ -121,6 +121,16 @@ pub fn parse_kernel_ram_pools_param(raw: &str) -> Result<Vec<RegisteredHostPool>
     Ok(pools)
 }
 
+/// Canonicalizes a PCI BDF (`"01:00.0"` or `"0000:01:00.0"`) into lowercase `"ssss:bb:dd.f"`.
+pub fn canonicalize_pci_bdf(raw: &str) -> Result<String, CoreError> {
+    let (seg, bus, devfn): (u16, u8, u8) = parse_pci_bdf(raw)?;
+    Ok(format!(
+        "{seg:04x}:{bus:02x}:{:02x}.{}",
+        devfn >> 3,
+        devfn & 0x7
+    ))
+}
+
 /// Parses a PCI BDF string (`"0000:01:00.0"` or `"01:00.0"`) into `(segment, bus, devfn)`.
 pub fn parse_pci_bdf(bdf: &str) -> Result<(u16, u8, u8), CoreError> {
     let trimmed: &str = bdf.trim();
@@ -829,6 +839,23 @@ pub fn discover_live_launch_spec(
         expand_requested_pci_bdfs_from_sysfs(&pci_bdfs, Path::new("/sys"))?;
     let (pci_roots, devices, bochs_display_bdf): DiscoveredPciLeases =
         discover_pci_leases_from_sysfs(&expanded_pci_bdfs, &ecam_by_seg)?;
+
+    // R44-P1-03: Verify that an explicit `gpu_pci_address` actually resolves to a leased PCI
+    // Display Controller (class `0x03`) rather than an audio sibling, NVMe, or NIC BDF!
+    if let Some(ref raw_gpu) = profile.resources.gpu_pci_address {
+        let (gpu_seg, gpu_bus, gpu_devfn): (u16, u8, u8) = parse_pci_bdf(raw_gpu)?;
+        let gpu_is_display: bool = devices.iter().any(|d: &PciLease| {
+            d.segment == gpu_seg
+                && d.bus == gpu_bus
+                && d.devfn == gpu_devfn
+                && d.is_display_controller()
+        });
+        if !gpu_is_display {
+            return Err(CoreError::InvalidConfig(format!(
+                "gpu_pci_address '{raw_gpu}' does not refer to a PCI Display Controller (class 0x03)"
+            )));
+        }
+    }
 
     let tpm: Option<Tpm2Interface> = if profile.resources.tpm2_enabled {
         let acpi_tpm2_path: &Path = Path::new("/sys/firmware/acpi/tables/TPM2");

@@ -140,6 +140,12 @@ pub struct ResourceAllocation {
     /// leased exclusively to the second OS (`R41-P1-04`).
     #[serde(default)]
     pub extra_pci_addresses: Vec<String>,
+    /// Opt-in Single-GPU Handoff mode: strictly valid ONLY on single-GPU hosts
+    /// (`inventory.gpus.len() == 1 && passthrough_eligible`), instructing `sidekerneld` to
+    /// quiesce the host display manager & GPU driver, hand the sole GPU to the second OS in
+    /// `DisplayMode::Direct`, and restore host graphics after the second OS exits.
+    #[serde(default)]
+    pub single_gpu_handoff: bool,
     /// Enable UEFI Secure Boot verification in the isolated EDK II payload.
     pub secure_boot: bool,
     /// Enable dedicated physical TPM 2.0 ownership.
@@ -226,13 +232,17 @@ impl OsProfile {
         } else {
             name.trim().to_string()
         };
+        let mut display: DisplaySettings = DisplaySettings::default();
+        if resources.single_gpu_handoff {
+            display.mode = DisplayMode::Direct;
+        }
         Self {
             id,
             name: resolved_name,
             detected_os,
             boot_source,
             resources,
-            display: DisplaySettings::default(),
+            display,
             audio: AudioSettings::default(),
             autostart: false,
         }

@@ -32,7 +32,7 @@ struct ProfileControls {
     cpu_row: adw::SpinRow,
     mem_row: adw::SpinRow,
     gpu_row: adw::ComboRow,
-    gpu_addrs: Vec<Option<String>>,
+    gpu_options: Vec<(Option<String>, bool)>,
     disp_mode_row: adw::ComboRow,
     res_row: adw::ComboRow,
     hz_row: adw::ComboRow,
@@ -109,18 +109,32 @@ pub fn present_preferences(
         mem_row.set_value(cur_mem_gib);
         compute_group.add(&mem_row);
 
-        // GPU selector: Virtual Display + strictly assignable passthrough-eligible secondary GPUs.
+        // GPU selector:
+        // - Multi-GPU hosts (>= 2 GPUs): Virtual Display + assignable secondary GPUs (boot_vga protected).
+        // - Single-GPU hosts (1 eligible GPU): Virtual Display + Single-GPU Handoff mode.
         let mut gpu_labels: Vec<String> = vec![s.virtual_display.to_string()];
-        let mut gpu_addrs: Vec<Option<String>> = vec![None];
+        let mut gpu_options: Vec<(Option<String>, bool)> = vec![(None, false)];
         let mut selected_gpu_idx: u32 = 0;
 
-        for gpu in assignable_gpus(&state.inventory) {
-            let g: &GpuDevice = gpu;
-            if prof.resources.gpu_pci_address.as_deref() == Some(g.pci_address.as_str()) {
+        if let Some(sole_gpu) = state.inventory.single_gpu_handoff_candidate() {
+            if prof.resources.single_gpu_handoff
+                && prof.resources.gpu_pci_address.as_deref() == Some(sole_gpu.pci_address.as_str())
+            {
                 selected_gpu_idx = gpu_labels.len() as u32;
             }
-            gpu_labels.push(g.display_name.clone());
-            gpu_addrs.push(Some(g.pci_address.clone()));
+            gpu_labels.push(format!("{} ({})", sole_gpu.display_name, s.handoff_tag));
+            gpu_options.push((Some(sole_gpu.pci_address.clone()), true));
+        } else {
+            for gpu in assignable_gpus(&state.inventory) {
+                let g: &GpuDevice = gpu;
+                if !prof.resources.single_gpu_handoff
+                    && prof.resources.gpu_pci_address.as_deref() == Some(g.pci_address.as_str())
+                {
+                    selected_gpu_idx = gpu_labels.len() as u32;
+                }
+                gpu_labels.push(g.display_name.clone());
+                gpu_options.push((Some(g.pci_address.clone()), false));
+            }
         }
         let gpu_label_refs: Vec<&str> = gpu_labels.iter().map(|v: &String| v.as_str()).collect();
         let gpu_model: gtk4::StringList = gtk4::StringList::new(&gpu_label_refs);
@@ -158,31 +172,23 @@ pub fn present_preferences(
 
         let disp_group: adw::PreferencesGroup = adw::PreferencesGroup::new();
         let mode_list: gtk4::StringList = gtk4::StringList::new(&[s.mode_desktop, s.mode_direct]);
-        let has_dedicated_gpu: bool = selected_gpu_idx != 0;
-        let cur_mode_idx: u32 = if has_dedicated_gpu && prof.display.mode == DisplayMode::Direct {
-            1
-        } else {
-            0
-        };
+        let (has_dedicated_gpu, is_handoff): (bool, bool) = gpu_options
+            .get(selected_gpu_idx as usize)
+            .map(|(addr, handoff): &(Option<String>, bool)| (addr.is_some(), *handoff))
+            .unwrap_or((false, false));
+        let cur_mode_idx: u32 =
+            if is_handoff || (has_dedicated_gpu && prof.display.mode == DisplayMode::Direct) {
+                1
+            } else {
+                0
+            };
         let disp_mode_row: adw::ComboRow = adw::ComboRow::builder()
             .title(s.pref_display_mode)
             .model(&mode_list)
             .selected(cur_mode_idx)
-            .sensitive(has_dedicated_gpu)
+            .sensitive(has_dedicated_gpu && !is_handoff)
             .build();
         disp_group.add(&disp_mode_row);
-
-        // Direct Mode requires a dedicated GPU: coerce back to Desktop Mode on Virtual Display.
-        {
-            let mode_row_ref: adw::ComboRow = disp_mode_row.clone();
-            gpu_row.connect_selected_notify(move |row: &adw::ComboRow| {
-                let dedicated: bool = row.selected() != 0;
-                mode_row_ref.set_sensitive(dedicated);
-                if !dedicated {
-                    mode_row_ref.set_selected(0);
-                }
-            });
-        }
 
         let res_strs: Vec<&str> = RESOLUTIONS
             .iter()
@@ -242,7 +248,8 @@ pub fn present_preferences(
 
         let autostart_row: adw::SwitchRow = adw::SwitchRow::builder()
             .title(s.pref_autostart)
-            .active(prof.autostart)
+            .active(prof.autostart && !is_handoff)
+            .sensitive(!is_handoff)
             .build();
         let secure_boot_row: adw::SwitchRow = adw::SwitchRow::builder()
             .title(s.pref_secure_boot)
@@ -252,6 +259,35 @@ pub fn present_preferences(
             .title(s.pref_tpm2)
             .active(prof.resources.tpm2_enabled)
             .build();
+
+        // Keep Display Mode and Autostart strictly consistent with the chosen GPU policy:
+        // - Virtual Display: Desktop Mode only, Autostart allowed.
+        // - Multi-GPU Secondary: Desktop or Direct Mode, Autostart allowed.
+        // - Single-GPU Handoff: Direct Mode locked, Autostart disabled (prevents GNOME login kill loop).
+        {
+            let mode_row_ref: adw::ComboRow = disp_mode_row.clone();
+            let auto_row_ref: adw::SwitchRow = autostart_row.clone();
+            let options_ref: Vec<(Option<String>, bool)> = gpu_options.clone();
+            gpu_row.connect_selected_notify(move |row: &adw::ComboRow| {
+                let (has_gpu, handoff): (bool, bool) = options_ref
+                    .get(row.selected() as usize)
+                    .map(|(addr, h): &(Option<String>, bool)| (addr.is_some(), *h))
+                    .unwrap_or((false, false));
+                if handoff {
+                    mode_row_ref.set_selected(1);
+                    mode_row_ref.set_sensitive(false);
+                    auto_row_ref.set_active(false);
+                    auto_row_ref.set_sensitive(false);
+                } else if has_gpu {
+                    mode_row_ref.set_sensitive(true);
+                    auto_row_ref.set_sensitive(true);
+                } else {
+                    mode_row_ref.set_selected(0);
+                    mode_row_ref.set_sensitive(false);
+                    auto_row_ref.set_sensitive(true);
+                }
+            });
+        }
 
         autostart_row_opt = Some(autostart_row.clone());
         secure_boot_row_opt = Some(secure_boot_row.clone());
@@ -263,7 +299,7 @@ pub fn present_preferences(
             cpu_row,
             mem_row,
             gpu_row,
-            gpu_addrs,
+            gpu_options,
             disp_mode_row,
             res_row,
             hz_row,
@@ -369,21 +405,23 @@ pub fn present_preferences(
                     }
                     profile.resources.cpu_count = pc.cpu_row.value().round() as u32;
                     profile.resources.memory_mib = (pc.mem_row.value().round() as u64) * 1024;
-                    let selected_gpu: Option<String> = pc
-                        .gpu_addrs
+                    let (selected_gpu, single_gpu_handoff): (Option<String>, bool) = pc
+                        .gpu_options
                         .get(pc.gpu_row.selected() as usize)
                         .cloned()
-                        .flatten();
+                        .unwrap_or((None, false));
                     let has_gpu: bool = selected_gpu.is_some();
                     profile.resources.gpu_pci_address = selected_gpu;
+                    profile.resources.single_gpu_handoff = single_gpu_handoff;
                     profile.resources.secure_boot = pc.secure_boot_row.is_active();
                     profile.resources.tpm2_enabled = pc.tpm2_row.is_active();
 
-                    profile.display.mode = if has_gpu && pc.disp_mode_row.selected() == 1 {
-                        DisplayMode::Direct
-                    } else {
-                        DisplayMode::Desktop
-                    };
+                    profile.display.mode =
+                        if single_gpu_handoff || (has_gpu && pc.disp_mode_row.selected() == 1) {
+                            DisplayMode::Direct
+                        } else {
+                            DisplayMode::Desktop
+                        };
                     if let Some((w, h, _)) = RESOLUTIONS.get(pc.res_row.selected() as usize) {
                         profile.display.width = *w;
                         profile.display.height = *h;
@@ -395,7 +433,7 @@ pub fn present_preferences(
 
                     profile.audio.output_enabled = pc.audio_out_row.is_active();
                     profile.audio.microphone_enabled = pc.mic_row.is_active();
-                    profile.autostart = pc.autostart_row.is_active();
+                    profile.autostart = !single_gpu_handoff && pc.autostart_row.is_active();
                 }
             }
             state_ref.persist_config();

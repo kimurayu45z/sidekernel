@@ -257,6 +257,19 @@ impl HardwareInventory {
         found
     }
 
+    /// Returns the sole host GPU when Single-GPU Handoff mode is eligible.
+    ///
+    /// Strictly returns `None` whenever the host has 2 or more GPUs (where multi-GPU secondary
+    /// assignment applies and `boot_vga=1` must remain reserved for Host Linux) or when the sole
+    /// GPU is not IOMMU passthrough-eligible.
+    pub fn single_gpu_handoff_candidate(&self) -> Option<&GpuDevice> {
+        if self.gpus.len() == 1 && self.gpus[0].passthrough_eligible {
+            Some(&self.gpus[0])
+        } else {
+            None
+        }
+    }
+
     /// Returns the first isolated xHCI USB controller safe to hand to the second OS without
     /// cutting the host's keyboard/mouse or mounted USB storage.
     pub fn recommended_dedicated_usb_controller(&self) -> Option<&UsbControllerDevice> {

@@ -14,16 +14,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sidekernel_core::{
-    BackendKind, CoreError, InstanceState, InstanceStatus, OsProfile, ShutdownMode,
+    BackendKind, CoreError, DisplayMode, InstanceState, InstanceStatus, OsProfile, ShutdownMode,
 };
 use sidekernel_display::SoftwareFrame;
 use sidekernel_native_uapi::SimulatedKernelSession;
 
 use crate::control_plane::{ControlPlaneTickOutcome, ResetReason};
-use crate::host_plan::{NativeLaunchSpec, discover_live_launch_spec};
+use crate::display_handoff::{
+    DisplayHandoffConfig, DisplayHandoffOps, HostDisplayHandoffGuard, LinuxSystemDisplayHandoffOps,
+    SingleGpuHandoffToken,
+};
+use crate::host_plan::{NativeLaunchSpec, canonicalize_pci_bdf, discover_live_launch_spec};
 use crate::session_runtime::{
     CONTROL_PLANE_POLL_INTERVAL, LiveSessionLaunchConfig, NativePartitionSession, NoopSharedMemory,
 };
@@ -45,6 +49,11 @@ pub type SimulatedLaunchHook = Arc<
         + Send
         + Sync,
 >;
+
+/// Optional test-only factory injecting a fake [`DisplayHandoffOps`] backend for Single-GPU Handoff
+/// worker lifecycle tests (reboot survival, rollback, quarantine disarm) with zero host mutation.
+pub type SimulatedDisplayHandoffFactory =
+    Arc<dyn Fn() -> (Box<dyn DisplayHandoffOps>, DisplayHandoffConfig) + Send + Sync>;
 
 /// Snapshot of runtime diagnostics observed by the worker thread.
 #[derive(Debug, Clone, Default)]
@@ -71,6 +80,7 @@ pub struct NativeRuntimeRegistry {
     last_telemetry: BTreeMap<String, WorkerTelemetry>,
     next_generation: u64,
     simulated_hook: Option<SimulatedLaunchHook>,
+    simulated_handoff_factory: Option<SimulatedDisplayHandoffFactory>,
 }
 
 impl std::fmt::Debug for NativeRuntimeRegistry {
@@ -79,6 +89,10 @@ impl std::fmt::Debug for NativeRuntimeRegistry {
             .field("has_active", &self.active.is_some())
             .field("next_generation", &self.next_generation)
             .field("has_simulated_hook", &self.simulated_hook.is_some())
+            .field(
+                "has_simulated_handoff_factory",
+                &self.simulated_handoff_factory.is_some(),
+            )
             .finish()
     }
 }
@@ -91,6 +105,7 @@ impl Default for NativeRuntimeRegistry {
             last_telemetry: BTreeMap::<String, WorkerTelemetry>::new(),
             next_generation: 1,
             simulated_hook: None,
+            simulated_handoff_factory: None,
         }
     }
 }
@@ -99,6 +114,11 @@ impl NativeRuntimeRegistry {
     /// Installs an offline simulated launch hook for deterministic `NativeBackend` unit tests.
     pub fn set_simulated_hook(&mut self, hook: SimulatedLaunchHook) {
         self.simulated_hook = Some(hook);
+    }
+
+    /// Installs a fake `DisplayHandoffOps` factory for offline Single-GPU Handoff worker tests.
+    pub fn set_simulated_handoff_factory(&mut self, factory: SimulatedDisplayHandoffFactory) {
+        self.simulated_handoff_factory = Some(factory);
     }
 
     /// Returns `true` when an offline test hook is registered.
@@ -260,6 +280,79 @@ impl NativeRuntimeRegistry {
         let start_gen: u64 = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1).max(1);
         let sim_hook: Option<SimulatedLaunchHook> = self.simulated_hook.clone();
+        let sim_handoff_factory: Option<SimulatedDisplayHandoffFactory> =
+            self.simulated_handoff_factory.clone();
+
+        // Phase 1 (`R43-P0-04` & `R44-P1-03`): Non-destructive synchronous preflight BEFORE
+        // touching GDM or returning from D-Bus `StartProfileToml` for live Single-GPU Handoff!
+        if profile.resources.single_gpu_handoff {
+            let raw_gpu: &str = profile
+                .resources
+                .gpu_pci_address
+                .as_deref()
+                .ok_or_else(|| {
+                    CoreError::InvalidConfig(String::from(
+                        "Single-GPU Handoff requires profile.resources.gpu_pci_address to be set",
+                    ))
+                })?;
+            let canonical_gpu: String = canonicalize_pci_bdf(raw_gpu)?;
+            if profile.display.mode != DisplayMode::Direct {
+                return Err(CoreError::InvalidConfig(String::from(
+                    "Single-GPU Handoff requires DisplayMode::Direct",
+                )));
+            }
+            if sim_hook.is_none() {
+                let mut live_ops: LinuxSystemDisplayHandoffOps =
+                    LinuxSystemDisplayHandoffOps::new();
+                let gpu_count: usize = live_ops.count_host_pci_display_controllers()?;
+                if gpu_count != 1 {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "Single-GPU Handoff requires exactly 1 PCI display controller on host (detected {gpu_count})"
+                    )));
+                }
+                if !live_ops.is_pci_display_controller(&canonical_gpu)? {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "Single-GPU Handoff gpu_pci_address '{canonical_gpu}' is not a PCI Display Controller (class 0x03)"
+                    )));
+                }
+                let _preflight_spec: NativeLaunchSpec = discover_live_launch_spec(
+                    &profile,
+                    &extra_pci_bdfs,
+                    nvram_seed_path.as_deref(),
+                    clock_unix_secs,
+                    Vec::new(),
+                    start_gen,
+                )?;
+                if let Some(ref rom_override) = gpu_rom_path {
+                    let raw: Vec<u8> =
+                        std::fs::read(rom_override).map_err(|e: std::io::Error| {
+                            CoreError::InvalidConfig(format!(
+                                "failed to read --gpu-rom {}: {e}",
+                                rom_override.display()
+                            ))
+                        })?;
+                    sidekernel_payload::sanitize_efi_pci_option_rom(&raw)
+                        .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+                } else {
+                    let staged_path: PathBuf =
+                        state_dir.join("roms").join(format!("{canonical_gpu}.rom"));
+                    if staged_path.is_file() {
+                        let raw: Vec<u8> =
+                            std::fs::read(&staged_path).map_err(|e: std::io::Error| {
+                                CoreError::InvalidConfig(format!(
+                                    "failed to read staged GPU Option ROM {}: {e}",
+                                    staged_path.display()
+                                ))
+                            })?;
+                        sidekernel_payload::sanitize_efi_pci_option_rom(&raw)
+                            .map_err(|e| CoreError::InvalidConfig(e.to_string()))?;
+                    }
+                }
+            }
+        }
+
+        let detached_live_handoff: bool =
+            profile.resources.single_gpu_handoff && sim_hook.is_none();
 
         let status: Arc<Mutex<InstanceStatus>> = Arc::new(Mutex::new(InstanceStatus {
             profile_id: profile.id.clone(),
@@ -296,6 +389,8 @@ impl NativeRuntimeRegistry {
                     extra_pci_bdfs,
                     start_gen,
                     sim_hook,
+                    sim_handoff_factory,
+                    detached_live_handoff,
                     cmd_rx,
                     ready_tx,
                     worker_status,
@@ -306,6 +401,20 @@ impl NativeRuntimeRegistry {
             .map_err(|e: std::io::Error| {
                 CoreError::InvalidConfig(format!("failed to spawn control-plane thread: {e}"))
             })?;
+
+        if detached_live_handoff {
+            // Phase 2 (`R43-P0-04`): Return immediately so `StartProfileToml` flushes cleanly
+            // before `sidekernel-cp` stops `gdm.service` (which terminates `sidekernel-desktop`).
+            self.active = Some(ActiveWorker {
+                profile_id: profile.id,
+                cmd_tx,
+                join_handle: Some(join_handle),
+                status,
+                telemetry,
+                latest_frame,
+            });
+            return Ok(());
+        }
 
         match ready_rx.recv() {
             Ok(Ok(())) => {
@@ -344,6 +453,8 @@ fn run_control_plane_worker(
     extra_pci_bdfs: Vec<String>,
     initial_generation: u64,
     sim_hook: Option<SimulatedLaunchHook>,
+    sim_handoff_factory: Option<SimulatedDisplayHandoffFactory>,
+    detached_live_handoff: bool,
     cmd_rx: std_mpsc::Receiver<WorkerCommand>,
     ready_tx: std_mpsc::SyncSender<Result<(), CoreError>>,
     status: Arc<Mutex<InstanceStatus>>,
@@ -351,7 +462,65 @@ fn run_control_plane_worker(
     latest_frame: Arc<Mutex<Option<Arc<SoftwareFrame>>>>,
 ) {
     let mut generation: u64 = initial_generation;
-    let mut ready_notifier: Option<std_mpsc::SyncSender<Result<(), CoreError>>> = Some(ready_tx);
+    let mut ready_notifier: Option<std_mpsc::SyncSender<Result<(), CoreError>>> =
+        if detached_live_handoff {
+            // Brief flush window so the D-Bus `StartProfileToml` reply reaches `sidekernel-desktop`
+            // before `gdm.service` teardown terminates Wayland clients (`R43-P0-04`).
+            thread::sleep(Duration::from_millis(150));
+            None
+        } else {
+            Some(ready_tx)
+        };
+
+    // R43-P0-02: Acquire `HostDisplayHandoffGuard` OUTSIDE the reboot loop so guest restarts
+    // (`SessionExit::Reboot`) do NOT bounce `gdm.service` or reload `nvidia` mid-reboot!
+    let mut display_handoff_guard: Option<HostDisplayHandoffGuard<Box<dyn DisplayHandoffOps>>> =
+        if profile.resources.single_gpu_handoff {
+            let gpu_bdf: String = match profile
+                .resources
+                .gpu_pci_address
+                .as_deref()
+                .ok_or_else(|| {
+                    CoreError::InvalidConfig(String::from(
+                        "Single-GPU Handoff requires gpu_pci_address",
+                    ))
+                })
+                .and_then(canonicalize_pci_bdf)
+            {
+                Ok(bdf) => bdf,
+                Err(err) => {
+                    record_terminal_state(&status, InstanceState::Failed, Some(err.to_string()));
+                    if let Some(tx) = ready_notifier.take() {
+                        let _ = tx.send(Err(err));
+                    }
+                    return;
+                }
+            };
+            let (ops, cfg): (Box<dyn DisplayHandoffOps>, DisplayHandoffConfig) =
+                if let Some(ref factory) = sim_handoff_factory {
+                    factory()
+                } else {
+                    (
+                        Box::new(LinuxSystemDisplayHandoffOps::new()),
+                        DisplayHandoffConfig::default(),
+                    )
+                };
+            match HostDisplayHandoffGuard::acquire(ops, &gpu_bdf, cfg) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    record_terminal_state(&status, InstanceState::Failed, Some(err.to_string()));
+                    if let Some(tx) = ready_notifier.take() {
+                        let _ = tx.send(Err(err));
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+    let handoff_token: Option<SingleGpuHandoffToken> = display_handoff_guard
+        .as_ref()
+        .map(HostDisplayHandoffGuard::authorization_token);
 
     loop {
         if let Some(ref hook) = sim_hook {
@@ -374,6 +543,8 @@ fn run_control_plane_worker(
                         identity_map_gib: spec.identity_map_gib,
                         extra_kstg_blobs: &spec.extra_kstg_blobs,
                         gpu_rom_override: gpu_rom_path.as_deref(),
+                        single_gpu_handoff: profile.resources.single_gpu_handoff,
+                        primary_gpu_token: handoff_token.as_ref(),
                     },
                     sim_kernel,
                     NoopSharedMemory,
@@ -383,6 +554,7 @@ fn run_control_plane_worker(
             let mut session = match launch_res {
                 Ok(s) => s,
                 Err(err) => {
+                    drop(display_handoff_guard);
                     record_terminal_state(&status, InstanceState::Failed, Some(err.to_string()));
                     if let Some(tx) = ready_notifier.take() {
                         let _ = tx.send(Err(err));
@@ -397,12 +569,24 @@ fn run_control_plane_worker(
             }
             let exit: SessionExit =
                 drive_session_loop(&mut session, &cmd_rx, &status, &telemetry, &latest_frame);
-            // R31-P2-01: Drop `session` (closing `/dev/sidekernel` & unmapping control pages)
-            // strictly BEFORE publishing terminal `Stopped`/`Failed` state!
-            drop(session);
             match exit {
-                SessionExit::Reboot => {}
-                SessionExit::Terminal { state, last_error } => {
+                SessionExit::Reboot => {
+                    drop(session);
+                }
+                SessionExit::Terminal {
+                    state,
+                    last_error,
+                    quarantined,
+                } => {
+                    // R43-P0-02: Disarm display restore strictly BEFORE dropping a quarantined
+                    // session so `nvidia` / `gdm` are NEVER reloaded onto a wedged GPU!
+                    if quarantined && let Some(ref mut g) = display_handoff_guard {
+                        g.disarm();
+                    }
+                    // R31-P2-01: Drop `session` (closing `/dev/sidekernel` & rebinding PCI audio/TPM)
+                    // strictly BEFORE restoring host display modules & GDM!
+                    drop(session);
+                    drop(display_handoff_guard);
                     record_terminal_state(&status, state, last_error);
                     return;
                 }
@@ -434,12 +618,15 @@ fn run_control_plane_worker(
                     identity_map_gib: spec.identity_map_gib,
                     extra_kstg_blobs: &spec.extra_kstg_blobs,
                     gpu_rom_override: gpu_rom_path.as_deref(),
+                    single_gpu_handoff: profile.resources.single_gpu_handoff,
+                    primary_gpu_token: handoff_token.as_ref(),
                 })
             });
 
             let mut session = match launch_res {
                 Ok(s) => s,
                 Err(err) => {
+                    drop(display_handoff_guard);
                     record_terminal_state(&status, InstanceState::Failed, Some(err.to_string()));
                     if let Some(tx) = ready_notifier.take() {
                         let _ = tx.send(Err(err));
@@ -454,11 +641,20 @@ fn run_control_plane_worker(
             }
             let exit: SessionExit =
                 drive_session_loop(&mut session, &cmd_rx, &status, &telemetry, &latest_frame);
-            // R31-P2-01: Drop `session` strictly BEFORE publishing terminal status!
-            drop(session);
             match exit {
-                SessionExit::Reboot => {}
-                SessionExit::Terminal { state, last_error } => {
+                SessionExit::Reboot => {
+                    drop(session);
+                }
+                SessionExit::Terminal {
+                    state,
+                    last_error,
+                    quarantined,
+                } => {
+                    if quarantined && let Some(ref mut g) = display_handoff_guard {
+                        g.disarm();
+                    }
+                    drop(session);
+                    drop(display_handoff_guard);
                     record_terminal_state(&status, state, last_error);
                     return;
                 }
@@ -466,7 +662,7 @@ fn run_control_plane_worker(
         }
 
         // Reboot path: clear any stale pre-reboot frame (`R35-P1-02`), increment generation, and
-        // re-enter the launch loop cleanly.
+        // re-enter the launch loop cleanly while keeping `display_handoff_guard` active.
         if let Ok(mut f_slot) = latest_frame.lock() {
             *f_slot = None;
         }
@@ -483,6 +679,7 @@ enum SessionExit {
     Terminal {
         state: InstanceState,
         last_error: Option<String>,
+        quarantined: bool,
     },
 }
 
@@ -517,12 +714,16 @@ where
                     Ok(()) => SessionExit::Terminal {
                         state: InstanceState::Stopped,
                         last_error: None,
+                        quarantined: session.is_quarantined(),
                     },
                     Err(err) => {
                         // R30-P2-02: if hardware was already reclaimed (`Stopped`), report Stopped + error.
+                        let st_now: InstanceState = session.status().state;
                         SessionExit::Terminal {
-                            state: session.status().state,
+                            state: st_now,
                             last_error: Some(err.to_string()),
+                            quarantined: session.is_quarantined()
+                                || st_now != InstanceState::Stopped,
                         }
                     }
                 };
@@ -534,18 +735,21 @@ where
                 let stop_res: Result<(), CoreError> = session.force_stop();
                 record_nvram_count(telemetry, session.committed_nvram_var_count());
                 if let Err(err) = stop_res {
+                    let st_now: InstanceState = session.status().state;
                     return SessionExit::Terminal {
-                        state: session.status().state,
+                        state: st_now,
                         last_error: Some(err.to_string()),
+                        quarantined: session.is_quarantined() || st_now != InstanceState::Stopped,
                     };
                 }
                 return SessionExit::Reboot;
             }
             Err(std_mpsc::TryRecvError::Disconnected) => {
-                let _ = session.force_stop();
+                let stop_res: Result<(), CoreError> = session.force_stop();
                 return SessionExit::Terminal {
                     state: InstanceState::Stopped,
                     last_error: None,
+                    quarantined: stop_res.is_err() || session.is_quarantined(),
                 };
             }
             Err(std_mpsc::TryRecvError::Empty) => {}
@@ -588,6 +792,7 @@ where
                     return SessionExit::Terminal {
                         state: InstanceState::Stopped,
                         last_error: None,
+                        quarantined: session.is_quarantined(),
                     };
                 }
             }
@@ -599,12 +804,14 @@ where
                     return SessionExit::Terminal {
                         state: InstanceState::Stopped,
                         last_error: Some(err.to_string()),
+                        quarantined: session.is_quarantined(),
                     };
                 }
-                let _ = session.force_stop();
+                let stop_res: Result<(), CoreError> = session.force_stop();
                 return SessionExit::Terminal {
                     state: InstanceState::Failed,
                     last_error: Some(err.to_string()),
+                    quarantined: stop_res.is_err() || session.is_quarantined(),
                 };
             }
         }
@@ -672,6 +879,7 @@ mod tests {
                 memory_mib: 512,
                 gpu_pci_address: None,
                 extra_pci_addresses: Vec::new(),
+                single_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: false,
             },
@@ -706,6 +914,24 @@ mod tests {
             build_spec_valid_universal_payload_elf(0x4000_0000, 0x0002_0000, Some(0x0001_0000));
         fs::write(fw_dir.join(SIDEKERNEL_PAYLOAD_ELF_NAME), &elf).expect("write elf");
         fs::write(fw_dir.join(SIDEKERNEL_EDK2_LOCK_NAME), b"# lock\n").expect("write lock");
+
+        // Stage a minimal valid Tier-2 X64 UEFI GOP Option ROM at `<state_dir>/roms/0000:01:00.0.rom`.
+        let mut rom: Vec<u8> = vec![0u8; 1024];
+        rom[0..2].copy_from_slice(&0xAA55u16.to_le_bytes());
+        rom[2..4].copy_from_slice(&2u16.to_le_bytes()); // 2 * 512B
+        rom[4..6].copy_from_slice(&0x0EF1u16.to_le_bytes()); // EFI signature
+        rom[6..8].copy_from_slice(&11u16.to_le_bytes()); // EFI_IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
+        rom[8..10].copy_from_slice(&0x8664u16.to_le_bytes()); // X64
+        rom[24..26].copy_from_slice(&0x40u16.to_le_bytes()); // PCIR offset
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x44..0x46].copy_from_slice(&0x10DEu16.to_le_bytes());
+        rom[0x46..0x48].copy_from_slice(&0x2C05u16.to_le_bytes());
+        rom[0x4A..0x4C].copy_from_slice(&0x18u16.to_le_bytes());
+        rom[0x50..0x52].copy_from_slice(&2u16.to_le_bytes());
+        rom[0x54] = 0x03; // CodeType = EFI
+        rom[0x55] = 0x80; // Last image
+        fs::create_dir_all(state_dir.join("roms")).expect("mkdir roms");
+        fs::write(state_dir.join("roms/0000:01:00.0.rom"), &rom).expect("write rom");
 
         let hook: SimulatedLaunchHook = Arc::new(|_profile: &OsProfile, generation: u64| {
             let param: &str = "0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x40000000:0x1e000000:0,3:0x5f000000:0x80000:2,4:0x5f100000:0x2000:4,5:0x5f102000:0x3000:5,6:0x5f140000:0x44000:5,7:0x5f190000:0x1000:6";
@@ -744,7 +970,7 @@ mod tests {
                 bus: 1,
                 devfn: 0,
                 iommu_group: 3,
-                class_code: Some(0x010802),
+                class_code: Some(0x030000),
                 bars: vec![DeviceBar {
                     base: 0xFE60_0000,
                     length: 0x4000,
@@ -836,6 +1062,181 @@ mod tests {
                 .expect("final status")
                 .state,
             InstanceState::Stopped
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn single_gpu_handoff_holds_display_quiesced_across_guest_reboot_and_restores_once() {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("sidekernel-stage19-handoff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fw_dir: PathBuf = root.join("fw");
+        let state_dir: PathBuf = root.join("state");
+        fs::create_dir_all(&fw_dir).expect("mkdir fw");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let elf: Vec<u8> =
+            build_spec_valid_universal_payload_elf(0x4000_0000, 0x0002_0000, Some(0x0001_0000));
+        fs::write(fw_dir.join(SIDEKERNEL_PAYLOAD_ELF_NAME), &elf).expect("write elf");
+        fs::write(fw_dir.join(SIDEKERNEL_EDK2_LOCK_NAME), b"# lock\n").expect("write lock");
+
+        // Stage a minimal valid Tier-2 X64 UEFI GOP Option ROM at `<state_dir>/roms/0000:01:00.0.rom`.
+        let mut rom: Vec<u8> = vec![0u8; 1024];
+        rom[0..2].copy_from_slice(&0xAA55u16.to_le_bytes());
+        rom[2..4].copy_from_slice(&2u16.to_le_bytes()); // 2 * 512B
+        rom[4..6].copy_from_slice(&0x0EF1u16.to_le_bytes()); // EFI signature
+        rom[6..8].copy_from_slice(&11u16.to_le_bytes()); // EFI_IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
+        rom[8..10].copy_from_slice(&0x8664u16.to_le_bytes()); // X64
+        rom[24..26].copy_from_slice(&0x40u16.to_le_bytes()); // PCIR offset
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x44..0x46].copy_from_slice(&0x10DEu16.to_le_bytes());
+        rom[0x46..0x48].copy_from_slice(&0x2C05u16.to_le_bytes());
+        rom[0x4A..0x4C].copy_from_slice(&0x18u16.to_le_bytes());
+        rom[0x50..0x52].copy_from_slice(&2u16.to_le_bytes());
+        rom[0x54] = 0x03; // CodeType = EFI
+        rom[0x55] = 0x80; // Last image
+        fs::create_dir_all(state_dir.join("roms")).expect("mkdir roms");
+        fs::write(state_dir.join("roms/0000:01:00.0.rom"), &rom).expect("write rom");
+
+        let hook: SimulatedLaunchHook = Arc::new(|_profile: &OsProfile, generation: u64| {
+            let param: &str = "0:0x10000:0x40000:1,1:0x800000:0x800000:0,2:0x40000000:0x1e000000:0,3:0x5f000000:0x80000:2,4:0x5f100000:0x2000:4,5:0x5f102000:0x3000:5,6:0x5f140000:0x44000:5,7:0x5f190000:0x1000:6";
+            let pools: Vec<RegisteredHostPool> = parse_kernel_ram_pools_param(param)?;
+            let cpus: Vec<PartitionCpu> = vec![PartitionCpu {
+                linux_cpu_id: 1,
+                apic_id: 1,
+                acpi_uid: 0,
+                package_id: 0,
+                core_id: 1,
+            }];
+            let pci_roots: Vec<PciRootBridge> = vec![PciRootBridge {
+                segment: 0,
+                start_bus: 1,
+                end_bus: 1,
+                acpi_uid: 1,
+                ecam_base_bus0: 0xB000_0000,
+                osc_granted_control_mask: 0x15,
+                mmio_windows: vec![PciApertureWindow {
+                    base: 0xFE60_0000,
+                    length: 0x0020_0000,
+                    space: MemorySpaceKind::Mem32,
+                }],
+            }];
+            let devices: Vec<PciLease> = vec![PciLease {
+                segment: 0,
+                bus: 1,
+                devfn: 0,
+                iommu_group: 3,
+                class_code: Some(0x030000),
+                bars: vec![DeviceBar {
+                    base: 0xFE60_0000,
+                    length: 0x4000,
+                    space: MemorySpaceKind::Mem32,
+                }],
+            }];
+            let pools_map: BTreeMap<u32, PhysicalRange> = pools
+                .iter()
+                .map(|p: &RegisteredHostPool| (p.pool_id, p.range))
+                .collect();
+            let mut groups: BTreeMap<u32, BTreeSet<(u16, u8, u8)>> =
+                BTreeMap::<u32, BTreeSet<(u16, u8, u8)>>::new();
+            groups.insert(3, BTreeSet::from([(0u16, 1u8, 0u8)]));
+            let sim_kernel: SimulatedKernelSession = SimulatedKernelSession::new(groups, pools_map);
+            let spec: NativeLaunchSpec = build_launch_spec_from_pools(
+                cpus,
+                HashMap::<(u32, u32), u32>::new(),
+                pools,
+                pci_roots,
+                devices,
+                Vec::new(),
+                Vec::new(),
+                generation,
+            )?;
+            Ok((spec, sim_kernel))
+        });
+
+        let fake_ops: crate::display_handoff::tests::FakeDisplayHandoffOps =
+            crate::display_handoff::tests::FakeDisplayHandoffOps::arch_nvidia_workstation();
+        let events: Arc<Mutex<Vec<String>>> = Arc::clone(&fake_ops.events);
+        let handoff_factory: SimulatedDisplayHandoffFactory = Arc::new(move || {
+            (
+                Box::new(fake_ops.clone()),
+                crate::display_handoff::tests::FakeDisplayHandoffOps::fast_config(),
+            )
+        });
+
+        let backend: NativeBackend = NativeBackend::with_paths(Some(fw_dir), Some(state_dir))
+            .with_single_gpu_handoff(true)
+            .with_simulated_hook(hook)
+            .with_simulated_handoff_factory(handoff_factory);
+
+        let mut profile: OsProfile = test_profile("stage19-handoff-reboot");
+        profile.resources.gpu_pci_address = Some(String::from("0000:01:00.0"));
+        profile.resources.single_gpu_handoff = true;
+        profile.display.mode = DisplayMode::Direct;
+
+        backend
+            .start(&profile, None)
+            .await
+            .expect("start single-GPU handoff");
+        assert_eq!(
+            backend
+                .status("stage19-handoff-reboot")
+                .await
+                .expect("status 1")
+                .state,
+            InstanceState::Running
+        );
+
+        // Reboot guest: GDM MUST NOT be restarted between generation 1 and generation 2!
+        backend
+            .reboot("stage19-handoff-reboot")
+            .await
+            .expect("reboot");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let mid_events: Vec<String> = events.lock().expect("lock").clone();
+            assert_eq!(
+                mid_events
+                    .iter()
+                    .filter(|e: &&String| e.as_str() == "stop_unit:gdm.service")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                mid_events
+                    .iter()
+                    .filter(|e: &&String| e.as_str() == "start_unit:gdm.service")
+                    .count(),
+                0,
+                "GDM must stay paused across guest reboot"
+            );
+        }
+
+        // Final stop: GDM & NVIDIA modules restore cleanly exactly once!
+        backend
+            .stop("stage19-handoff-reboot", ShutdownMode::Force)
+            .await
+            .expect("stop");
+        let final_events: Vec<String> = events.lock().expect("lock").clone();
+        assert_eq!(
+            final_events
+                .iter()
+                .filter(|e: &&String| e.as_str() == "stop_unit:gdm.service")
+                .count(),
+            1
+        );
+        assert_eq!(
+            final_events
+                .iter()
+                .filter(|e: &&String| e.as_str() == "start_unit:gdm.service")
+                .count(),
+            1
+        );
+        assert_eq!(
+            final_events.last().map(String::as_str),
+            Some("start_unit:gdm.service")
         );
 
         let _ = fs::remove_dir_all(&root);

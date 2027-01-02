@@ -19,14 +19,14 @@ ProtectHome=read-only
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectKernelTunables=no
-ReadWritePaths=-/sys/devices -/sys/bus/pci/drivers -/sys/bus/acpi/drivers -/sys/bus/platform/drivers
+ReadWritePaths=-/sys/devices -/sys/bus/pci/drivers -/sys/bus/acpi/drivers -/sys/bus/platform/drivers -/sys/class/vtconsole
 
 DevicePolicy=closed
 DeviceAllow=char-misc rw
 DeviceAllow=/dev/sidekernel rw
 DeviceAllow=/dev/mem rw
 
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_SYS_MODULE CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 
 [Install]
 WantedBy=multi-user.target

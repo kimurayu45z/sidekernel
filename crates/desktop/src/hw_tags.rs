@@ -71,13 +71,20 @@ fn format_hw_parts(
     let cpu_text: String = format!("{} {}", rec.cpu_count, s.cpus_unit);
     let mem_text: String = format!("{} GiB", rec.memory_mib / 1024);
     let gpu_text: String = match &rec.gpu_pci_address {
-        Some(addr) => state
-            .inventory
-            .gpus
-            .iter()
-            .find(|g: &&GpuDevice| &g.pci_address == addr)
-            .map(|g: &GpuDevice| g.vendor_name.clone())
-            .unwrap_or_else(|| addr.clone()),
+        Some(addr) => {
+            let vendor: String = state
+                .inventory
+                .gpus
+                .iter()
+                .find(|g: &&GpuDevice| &g.pci_address == addr)
+                .map(|g: &GpuDevice| g.vendor_name.clone())
+                .unwrap_or_else(|| addr.clone());
+            if rec.single_gpu_handoff {
+                format!("{vendor} ({})", s.handoff_tag)
+            } else {
+                vendor
+            }
+        }
         None => s.virtual_display.to_string(),
     };
     (cpu_text, mem_text, gpu_text)

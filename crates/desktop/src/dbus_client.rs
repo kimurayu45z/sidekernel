@@ -52,6 +52,8 @@ pub enum ReadinessIssue {
     FirmwareMissing,
     /// `sidekerneld` was started without `--allow-live-hardware`.
     LiveHardwareDisabled,
+    /// `sidekerneld` was started without `--allow-single-gpu-handoff`.
+    SingleGpuHandoffDisabled,
 }
 
 /// Snapshot of `sidekerneld`'s live readiness returned over `org.sidekernel.Manager1`.
@@ -62,6 +64,7 @@ pub struct DaemonReadiness {
     pub kernel_device_ready: bool,
     pub firmware_bundle_ready: bool,
     pub live_hardware_allowed: bool,
+    pub single_gpu_handoff_allowed: bool,
     pub active_profile_id: Option<String>,
     pub error_detail: Option<String>,
 }
@@ -75,6 +78,7 @@ impl DaemonReadiness {
             kernel_device_ready: false,
             firmware_bundle_ready: false,
             live_hardware_allowed: false,
+            single_gpu_handoff_allowed: false,
             active_profile_id: None,
             error_detail: detail,
         }
@@ -82,6 +86,15 @@ impl DaemonReadiness {
 
     /// Returns the highest-priority issue blocking real bare-metal execution, or `None` when ready.
     pub fn blocking_issue(&self) -> Option<ReadinessIssue> {
+        self.blocking_issue_for_profile(false)
+    }
+
+    /// Returns the highest-priority blocking issue, additionally checking `--allow-single-gpu-handoff`
+    /// when `requires_single_gpu_handoff` is `true`.
+    pub fn blocking_issue_for_profile(
+        &self,
+        requires_single_gpu_handoff: bool,
+    ) -> Option<ReadinessIssue> {
         if !self.connected {
             return Some(ReadinessIssue::DaemonUnreachable);
         }
@@ -96,6 +109,9 @@ impl DaemonReadiness {
         }
         if !self.live_hardware_allowed {
             return Some(ReadinessIssue::LiveHardwareDisabled);
+        }
+        if requires_single_gpu_handoff && !self.single_gpu_handoff_allowed {
+            return Some(ReadinessIssue::SingleGpuHandoffDisabled);
         }
         None
     }
@@ -218,6 +234,10 @@ impl DaemonClient {
             .call_manager("LiveHardwareAllowed", &())
             .await
             .unwrap_or(false);
+        let single_gpu_handoff_allowed: bool = self
+            .call_manager("SingleGpuHandoffAllowed", &())
+            .await
+            .unwrap_or(false);
         let active_raw: String = self
             .call_manager("ActiveProfileId", &())
             .await
@@ -234,6 +254,7 @@ impl DaemonClient {
             kernel_device_ready,
             firmware_bundle_ready,
             live_hardware_allowed,
+            single_gpu_handoff_allowed,
             active_profile_id,
             error_detail: None,
         }
@@ -437,6 +458,7 @@ mod tests {
             kernel_device_ready: true,
             firmware_bundle_ready: true,
             live_hardware_allowed: true,
+            single_gpu_handoff_allowed: false,
             active_profile_id: None,
             error_detail: None,
         };
@@ -482,6 +504,15 @@ mod tests {
         };
         assert_eq!(ready.blocking_issue(), None);
         assert!(ready.is_launch_ready());
+        assert_eq!(
+            ready.blocking_issue_for_profile(true),
+            Some(ReadinessIssue::SingleGpuHandoffDisabled)
+        );
+        let ready_handoff: DaemonReadiness = DaemonReadiness {
+            single_gpu_handoff_allowed: true,
+            ..ready
+        };
+        assert_eq!(ready_handoff.blocking_issue_for_profile(true), None);
     }
 
     #[test]
@@ -498,6 +529,7 @@ mod tests {
                 memory_mib: 16_384,
                 gpu_pci_address: Some(String::from("0000:06:00.0")),
                 extra_pci_addresses: Vec::new(),
+                single_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: true,
             },

@@ -23,6 +23,7 @@ pub struct DisplayView {
     pub root: gtk4::Stack,
     desktop_stack: gtk4::Stack,
     picture: gtk4::Picture,
+    switch_btn: gtk4::Button,
     last_frame_size: Rc<RefCell<(u32, u32)>>,
     has_frame: Rc<Cell<bool>>,
     input_grabbed: Rc<Cell<bool>>,
@@ -152,11 +153,18 @@ impl DisplayView {
             root,
             desktop_stack,
             picture,
+            switch_btn,
             last_frame_size,
             has_frame,
             input_grabbed,
             on_grab_changed,
         }
+    }
+
+    /// Shows or hides the Direct Mode "Switch to Desktop Mode" button (`R44-P1-02`: hidden for
+    /// Single-GPU Handoff profiles where Desktop Mode is unavailable).
+    pub fn set_allow_desktop_switch(&self, allow: bool) {
+        self.switch_btn.set_visible(allow);
     }
 
     /// Resets any stale frame from a previous session so Desktop Mode awaits a fresh stream.

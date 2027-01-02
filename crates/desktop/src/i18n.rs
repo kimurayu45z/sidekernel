@@ -109,6 +109,10 @@ pub struct Strings {
     pub banner_kernel_missing: &'static str,
     pub banner_firmware_missing: &'static str,
     pub banner_live_disabled: &'static str,
+    pub banner_handoff_disabled: &'static str,
+    pub handoff_tag: &'static str,
+    pub handoff_confirm_heading: &'static str,
+    pub handoff_confirm_body: &'static str,
 }
 
 /// Returns the localized string table for `locale`.
@@ -189,6 +193,10 @@ pub fn strings(locale: Locale) -> Strings {
             banner_kernel_missing: "/dev/sidekernel is not loaded",
             banner_firmware_missing: "Firmware bundle missing",
             banner_live_disabled: "Live hardware execution disabled in sidekerneld",
+            banner_handoff_disabled: "Single-GPU Handoff disabled in sidekerneld",
+            handoff_tag: "Handoff",
+            handoff_confirm_heading: "Hand Off Display to Guest?",
+            handoff_confirm_body: "GNOME will pause while this OS uses the GPU directly and resume when it shuts down.",
         },
         Locale::Ja => Strings {
             app_name: "SideKernel",
@@ -265,6 +273,10 @@ pub fn strings(locale: Locale) -> Strings {
             banner_kernel_missing: "/dev/sidekernel が未ロードです",
             banner_firmware_missing: "ファームウェアが見つかりません",
             banner_live_disabled: "sidekerneld のハードウェア実行が無効です",
+            banner_handoff_disabled: "sidekerneld の Single-GPU Handoff が無効です",
+            handoff_tag: "ハンドオフ",
+            handoff_confirm_heading: "ディスプレイをゲストへ切り替えますか?",
+            handoff_confirm_body: "この OS が GPU を専有する間 GNOME を一時停止し、終了後に自動で復帰します。",
         },
     }
 }
@@ -311,7 +323,7 @@ mod tests {
     fn localized_tables_have_no_empty_labels_or_fullwidth_parens() {
         for loc in [Locale::En, Locale::Ja] {
             let s: Strings = strings(loc);
-            let fields: [&str; 29] = [
+            let fields: [&str; 33] = [
                 s.app_name,
                 s.setup_title,
                 s.launch,
@@ -341,6 +353,10 @@ mod tests {
                 s.banner_kernel_missing,
                 s.banner_firmware_missing,
                 s.banner_live_disabled,
+                s.banner_handoff_disabled,
+                s.handoff_tag,
+                s.handoff_confirm_heading,
+                s.handoff_confirm_body,
             ];
             for field in fields {
                 assert!(!field.is_empty());

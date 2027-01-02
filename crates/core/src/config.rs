@@ -191,6 +191,7 @@ mod tests {
                 memory_mib: 16_384,
                 gpu_pci_address: Some(String::from("0000:01:00.0")),
                 extra_pci_addresses: Vec::new(),
+                single_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: true,
             },

@@ -317,6 +317,8 @@ fn main() {
             identity_map_gib: 8,
             extra_kstg_blobs: &extra_blobs,
             gpu_rom_override: None,
+            single_gpu_handoff: false,
+            primary_gpu_token: None,
         })
         .expect("NativePartitionSession::launch_live failed");
 

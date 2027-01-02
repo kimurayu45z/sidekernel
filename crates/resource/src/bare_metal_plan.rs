@@ -107,6 +107,11 @@ pub struct BareMetalPreflightReport {
     pub cmdline_audit: CmdlineAudit,
     pub host_primary_gpu: Option<GpuDevice>,
     pub guest_gpu: Option<GpuDevice>,
+    /// `true` when the host has exactly 1 passthrough-eligible GPU and `guest_gpu` is selected
+    /// via Single-GPU Handoff mode (suspending host GNOME / GPU driver while the second OS runs).
+    pub single_gpu_handoff_eligible: bool,
+    /// `true` when a staged clean VBIOS Option ROM exists at `/var/lib/sidekernel/roms/<bdf>.rom`.
+    pub single_gpu_rom_staged: bool,
     pub guest_gpu_group_endpoints: Vec<String>,
     pub unmounted_disks: Vec<StorageDevice>,
     pub usb_controllers: Vec<UsbControllerDevice>,
@@ -605,6 +610,8 @@ pub fn build_preflight_report_with_options(
         .find(|g: &&GpuDevice| g.is_primary_host_gpu)
         .cloned();
 
+    let single_gpu_handoff_eligible: bool = inventory.single_gpu_handoff_candidate().is_some();
+
     let guest_gpu: Option<GpuDevice> = match requested_gpu_bdf {
         Some(bdf) => inventory
             .gpus
@@ -612,10 +619,18 @@ pub fn build_preflight_report_with_options(
             .find(|g: &&GpuDevice| g.pci_address.eq_ignore_ascii_case(bdf))
             .cloned(),
         None => inventory
-            .gpus
-            .iter()
-            .find(|g: &&GpuDevice| !g.is_primary_host_gpu && g.passthrough_eligible)
+            .recommended_dedicated_gpu()
+            .or_else(|| inventory.single_gpu_handoff_candidate())
             .cloned(),
+    };
+
+    let single_gpu_rom_staged: bool = if single_gpu_handoff_eligible && let Some(ref g) = guest_gpu
+    {
+        Path::new("/var/lib/sidekernel/roms")
+            .join(format!("{}.rom", g.pci_address))
+            .is_file()
+    } else {
+        false
     };
 
     let guest_gpu_group_endpoints: Vec<String> = guest_gpu
@@ -714,6 +729,8 @@ pub fn build_preflight_report_with_options(
         cmdline_audit,
         host_primary_gpu,
         guest_gpu,
+        single_gpu_handoff_eligible,
+        single_gpu_rom_staged,
         guest_gpu_group_endpoints,
         unmounted_disks,
         usb_controllers,

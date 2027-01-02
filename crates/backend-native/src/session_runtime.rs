@@ -52,7 +52,8 @@ use sidekernel_payload::{
 use crate::control_plane::{
     ControlPlaneTickOutcome, PartitionControlPlane, RESET_PAGE_SIZE, ResetHostState,
 };
-use crate::host_driver::HostDriverUnbindGuard;
+use crate::display_handoff::SingleGpuHandoffToken;
+use crate::host_driver::{HostDriverUnbindGuard, PrimaryGpuPolicy};
 use crate::kstg_bundle::{KstgBundleExtras, build_partition_kstg_image};
 use crate::{
     RegisteredHostPool, StagedPartitionArtifacts, UapiLeasePlan, build_uapi_lease_plan,
@@ -580,8 +581,15 @@ pub struct LiveSessionLaunchConfig<'a> {
     pub identity_map_gib: u64,
     pub extra_kstg_blobs: &'a [KstgBlob],
     /// Optional explicit GPU PCIe Option ROM `.rom` override (`--gpu-rom`); when `None`, live
-    /// bare-metal sessions automatically read `/sys/bus/pci/devices/<bdf>/rom` after host driver unbind.
+    /// bare-metal sessions check `<state_dir>/roms/<bdf>.rom` and then fall back to reading
+    /// `/sys/bus/pci/devices/<bdf>/rom` after host driver unbind.
     pub gpu_rom_override: Option<&'a Path>,
+    /// True when running in Single-GPU Handoff mode (enforces fail-closed UEFI GOP Option ROM
+    /// validation before `SK_ADD_PCI` / `SK_START` so the sole monitor is never left dark).
+    pub single_gpu_handoff: bool,
+    /// Sealed authorization token minted by [`crate::display_handoff::HostDisplayHandoffGuard`]
+    /// permitting `HostDriverUnbindGuard` to unbind the single `boot_vga == 1` GPU.
+    pub primary_gpu_token: Option<&'a SingleGpuHandoffToken>,
 }
 
 impl NativePartitionSession<SimulatedKernelSession, NoopSharedMemory> {
@@ -608,6 +616,8 @@ impl NativePartitionSession<SimulatedKernelSession, NoopSharedMemory> {
             identity_map_gib: 8,
             extra_kstg_blobs: &[],
             gpu_rom_override: None,
+            single_gpu_handoff: false,
+            primary_gpu_token: None,
         };
         NativePartitionSession::launch_with_transport(live_cfg, kernel_session, NoopSharedMemory)
     }
@@ -618,8 +628,12 @@ impl NativePartitionSession<LinuxDeviceKernelSession, MappedDevMemSharedMemory> 
     /// for hot `SKCK` + `SKRS` control pages) to launch a live bare-metal partition managed
     /// directly by `kernel/sidekernel.ko` and `PartitionControlPlane`.
     pub fn launch_live(cfg: LiveSessionLaunchConfig<'_>) -> Result<Self, CoreError> {
+        let primary_policy: PrimaryGpuPolicy<'_> = match cfg.primary_gpu_token {
+            Some(tok) => PrimaryGpuPolicy::AuthorizedSingleGpu(tok),
+            None => PrimaryGpuPolicy::Forbid,
+        };
         let host_driver_guard: HostDriverUnbindGuard =
-            HostDriverUnbindGuard::acquire_for_plan(cfg.plan)?;
+            HostDriverUnbindGuard::acquire_for_plan_with_policy(cfg.plan, primary_policy)?;
         let kernel_session: LinuxDeviceKernelSession = LinuxDeviceKernelSession::open_default()
             .map_err(|e| {
                 CoreError::InvalidConfig(format!("failed to open /dev/sidekernel: {e}"))
@@ -723,14 +737,16 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
             None
         };
 
-        // Stage 16: Capture & sanitize GPU UEFI GOP Option ROMs strictly AFTER HostDriverUnbindGuard
-        // has detached host GPU drivers and BEFORE SK_ADD_PCI runs FLR!
+        // Stage 16 & Stage 19 (`R43-P0-03`): Capture & sanitize GPU UEFI GOP Option ROMs strictly
+        // AFTER HostDriverUnbindGuard has detached host GPU drivers and BEFORE SK_ADD_PCI runs FLR!
         let (pci_rom_placements, pci_rom_blobs): (Vec<PciOptionRomPlacement>, Vec<KstgBlob>) =
             resolve_and_stage_gpu_option_roms(
                 fw_pool_opt,
                 cfg.plan,
+                cfg.state_dir,
                 cfg.hob_layout.graphics.is_some(),
                 shared_mem.is_live(),
+                cfg.single_gpu_handoff,
                 cfg.gpu_rom_override,
             )?;
 
@@ -1158,6 +1174,16 @@ impl<T: KernelSessionTransport, M: SharedMemoryTransport> NativePartitionSession
         ResetHostState::from_u32(raw)
     }
 
+    /// Returns `true` if the underlying kernel session entered `Quarantined` state or the host
+    /// driver unbind guard was disarmed during failed teardown (`R43-P0-02`).
+    pub fn is_quarantined(&self) -> bool {
+        self.kernel_session.session_state() == SessionState::Quarantined
+            || self
+                .host_driver_guard
+                .as_ref()
+                .is_some_and(HostDriverUnbindGuard::is_disarmed)
+    }
+
     /// Number of active NVRAM variables committed on teardown, if completed.
     pub fn committed_nvram_var_count(&self) -> Option<usize> {
         self.committed_nvram_var_count
@@ -1262,11 +1288,22 @@ fn read_sysfs_pci_option_rom(bdf: &str) -> Result<Vec<u8>, CoreError> {
 
 /// Resolves, sanitizes, and lays out GPU UEFI GOP Option ROMs into `< 4 GiB` `fw_pool + 8 MiB`
 /// (`PCI_ROM_STAGE_OFFSET_IN_FW_POOL`) for `"SKOR"` v1 HOB delivery (`SideKernelPciRomDxe`).
+///
+/// 3-tier resolution (`R43-P0-03`):
+/// 1. Explicit `--gpu-rom <path>` override (`gpu_rom_override`)
+/// 2. Staged VBIOS dump at `<state_dir>/roms/<canonical_bdf>.rom`
+/// 3. Live sysfs `/sys/bus/pci/devices/<bdf>/rom` (when `is_live == true`)
+///
+/// When `single_gpu_handoff == true`, fails closed BEFORE `SK_ADD_PCI` / `SK_START` if no valid
+/// X64 UEFI GOP Option ROM can be staged, allowing `HostDisplayHandoffGuard` to restore GNOME.
+#[allow(clippy::too_many_arguments)]
 fn resolve_and_stage_gpu_option_roms(
     fw_pool_opt: Option<sidekernel_partition::PhysicalRange>,
     plan: &PartitionPlan,
+    state_dir: &Path,
     has_bochs_graphics_hob: bool,
     is_live: bool,
+    single_gpu_handoff: bool,
     gpu_rom_override: Option<&Path>,
 ) -> Result<(Vec<PciOptionRomPlacement>, Vec<KstgBlob>), CoreError> {
     if has_bochs_graphics_hob {
@@ -1284,12 +1321,17 @@ fn resolve_and_stage_gpu_option_roms(
                 path.display()
             )));
         }
+        if single_gpu_handoff {
+            return Err(CoreError::InvalidConfig(String::from(
+                "Single-GPU Handoff requires a leased PCI Display Controller (class 0x03)",
+            )));
+        }
         return Ok((Vec::new(), Vec::new()));
     }
     let Some(fw_pool) = fw_pool_opt else {
-        if gpu_rom_override.is_some() {
+        if gpu_rom_override.is_some() || single_gpu_handoff {
             return Err(CoreError::InvalidConfig(String::from(
-                "cannot stage --gpu-rom without a >= 128 MiB < 4 GiB firmware RAM pool",
+                "cannot stage GPU UEFI GOP Option ROM without a >= 128 MiB < 4 GiB firmware RAM pool",
             )));
         }
         return Ok((Vec::new(), Vec::new()));
@@ -1309,9 +1351,12 @@ fn resolve_and_stage_gpu_option_roms(
             dev.devfn >> 3,
             dev.devfn & 0x7
         );
+        let staged_rom_path: PathBuf = state_dir.join("roms").join(format!("{bdf}.rom"));
+        let mut from_explicit_file: bool = false;
         let raw_opt: Option<Vec<u8>> = if idx == 0
             && let Some(override_path) = gpu_rom_override
         {
+            from_explicit_file = true;
             let raw: Vec<u8> = fs::read(override_path).map_err(|e: std::io::Error| {
                 CoreError::InvalidConfig(format!(
                     "failed to read --gpu-rom {}: {e}",
@@ -1319,11 +1364,26 @@ fn resolve_and_stage_gpu_option_roms(
                 ))
             })?;
             Some(raw)
+        } else if staged_rom_path.is_file() {
+            from_explicit_file = true;
+            let raw: Vec<u8> = fs::read(&staged_rom_path).map_err(|e: std::io::Error| {
+                CoreError::InvalidConfig(format!(
+                    "failed to read staged GPU Option ROM {}: {e}",
+                    staged_rom_path.display()
+                ))
+            })?;
+            Some(raw)
         } else if is_live {
             match read_sysfs_pci_option_rom(&bdf) {
                 Ok(raw) => Some(raw),
                 Err(err) => {
-                    // R38-P2-02: Non-fatal on live bare metal (Windows WDDM still initializes GPU),
+                    if single_gpu_handoff {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "Single-GPU Handoff requires a valid UEFI GOP Option ROM for {bdf}, but sysfs ROM read failed ({err}); stage a clean VBIOS dump at {} or pass --gpu-rom <path>",
+                            staged_rom_path.display()
+                        )));
+                    }
+                    // R38-P2-02: Non-fatal on multi-GPU live bare metal (Windows WDDM still initializes GPU),
                     // but emit a clear operational diagnostic suggesting `--gpu-rom`.
                     eprintln!(
                         "[sidekernel-pci-rom] WARN: automatic sysfs Option ROM capture failed for {bdf}: {err} (continuing without UEFI GOP Option ROM; pass --gpu-rom <path> for early display)"
@@ -1332,6 +1392,12 @@ fn resolve_and_stage_gpu_option_roms(
                 }
             }
         } else {
+            if single_gpu_handoff {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Single-GPU Handoff requires a valid UEFI GOP Option ROM for {bdf}; stage a clean VBIOS dump at {} or pass --gpu-rom <path>",
+                    staged_rom_path.display()
+                )));
+            }
             None
         };
 
@@ -1342,9 +1408,15 @@ fn resolve_and_stage_gpu_option_roms(
         let sanitized: SanitizedPciOptionRom = match sanitize_efi_pci_option_rom(&raw) {
             Ok(s) => s,
             Err(err) => {
-                if idx == 0 && gpu_rom_override.is_some() {
+                if from_explicit_file {
                     return Err(CoreError::InvalidConfig(format!(
-                        "invalid --gpu-rom image: {err}"
+                        "invalid GPU Option ROM image for {bdf}: {err}"
+                    )));
+                }
+                if single_gpu_handoff {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "Single-GPU Handoff rejected boot_vga sysfs Option ROM for {bdf} ({err}); stage a clean VBIOS dump at {} or pass --gpu-rom <path>",
+                        staged_rom_path.display()
                     )));
                 }
                 eprintln!(
@@ -2058,6 +2130,8 @@ mod tests {
                     identity_map_gib: 8,
                     extra_kstg_blobs: &[],
                     gpu_rom_override: None,
+                    single_gpu_handoff: false,
+                    primary_gpu_token: None,
                 },
                 kernel_session,
                 shared_mem,
@@ -2251,8 +2325,16 @@ mod tests {
 
         let fw_pool: sidekernel_partition::PhysicalRange = plan.ram[0];
         let (placements, blobs): (Vec<PciOptionRomPlacement>, Vec<KstgBlob>) =
-            resolve_and_stage_gpu_option_roms(Some(fw_pool), &plan, false, false, Some(&rom_path))
-                .expect("stage explicit --gpu-rom");
+            resolve_and_stage_gpu_option_roms(
+                Some(fw_pool),
+                &plan,
+                &root,
+                false,
+                false,
+                false,
+                Some(&rom_path),
+            )
+            .expect("stage explicit --gpu-rom");
         assert_eq!(placements.len(), 1);
         assert_eq!(blobs.len(), 1);
         assert_eq!(
@@ -2260,6 +2342,44 @@ mod tests {
             fw_pool.base + PCI_ROM_STAGE_OFFSET_IN_FW_POOL
         );
         assert_eq!(placements[0].rom_byte_len, 1024);
+
+        // Stage 19 (`R43-P0-03`): Single-GPU Handoff fails closed when no Option ROM exists,
+        // and automatically resolves Tier 2 `<state_dir>/roms/<bdf>.rom` once staged!
+        let missing_err: CoreError = resolve_and_stage_gpu_option_roms(
+            Some(fw_pool),
+            &plan,
+            &root,
+            false,
+            false,
+            true,
+            None,
+        )
+        .expect_err("Single-GPU Handoff must fail closed without valid UEFI GOP Option ROM");
+        assert!(missing_err.to_string().contains("Single-GPU Handoff"));
+
+        let roms_dir: PathBuf = root.join("roms");
+        fs::create_dir_all(&roms_dir).expect("mkdir roms");
+        let bdf: String = format!(
+            "{:04x}:{:02x}:{:02x}.{}",
+            plan.devices[0].segment,
+            plan.devices[0].bus,
+            plan.devices[0].devfn >> 3,
+            plan.devices[0].devfn & 0x7
+        );
+        fs::copy(&rom_path, roms_dir.join(format!("{bdf}.rom"))).expect("stage tier2 rom");
+        let (tier2_placements, tier2_blobs): (Vec<PciOptionRomPlacement>, Vec<KstgBlob>) =
+            resolve_and_stage_gpu_option_roms(
+                Some(fw_pool),
+                &plan,
+                &root,
+                false,
+                false,
+                true,
+                None,
+            )
+            .expect("Tier 2 staged ROM must satisfy Single-GPU Handoff");
+        assert_eq!(tier2_placements.len(), 1);
+        assert_eq!(tier2_blobs.len(), 1);
 
         let elf_bytes: Vec<u8> = sidekernel_payload::build_spec_valid_universal_payload_elf(
             0x4000_0000,
