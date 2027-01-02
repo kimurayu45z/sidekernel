@@ -110,31 +110,32 @@ pub fn present_preferences(
         compute_group.add(&mem_row);
 
         // GPU selector:
-        // - Multi-GPU hosts (>= 2 GPUs): Virtual Display + assignable secondary GPUs (boot_vga protected).
-        // - Single-GPU hosts (1 eligible GPU): Virtual Display + Single-GPU Handoff mode.
+        // Always offers Virtual Display, every assignable secondary GPU (zero DM bounce), AND
+        // the host's primary (`boot_vga=1`) GPU via Primary GPU Handoff (suspends GNOME on 1-GPU
+        // hosts, or switches GNOME onto a remaining secondary KMS GPU on 2+ GPU hosts!).
         let mut gpu_labels: Vec<String> = vec![s.virtual_display.to_string()];
         let mut gpu_options: Vec<(Option<String>, bool)> = vec![(None, false)];
         let mut selected_gpu_idx: u32 = 0;
 
-        if let Some(sole_gpu) = state.inventory.single_gpu_handoff_candidate() {
-            if prof.resources.single_gpu_handoff
-                && prof.resources.gpu_pci_address.as_deref() == Some(sole_gpu.pci_address.as_str())
+        for gpu in assignable_gpus(&state.inventory) {
+            let g: &GpuDevice = gpu;
+            if !prof.resources.primary_gpu_handoff
+                && prof.resources.gpu_pci_address.as_deref() == Some(g.pci_address.as_str())
             {
                 selected_gpu_idx = gpu_labels.len() as u32;
             }
-            gpu_labels.push(format!("{} ({})", sole_gpu.display_name, s.handoff_tag));
-            gpu_options.push((Some(sole_gpu.pci_address.clone()), true));
-        } else {
-            for gpu in assignable_gpus(&state.inventory) {
-                let g: &GpuDevice = gpu;
-                if !prof.resources.single_gpu_handoff
-                    && prof.resources.gpu_pci_address.as_deref() == Some(g.pci_address.as_str())
-                {
-                    selected_gpu_idx = gpu_labels.len() as u32;
-                }
-                gpu_labels.push(g.display_name.clone());
-                gpu_options.push((Some(g.pci_address.clone()), false));
+            gpu_labels.push(g.display_name.clone());
+            gpu_options.push((Some(g.pci_address.clone()), false));
+        }
+        if let Some(primary_gpu) = state.inventory.primary_gpu_handoff_candidate() {
+            if prof.resources.primary_gpu_handoff
+                && prof.resources.gpu_pci_address.as_deref()
+                    == Some(primary_gpu.pci_address.as_str())
+            {
+                selected_gpu_idx = gpu_labels.len() as u32;
             }
+            gpu_labels.push(format!("{} ({})", primary_gpu.display_name, s.handoff_tag));
+            gpu_options.push((Some(primary_gpu.pci_address.clone()), true));
         }
         let gpu_label_refs: Vec<&str> = gpu_labels.iter().map(|v: &String| v.as_str()).collect();
         let gpu_model: gtk4::StringList = gtk4::StringList::new(&gpu_label_refs);
@@ -172,21 +173,31 @@ pub fn present_preferences(
 
         let disp_group: adw::PreferencesGroup = adw::PreferencesGroup::new();
         let mode_list: gtk4::StringList = gtk4::StringList::new(&[s.mode_desktop, s.mode_direct]);
-        let (has_dedicated_gpu, is_handoff): (bool, bool) = gpu_options
+        let (selected_addr_opt, is_handoff): (Option<String>, bool) = gpu_options
             .get(selected_gpu_idx as usize)
-            .map(|(addr, handoff): &(Option<String>, bool)| (addr.is_some(), *handoff))
-            .unwrap_or((false, false));
-        let cur_mode_idx: u32 =
-            if is_handoff || (has_dedicated_gpu && prof.display.mode == DisplayMode::Direct) {
-                1
-            } else {
-                0
-            };
+            .cloned()
+            .unwrap_or((None, false));
+        let has_dedicated_gpu: bool = selected_addr_opt.is_some();
+        let has_fallback_gpu: bool = is_handoff
+            && selected_addr_opt.as_deref().is_some_and(|bdf: &str| {
+                state
+                    .inventory
+                    .host_display_fallback_gpu(bdf, &prof.resources.extra_pci_addresses)
+                    .is_some()
+            });
+        let must_lock_direct: bool = is_handoff && !has_fallback_gpu;
+        let cur_mode_idx: u32 = if must_lock_direct
+            || (has_dedicated_gpu && prof.display.mode == DisplayMode::Direct)
+        {
+            1
+        } else {
+            0
+        };
         let disp_mode_row: adw::ComboRow = adw::ComboRow::builder()
             .title(s.pref_display_mode)
             .model(&mode_list)
             .selected(cur_mode_idx)
-            .sensitive(has_dedicated_gpu && !is_handoff)
+            .sensitive(has_dedicated_gpu && !must_lock_direct)
             .build();
         disp_group.add(&disp_mode_row);
 
@@ -263,22 +274,31 @@ pub fn present_preferences(
         // Keep Display Mode and Autostart strictly consistent with the chosen GPU policy:
         // - Virtual Display: Desktop Mode only, Autostart allowed.
         // - Multi-GPU Secondary: Desktop or Direct Mode, Autostart allowed.
-        // - Single-GPU Handoff: Direct Mode locked, Autostart disabled (prevents GNOME login kill loop).
+        // - Primary GPU Handoff (no fallback GPU): Direct Mode locked, Autostart disabled.
+        // - Primary GPU Handoff (with fallback KMS GPU): Direct default (Desktop also allowed
+        //   since GNOME resumes on the secondary GPU), Autostart disabled (avoids login DM bounce).
         {
             let mode_row_ref: adw::ComboRow = disp_mode_row.clone();
             let auto_row_ref: adw::SwitchRow = autostart_row.clone();
             let options_ref: Vec<(Option<String>, bool)> = gpu_options.clone();
+            let inv_ref = std::sync::Arc::clone(&state.inventory);
+            let extra_bdfs_ref: Vec<String> = prof.resources.extra_pci_addresses.clone();
             gpu_row.connect_selected_notify(move |row: &adw::ComboRow| {
-                let (has_gpu, handoff): (bool, bool) = options_ref
+                let (addr_opt, handoff): (Option<String>, bool) = options_ref
                     .get(row.selected() as usize)
-                    .map(|(addr, h): &(Option<String>, bool)| (addr.is_some(), *h))
-                    .unwrap_or((false, false));
+                    .cloned()
+                    .unwrap_or((None, false));
                 if handoff {
+                    let has_fallback: bool = addr_opt.as_deref().is_some_and(|bdf: &str| {
+                        inv_ref
+                            .host_display_fallback_gpu(bdf, &extra_bdfs_ref)
+                            .is_some()
+                    });
                     mode_row_ref.set_selected(1);
-                    mode_row_ref.set_sensitive(false);
+                    mode_row_ref.set_sensitive(has_fallback);
                     auto_row_ref.set_active(false);
                     auto_row_ref.set_sensitive(false);
-                } else if has_gpu {
+                } else if addr_opt.is_some() {
                     mode_row_ref.set_sensitive(true);
                     auto_row_ref.set_sensitive(true);
                 } else {
@@ -405,23 +425,34 @@ pub fn present_preferences(
                     }
                     profile.resources.cpu_count = pc.cpu_row.value().round() as u32;
                     profile.resources.memory_mib = (pc.mem_row.value().round() as u64) * 1024;
-                    let (selected_gpu, single_gpu_handoff): (Option<String>, bool) = pc
+                    let (selected_gpu, primary_gpu_handoff): (Option<String>, bool) = pc
                         .gpu_options
                         .get(pc.gpu_row.selected() as usize)
                         .cloned()
                         .unwrap_or((None, false));
                     let has_gpu: bool = selected_gpu.is_some();
+                    let has_fallback: bool = primary_gpu_handoff
+                        && selected_gpu.as_deref().is_some_and(|bdf: &str| {
+                            state_ref
+                                .inventory
+                                .host_display_fallback_gpu(
+                                    bdf,
+                                    &profile.resources.extra_pci_addresses,
+                                )
+                                .is_some()
+                        });
                     profile.resources.gpu_pci_address = selected_gpu;
-                    profile.resources.single_gpu_handoff = single_gpu_handoff;
+                    profile.resources.primary_gpu_handoff = primary_gpu_handoff;
                     profile.resources.secure_boot = pc.secure_boot_row.is_active();
                     profile.resources.tpm2_enabled = pc.tpm2_row.is_active();
 
-                    profile.display.mode =
-                        if single_gpu_handoff || (has_gpu && pc.disp_mode_row.selected() == 1) {
-                            DisplayMode::Direct
-                        } else {
-                            DisplayMode::Desktop
-                        };
+                    profile.display.mode = if (primary_gpu_handoff && !has_fallback)
+                        || (has_gpu && pc.disp_mode_row.selected() == 1)
+                    {
+                        DisplayMode::Direct
+                    } else {
+                        DisplayMode::Desktop
+                    };
                     if let Some((w, h, _)) = RESOLUTIONS.get(pc.res_row.selected() as usize) {
                         profile.display.width = *w;
                         profile.display.height = *h;
@@ -433,7 +464,7 @@ pub fn present_preferences(
 
                     profile.audio.output_enabled = pc.audio_out_row.is_active();
                     profile.audio.microphone_enabled = pc.mic_row.is_active();
-                    profile.autostart = !single_gpu_handoff && pc.autostart_row.is_active();
+                    profile.autostart = !primary_gpu_handoff && pc.autostart_row.is_active();
                 }
             }
             state_ref.persist_config();

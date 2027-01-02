@@ -72,10 +72,15 @@ struct DaemonArgs {
     #[arg(long, default_value_t = false)]
     allow_live_hardware: bool,
 
-    /// Explicit opt-in required before `NativeBackend` may stop the host display manager (e.g. GDM)
-    /// and hand the sole `boot_vga=1` GPU to the second OS in Single-GPU Handoff mode.
-    #[arg(long, default_value_t = false)]
-    allow_single_gpu_handoff: bool,
+    /// Explicit opt-in required before `NativeBackend` may hand the host's primary (`boot_vga=1`)
+    /// GPU to the second OS (suspending host DM on 1-GPU hosts or falling back to a secondary KMS
+    /// GPU on 2+ GPU hosts).
+    #[arg(
+        long,
+        visible_alias = "allow-single-gpu-handoff",
+        default_value_t = false
+    )]
+    allow_primary_gpu_handoff: bool,
 
     /// Optional headless oneshot mode: launch a TOML `OsProfile` directly without requiring D-Bus,
     /// monitor it until guest shutdown (`Stopped`) or `--timeout-secs`, and exit cleanly.
@@ -201,6 +206,10 @@ impl ManagerService {
 
     async fn live_hardware_allowed(&self) -> bool {
         self.allow_live_hardware
+    }
+
+    async fn primary_gpu_handoff_allowed(&self) -> bool {
+        self.allow_single_gpu_handoff
     }
 
     async fn single_gpu_handoff_allowed(&self) -> bool {
@@ -426,7 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.clock_unix_secs,
         args.pci_bdfs.clone(),
         args.allow_live_hardware,
-        args.allow_single_gpu_handoff,
+        args.allow_primary_gpu_handoff,
     );
 
     if let Some(profile_path) = args.run_profile {
@@ -465,7 +474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firmware_dir: args.firmware_dir,
         state_dir: args.state_dir,
         allow_live_hardware: args.allow_live_hardware,
-        allow_single_gpu_handoff: args.allow_single_gpu_handoff,
+        allow_single_gpu_handoff: args.allow_primary_gpu_handoff,
     };
 
     let connection_builder: zbus::connection::Builder<'_> = if args.session_bus {
@@ -532,7 +541,7 @@ mod tests {
                 memory_mib: 512,
                 gpu_pci_address: None,
                 extra_pci_addresses: Vec::new(),
-                single_gpu_handoff: false,
+                primary_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: false,
             },

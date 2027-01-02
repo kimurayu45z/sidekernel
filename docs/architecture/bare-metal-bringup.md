@@ -74,15 +74,15 @@ This guide defines the staged, lowest-risk bring-up sequence for testing SideKer
 - If a hardware experiment hangs or quarantines a slot (`dmesg | grep sidekernel`), reboot and select your untouched default Arch Linux bootloader entry (no `memmap=`, no `sidekernel.ko`).
 - Host Linux filesystems and disks are never modified by SideKernel (`HostDriverUnbindGuard` hard-blocks `boot_vga` unless explicitly authorized by an active Single-GPU Handoff guard, mounted disks, active swap, and LUKS/LVM/RAID holders).
 
-## Single-GPU Handoff Checklist (1-GPU Hosts Without iGPU)
+## Primary GPU Handoff Checklist (1-GPU Hosts & 2+ GPU Primary-Swap Mode)
 
-On hosts with exactly one GPU (e.g. Intel F-series CPU + single RTX 5070 Ti), `sidekernelctl bare-metal-plan` automatically reports `Single-GPU Handoff Mode: ELIGIBLE`. Before running live Single-GPU Handoff:
+SideKernel supports handing the host's primary (`boot_vga=1`) GPU to the second OS on both **1-GPU hosts** (`SuspendHostDisplay`: pauses GNOME and resumes on exit) and **2+ GPU hosts** (`FallbackToSecondaryGpu`: switches GNOME onto a remaining KMS-bound iGPU or secondary GPU while the second OS uses the main GPU). Before running live Primary GPU Handoff:
 
-1. **Keep remote SSH active** (`sshd.service` / Tailscale) so you can inspect `journalctl -u sidekerneld` or reboot cleanly if a guest BSOD wedges the GPU and triggers quarantine disarm.
+1. **Keep remote SSH active** (`sshd.service` / Tailscale) so you can inspect `journalctl -u sidekerneld` or reboot cleanly if a guest BSOD wedges the GPU in suspend mode (in 2+ GPU fallback mode, GNOME stays alive on the secondary GPU even on quarantine).
 2. **Stage a clean UEFI GOP VBIOS dump** at `/var/lib/sidekernel/roms/<canonical_bdf>.rom` (e.g. `/var/lib/sidekernel/roms/0000:01:00.0.rom`) because Linux sysfs `rom` reads on `boot_vga=1` GPUs often fail or return a POST-shadowed image.
-3. **Assign an isolated USB xHCI controller** (shown under `Dedicated USB xHCI Controllers` in `sidekernelctl bare-metal-plan`, via `extra_pci_addresses`) so Windows has physical keyboard/mouse input while GNOME is paused.
+3. **Assign an isolated USB xHCI controller** (shown under `Dedicated USB xHCI Controllers` in `sidekernelctl bare-metal-plan`, via `extra_pci_addresses`) so Windows has physical keyboard/mouse input during direct handoff.
 4. **Enable both opt-ins** in `/etc/sidekernel/sidekerneld.conf`:
    ```bash
-   SIDEKERNEL_EXTRA_ARGS="--allow-live-hardware --allow-single-gpu-handoff"
+   SIDEKERNEL_EXTRA_ARGS="--allow-live-hardware --allow-primary-gpu-handoff"
    ```
-5. See [single-gpu-handoff.md](single-gpu-handoff.md) and [ADR-006](decisions/2027-01-02-006-single-gpu-handoff.md) for the complete teardown, rollback, and quarantine specification.
+5. See [single-gpu-handoff.md](single-gpu-handoff.md) and [ADR-006](decisions/2027-01-02-006-single-gpu-handoff.md) for the complete unified teardown, fallback, rollback, and quarantine specification.

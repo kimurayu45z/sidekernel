@@ -197,7 +197,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                 .config
                 .borrow()
                 .default_profile()
-                .is_some_and(|p: &OsProfile| p.resources.single_gpu_handoff);
+                .is_some_and(|p: &OsProfile| p.resources.primary_gpu_handoff);
             let issue_opt: Option<ReadinessIssue> = rd.blocking_issue_for_profile(needs_handoff);
             *state_ref.readiness.borrow_mut() = rd;
             match issue_opt {
@@ -268,7 +268,14 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let active_prof: Option<OsProfile> = state_ref.active_profile();
             let can_toggle_display_mode: bool =
                 active_prof.as_ref().is_some_and(|p: &OsProfile| {
-                    p.resources.gpu_pci_address.is_some() && !p.resources.single_gpu_handoff
+                    let Some(ref bdf) = p.resources.gpu_pci_address else {
+                        return false;
+                    };
+                    !p.resources.primary_gpu_handoff
+                        || state_ref
+                            .inventory
+                            .host_display_fallback_gpu(bdf, &p.resources.extra_pci_addresses)
+                            .is_some()
                 });
             let is_desktop_mode: bool = active_prof
                 .as_ref()
@@ -423,11 +430,24 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let mut switched: bool = false;
             if let Some(pid) = state_ref.active_profile_id.borrow().clone() {
                 let mut cfg = state_ref.config.borrow_mut();
-                if let Some(profile) = cfg.find_profile_mut(&pid)
-                    && !profile.resources.single_gpu_handoff
-                {
-                    profile.display.mode = DisplayMode::Desktop;
-                    switched = true;
+                if let Some(profile) = cfg.find_profile_mut(&pid) {
+                    let allow_desktop: bool =
+                        !profile.resources.primary_gpu_handoff
+                            || profile.resources.gpu_pci_address.as_deref().is_some_and(
+                                |bdf: &str| {
+                                    state_ref
+                                        .inventory
+                                        .host_display_fallback_gpu(
+                                            bdf,
+                                            &profile.resources.extra_pci_addresses,
+                                        )
+                                        .is_some()
+                                },
+                            );
+                    if allow_desktop {
+                        profile.display.mode = DisplayMode::Desktop;
+                        switched = true;
+                    }
                 }
             }
             if !switched {
@@ -641,7 +661,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let already_running_same: bool = *state_ref.active_state.borrow()
                 == InstanceState::Running
                 && state_ref.active_profile_id.borrow().as_deref() == Some(profile.id.as_str());
-            if !profile.resources.single_gpu_handoff || already_running_same {
+            if !profile.resources.primary_gpu_handoff || already_running_same {
                 exec_cb(profile);
                 return;
             }
@@ -657,9 +677,25 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
             let Some(win) = win_weak.upgrade() else {
                 return;
             };
+            let has_fallback: bool =
+                profile
+                    .resources
+                    .gpu_pci_address
+                    .as_deref()
+                    .is_some_and(|bdf: &str| {
+                        state_ref
+                            .inventory
+                            .host_display_fallback_gpu(bdf, &profile.resources.extra_pci_addresses)
+                            .is_some()
+                    });
+            let body_text: &str = if has_fallback {
+                s.handoff_fallback_confirm_body
+            } else {
+                s.handoff_confirm_body
+            };
             let dialog: adw::AlertDialog = adw::AlertDialog::builder()
                 .heading(s.handoff_confirm_heading)
-                .body(s.handoff_confirm_body)
+                .body(body_text)
                 .build();
             dialog.add_response("cancel", s.cancel);
             dialog.add_response("launch", s.launch);
@@ -799,8 +835,18 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                     {
                         disp_cb.set_mode(profile.display.mode);
                         disp_cb.set_allow_desktop_switch(
-                            profile.resources.gpu_pci_address.is_some()
-                                && !profile.resources.single_gpu_handoff,
+                            profile.resources.gpu_pci_address.as_deref().is_some_and(
+                                |bdf: &str| {
+                                    !profile.resources.primary_gpu_handoff
+                                        || state_cb
+                                            .inventory
+                                            .host_display_fallback_gpu(
+                                                bdf,
+                                                &profile.resources.extra_pci_addresses,
+                                            )
+                                            .is_some()
+                                },
+                            ),
                         );
                     }
                     sw_cb();
@@ -1332,7 +1378,7 @@ pub fn build_main_window(app: &adw::Application, state: AppState) -> adw::Applic
                     // R43-P0-05: Never auto-launch Single-GPU Handoff profiles on startup so
                     // restarting GDM after guest exit (or pre-start rollback) never triggers an
                     // infinite GNOME teardown loop. Instead surface any last_error toast cleanly.
-                    if default_profile.resources.single_gpu_handoff {
+                    if default_profile.resources.primary_gpu_handoff {
                         let daemon_err = state_init.daemon.clone();
                         let pid_err: String = default_profile.id.clone();
                         let toast_err: adw::ToastOverlay = toast_init.clone();
@@ -1415,8 +1461,15 @@ fn register_window_actions(
                 if let Some(pid) = state_ref.active_profile_id.borrow().clone() {
                     let mut cfg = state_ref.config.borrow_mut();
                     if let Some(profile) = cfg.find_profile_mut(&pid)
-                        && profile.resources.gpu_pci_address.is_some()
-                        && !profile.resources.single_gpu_handoff
+                        && let Some(ref bdf) = profile.resources.gpu_pci_address
+                        && (!profile.resources.primary_gpu_handoff
+                            || state_ref
+                                .inventory
+                                .host_display_fallback_gpu(
+                                    bdf,
+                                    &profile.resources.extra_pci_addresses,
+                                )
+                                .is_some())
                     {
                         let toggled: DisplayMode = match profile.display.mode {
                             DisplayMode::Desktop => DisplayMode::Direct,

@@ -345,7 +345,7 @@ mod tests {
                 memory_mib: 16_384,
                 gpu_pci_address: None,
                 extra_pci_addresses: Vec::new(),
-                single_gpu_handoff: false,
+                primary_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: true,
             },

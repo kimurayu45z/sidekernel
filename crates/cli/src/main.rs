@@ -503,13 +503,19 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
                 g.option_rom_present,
                 g.option_rom_size_bytes / 1024
             );
-            if r.single_gpu_handoff_eligible {
-                println!(
-                    "  Single-GPU Handoff Mode:      ELIGIBLE (1 GPU detected; suspends host DM & reloads on exit)"
-                );
+            if r.primary_gpu_handoff_required {
+                match &r.primary_handoff_fallback_gpu {
+                    Some(fb) => println!(
+                        "  Primary-GPU Handoff Mode:     ELIGIBLE (Fallback Host Display -> {} [{}])",
+                        fb.display_name, fb.pci_address
+                    ),
+                    None => println!(
+                        "  Primary-GPU Handoff Mode:     ELIGIBLE (Suspend Host Display — no secondary KMS GPU)"
+                    ),
+                }
                 println!(
                     "  Staged VBIOS Option ROM:      {} (/var/lib/sidekernel/roms/{}.rom)",
-                    if r.single_gpu_rom_staged {
+                    if r.primary_gpu_rom_staged {
                         "PRESENT"
                     } else {
                         "NOT STAGED (recommended for boot_vga=1 GPU — pass --gpu-rom or place clean VBIOS here)"
@@ -517,7 +523,7 @@ fn print_bare_metal_plan(r: &BareMetalPreflightReport) {
                     g.pci_address
                 );
                 println!(
-                    "  Daemon Opt-In Required:       --allow-live-hardware --allow-single-gpu-handoff"
+                    "  Daemon Opt-In Required:       --allow-live-hardware --allow-primary-gpu-handoff"
                 );
             } else if matches!(
                 g.bound_driver.as_deref(),

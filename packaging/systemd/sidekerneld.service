@@ -19,7 +19,7 @@ ProtectHome=read-only
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectKernelTunables=no
-ReadWritePaths=-/sys/devices -/sys/bus/pci/drivers -/sys/bus/acpi/drivers -/sys/bus/platform/drivers -/sys/class/vtconsole
+ReadWritePaths=-/sys/devices -/sys/bus/pci -/sys/bus/acpi/drivers -/sys/bus/platform/drivers -/sys/class/vtconsole
 
 DevicePolicy=closed
 DeviceAllow=char-misc rw

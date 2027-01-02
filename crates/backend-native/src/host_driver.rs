@@ -690,13 +690,14 @@ mod tests {
                 .expect_err("must reject boot_vga GPU");
         assert!(err_gpu.to_string().contains("boot_vga"));
 
-        // Mismatched SingleGpuHandoffToken must STILL reject boot_vga=1.
+        // Mismatched PrimaryGpuHandoffToken must STILL reject boot_vga=1.
         let mut fake_wrong: crate::display_handoff::tests::FakeDisplayHandoffOps =
             crate::display_handoff::tests::FakeDisplayHandoffOps::arch_nvidia_workstation();
         fake_wrong.loaded_modules.clear();
         let wrong_guard = crate::display_handoff::HostDisplayHandoffGuard::acquire(
             fake_wrong,
             "0000:01:00.0",
+            &[],
             crate::display_handoff::tests::FakeDisplayHandoffOps::fast_config(),
         )
         .expect("wrong token guard");
@@ -713,13 +714,15 @@ mod tests {
         );
         drop(wrong_guard);
 
-        // Matching SingleGpuHandoffToken for 0000:02:00.0 authorizes unbind cleanly.
+        // Matching PrimaryGpuHandoffToken for 0000:02:00.0 authorizes unbind cleanly.
         let mut fake_ok: crate::display_handoff::tests::FakeDisplayHandoffOps =
             crate::display_handoff::tests::FakeDisplayHandoffOps::arch_nvidia_workstation();
+        fake_ok.controllers[0].bdf = String::from("0000:02:00.0");
         fake_ok.loaded_modules.clear();
         let ok_guard = crate::display_handoff::HostDisplayHandoffGuard::acquire(
             fake_ok,
             "0000:02:00.0",
+            &[],
             crate::display_handoff::tests::FakeDisplayHandoffOps::fast_config(),
         )
         .expect("matching token guard");

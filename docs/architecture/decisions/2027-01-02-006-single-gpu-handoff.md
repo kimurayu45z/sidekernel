@@ -1,28 +1,34 @@
-# ADR-006: Single-GPU Handoff Mode for Single-GPU Hosts
+# ADR-006: Unified Primary GPU Handoff Mode (1-GPU Suspend & 2+ GPU Fallback)
 
 - **Date**: 2027-01-02
-- **Status**: Accepted
+- **Status**: Accepted (Updated in Stage 19B)
 
 ## Context
 
-SideKernel's zero-hypervisor bare-metal partitioning gives the second OS exclusive physical ownership of its assigned PCIe devices. On multi-GPU hosts (dual dGPU or iGPU + dGPU), Host Linux retains `boot_vga=1` while the second OS leases a secondary GPU.
+SideKernel's zero-hypervisor bare-metal partitioning gives the second OS exclusive physical ownership of its assigned PCIe devices. Because consumer GeForce GPUs expose a single PCIe Function without SR-IOV or MIG hardware partitioning, two kernels cannot share one physical GPU concurrently.
 
-However, workstations with a single discrete GPU and no integrated GPU (such as Intel F-series CPUs paired with a single NVIDIA RTX 5070 Ti) have no secondary display controller. Consumer GeForce GPUs do not expose SR-IOV or MIG hardware partitioning, making concurrent dual-kernel GPU sharing physically impossible.
+Two real-world host configurations need Host Linux to yield its primary (`boot_vga=1`) GPU:
+1. **Single-GPU workstations** (e.g. Intel F-series CPU + sole RTX 5070 Ti): no secondary GPU exists for Host Linux.
+2. **Multi-GPU workstations where Linux boots on the main dGPU** (e.g. RTX 5070 Ti as `boot_vga=1` for daily Linux 3D/AI work + secondary iGPU or RTX 3050): the user wants to hand the main dGPU to Windows on demand and have Linux GNOME fall back to the secondary GPU without changing BIOS settings or rebooting.
 
 ## Decision
 
-1. **Topology-Driven Policy Split**:
-   - **2+ GPUs**: Keep strict multi-GPU mode (`boot_vga=1` unconditionally reserved for Host Linux; user chooses among passthrough-eligible secondary GPUs or Virtual Display).
-   - **1 GPU (`gpus.len() == 1 && passthrough_eligible`)**: Support **Single-GPU Handoff Mode**, in which `sidekerneld` temporarily stops the host display manager (e.g. `gdm.service`), stops NVIDIA helper daemons (`nvidia-persistenced`), unbinds modular `(M)` VT consoles and boot platform framebuffers, unloads NVIDIA kernel modules (`nvidia_drm` → `nvidia`), hands the sole GPU exclusively to the second OS in `DisplayMode::Direct`, and restores host graphics cleanly upon guest exit.
-2. **Defense-in-Depth Safety Gates**:
-   - Require four independent approvals before unbinding `boot_vga=1`: 1-GPU inventory check, `ResourceLeaseManager` single-GPU check, daemon `--allow-single-gpu-handoff` opt-in, and a sealed `SingleGpuHandoffToken` minted only by an active `HostDisplayHandoffGuard`.
-   - Hold `HostDisplayHandoffGuard` outside the worker reboot loop so guest restarts do not bounce GDM, and disarm restore strictly on partition quarantine so `nvidia` / GDM are never reloaded onto a wedged GPU (preserving SSH access).
-   - Fail closed before `SK_ADD_PCI` / `SK_START` if no valid X64 UEFI GOP Option ROM is available (via `--gpu-rom`, `/var/lib/sidekernel/roms/<bdf>.rom`, or sysfs), automatically rolling back to GNOME.
-3. **Desktop UX & Loop Prevention**:
-   - Lock Single-GPU Handoff profiles to `DisplayMode::Direct`, disable `autostart`, suppress startup auto-launch on GDM restart, and require explicit confirmation via `AdwAlertDialog` before pausing GNOME.
+1. **Single Shared Handoff Component (`HostDisplayHandoffGuard`)**:
+   - Unify both topologies under `ResourceAllocation.primary_gpu_handoff: bool` (`#[serde(default, alias = "single_gpu_handoff")]`) and `--allow-primary-gpu-handoff` (alias `--allow-single-gpu-handoff`).
+   - At runtime, inspect host PCI class `0x03` devices to choose `PrimaryGpuHandoffStrategy`:
+     - `FallbackToSecondaryGpu` when another non-leased GPU has an active host KMS driver (`nvidia` / `amdgpu` / `xe` / `i915` / `nouveau`) and `/drm/card*`.
+     - `SuspendHostDisplay` otherwise (1-GPU hosts or 2+ GPU hosts without a KMS fallback GPU).
+2. **`driver_override` Fencing Without Kernel C Changes**:
+   - Write `"sidekernel-handoff\n"` to `/sys/bus/pci/devices/<primary_bdf>/driver_override` (clear strictly with 1-byte `b"\n"`), enabling both heterogeneous (`nvidia` + `i915`/`amdgpu`) and homogeneous dual-NVIDIA (`nvidia` + `nvidia`) fallback swaps without touching `kernel/sidekernel.ko`.
+   - Re-assert `"sidekernel-handoff\n"` via `reassert_after_reboot()` after `SK_RELEASE` clears `driver_override` during guest restarts.
+3. **Preserve Live User Sessions & Quarantine Safety**:
+   - During fallback restore, hot-rebind `primary_bdf` via `/sys/bus/pci/drivers_probe` and only restart the display manager when `loginctl` confirms no active `Class=user` graphical session is running on the fallback GPU.
+   - On partition quarantine, `disarm()` suppresses primary GPU reload/reprobe — preserving SSH in suspend mode and keeping GNOME fully usable on the fallback GPU in fallback mode.
+4. **Desktop UX & Defaults**:
+   - Keep secondary GPU assignment as the zero-bounce default on 2+ GPU hosts while exposing `<Primary GPU> (Handoff)` in Preferences on all hosts with a passthrough-eligible primary GPU.
+   - Lock `DisplayMode::Direct` only when no fallback GPU exists; keep `autostart` disabled and prompt with `AdwAlertDialog` before bouncing the display manager.
 
 ## Consequences
 
-- Single-GPU workstations can run unmodified bare-metal Windows 11 with full GPU acceleration and zero hypervisor without rebooting Host Linux, while multi-GPU hosts retain uninterrupted dual-desktop isolation with zero regression to `boot_vga=1` safety guarantees.
-- `packaging/systemd/sidekerneld.service` adds `CAP_SYS_MODULE`, `CAP_SYS_PTRACE`, and `ReadWritePaths=-/sys/class/vtconsole` so ordered NVIDIA module unload/reload and cross-UID `/proc/<pid>/{fd,maps}` holder drain work cleanly under systemd sandboxing.
-- If a guest BSOD leaves the sole GPU in an unresettable state, Host Linux remains reachable via `sshd` / `tailscaled`, though a host reboot is required to recover local display output.
+- Both 1-GPU and 2+ GPU users share one audited handoff state machine (`display_handoff.rs`) with zero duplication and zero kernel module changes.
+- `packaging/systemd/sidekerneld.service` includes `CAP_SYS_MODULE`, `CAP_SYS_PTRACE`, and `ReadWritePaths=-/sys/bus/pci` (for `drivers_probe`) + `-/sys/class/vtconsole`.

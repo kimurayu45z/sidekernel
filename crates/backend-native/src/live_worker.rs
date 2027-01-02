@@ -283,36 +283,53 @@ impl NativeRuntimeRegistry {
         let sim_handoff_factory: Option<SimulatedDisplayHandoffFactory> =
             self.simulated_handoff_factory.clone();
 
-        // Phase 1 (`R43-P0-04` & `R44-P1-03`): Non-destructive synchronous preflight BEFORE
-        // touching GDM or returning from D-Bus `StartProfileToml` for live Single-GPU Handoff!
-        if profile.resources.single_gpu_handoff {
+        // Phase 1 (`R43-P0-04`, `R44-P1-03`, `R45-P0-02`): Non-destructive synchronous preflight
+        // BEFORE touching GDM or returning from D-Bus `StartProfileToml` for live Primary GPU Handoff!
+        if profile.resources.primary_gpu_handoff {
             let raw_gpu: &str = profile
                 .resources
                 .gpu_pci_address
                 .as_deref()
                 .ok_or_else(|| {
                     CoreError::InvalidConfig(String::from(
-                        "Single-GPU Handoff requires profile.resources.gpu_pci_address to be set",
+                        "Primary GPU Handoff requires profile.resources.gpu_pci_address to be set",
                     ))
                 })?;
             let canonical_gpu: String = canonicalize_pci_bdf(raw_gpu)?;
-            if profile.display.mode != DisplayMode::Direct {
-                return Err(CoreError::InvalidConfig(String::from(
-                    "Single-GPU Handoff requires DisplayMode::Direct",
-                )));
-            }
             if sim_hook.is_none() {
                 let mut live_ops: LinuxSystemDisplayHandoffOps =
                     LinuxSystemDisplayHandoffOps::new();
-                let gpu_count: usize = live_ops.count_host_pci_display_controllers()?;
-                if gpu_count != 1 {
+                let controllers: Vec<crate::display_handoff::DisplayControllerInfo> =
+                    live_ops.list_host_pci_display_controllers()?;
+                if !controllers
+                    .iter()
+                    .any(|c: &crate::display_handoff::DisplayControllerInfo| {
+                        c.bdf.eq_ignore_ascii_case(&canonical_gpu)
+                    })
+                {
                     return Err(CoreError::InvalidConfig(format!(
-                        "Single-GPU Handoff requires exactly 1 PCI display controller on host (detected {gpu_count})"
+                        "Primary GPU Handoff gpu_pci_address '{canonical_gpu}' is not a PCI Display Controller (class 0x03)"
                     )));
                 }
-                if !live_ops.is_pci_display_controller(&canonical_gpu)? {
-                    return Err(CoreError::InvalidConfig(format!(
-                        "Single-GPU Handoff gpu_pci_address '{canonical_gpu}' is not a PCI Display Controller (class 0x03)"
+                let mut all_extra_bdfs: Vec<String> = profile.resources.extra_pci_addresses.clone();
+                all_extra_bdfs.extend(extra_pci_bdfs.iter().cloned());
+                let has_fallback_kms: bool =
+                    controllers
+                        .iter()
+                        .any(|c: &crate::display_handoff::DisplayControllerInfo| {
+                            !c.bdf.eq_ignore_ascii_case(&canonical_gpu)
+                                && !all_extra_bdfs
+                                    .iter()
+                                    .any(|ex: &String| ex.eq_ignore_ascii_case(&c.bdf))
+                                && c.has_drm_card
+                                && matches!(
+                                    c.driver.as_deref(),
+                                    Some("nvidia" | "amdgpu" | "xe" | "i915" | "nouveau")
+                                )
+                        });
+                if !has_fallback_kms && profile.display.mode != DisplayMode::Direct {
+                    return Err(CoreError::InvalidConfig(String::from(
+                        "Primary GPU Handoff without a secondary KMS fallback GPU requires DisplayMode::Direct",
                     )));
                 }
                 let _preflight_spec: NativeLaunchSpec = discover_live_launch_spec(
@@ -352,7 +369,7 @@ impl NativeRuntimeRegistry {
         }
 
         let detached_live_handoff: bool =
-            profile.resources.single_gpu_handoff && sim_hook.is_none();
+            profile.resources.primary_gpu_handoff && sim_hook.is_none();
 
         let status: Arc<Mutex<InstanceStatus>> = Arc::new(Mutex::new(InstanceStatus {
             profile_id: profile.id.clone(),
@@ -472,17 +489,17 @@ fn run_control_plane_worker(
             Some(ready_tx)
         };
 
-    // R43-P0-02: Acquire `HostDisplayHandoffGuard` OUTSIDE the reboot loop so guest restarts
-    // (`SessionExit::Reboot`) do NOT bounce `gdm.service` or reload `nvidia` mid-reboot!
+    // R43-P0-02 & R45-P0-01: Acquire `HostDisplayHandoffGuard` OUTSIDE the reboot loop so guest
+    // restarts (`SessionExit::Reboot`) do NOT bounce `gdm.service` or reload `nvidia` mid-reboot!
     let mut display_handoff_guard: Option<HostDisplayHandoffGuard<Box<dyn DisplayHandoffOps>>> =
-        if profile.resources.single_gpu_handoff {
+        if profile.resources.primary_gpu_handoff {
             let gpu_bdf: String = match profile
                 .resources
                 .gpu_pci_address
                 .as_deref()
                 .ok_or_else(|| {
                     CoreError::InvalidConfig(String::from(
-                        "Single-GPU Handoff requires gpu_pci_address",
+                        "Primary GPU Handoff requires gpu_pci_address",
                     ))
                 })
                 .and_then(canonicalize_pci_bdf)
@@ -496,6 +513,8 @@ fn run_control_plane_worker(
                     return;
                 }
             };
+            let mut all_leased: Vec<String> = profile.resources.extra_pci_addresses.clone();
+            all_leased.extend(extra_pci_bdfs.iter().cloned());
             let (ops, cfg): (Box<dyn DisplayHandoffOps>, DisplayHandoffConfig) =
                 if let Some(ref factory) = sim_handoff_factory {
                     factory()
@@ -505,7 +524,7 @@ fn run_control_plane_worker(
                         DisplayHandoffConfig::default(),
                     )
                 };
-            match HostDisplayHandoffGuard::acquire(ops, &gpu_bdf, cfg) {
+            match HostDisplayHandoffGuard::acquire(ops, &gpu_bdf, &all_leased, cfg) {
                 Ok(guard) => Some(guard),
                 Err(err) => {
                     record_terminal_state(&status, InstanceState::Failed, Some(err.to_string()));
@@ -543,7 +562,7 @@ fn run_control_plane_worker(
                         identity_map_gib: spec.identity_map_gib,
                         extra_kstg_blobs: &spec.extra_kstg_blobs,
                         gpu_rom_override: gpu_rom_path.as_deref(),
-                        single_gpu_handoff: profile.resources.single_gpu_handoff,
+                        single_gpu_handoff: profile.resources.primary_gpu_handoff,
                         primary_gpu_token: handoff_token.as_ref(),
                     },
                     sim_kernel,
@@ -572,6 +591,19 @@ fn run_control_plane_worker(
             match exit {
                 SessionExit::Reboot => {
                     drop(session);
+                    // R45-P0-01: `SK_RELEASE` clears `driver_override` to `NULL`; re-pin
+                    // `"sidekernel-handoff"` immediately before generation N+1 starts!
+                    if let Some(ref mut g) = display_handoff_guard
+                        && let Err(err) = g.reassert_after_reboot()
+                    {
+                        drop(display_handoff_guard);
+                        record_terminal_state(
+                            &status,
+                            InstanceState::Failed,
+                            Some(err.to_string()),
+                        );
+                        return;
+                    }
                 }
                 SessionExit::Terminal {
                     state,
@@ -618,7 +650,7 @@ fn run_control_plane_worker(
                     identity_map_gib: spec.identity_map_gib,
                     extra_kstg_blobs: &spec.extra_kstg_blobs,
                     gpu_rom_override: gpu_rom_path.as_deref(),
-                    single_gpu_handoff: profile.resources.single_gpu_handoff,
+                    single_gpu_handoff: profile.resources.primary_gpu_handoff,
                     primary_gpu_token: handoff_token.as_ref(),
                 })
             });
@@ -644,6 +676,19 @@ fn run_control_plane_worker(
             match exit {
                 SessionExit::Reboot => {
                     drop(session);
+                    // R45-P0-01: `SK_RELEASE` clears `driver_override` to `NULL`; re-pin
+                    // `"sidekernel-handoff"` immediately before generation N+1 starts!
+                    if let Some(ref mut g) = display_handoff_guard
+                        && let Err(err) = g.reassert_after_reboot()
+                    {
+                        drop(display_handoff_guard);
+                        record_terminal_state(
+                            &status,
+                            InstanceState::Failed,
+                            Some(err.to_string()),
+                        );
+                        return;
+                    }
                 }
                 SessionExit::Terminal {
                     state,
@@ -879,7 +924,7 @@ mod tests {
                 memory_mib: 512,
                 gpu_pci_address: None,
                 extra_pci_addresses: Vec::new(),
-                single_gpu_handoff: false,
+                primary_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: false,
             },
@@ -1173,7 +1218,7 @@ mod tests {
 
         let mut profile: OsProfile = test_profile("stage19-handoff-reboot");
         profile.resources.gpu_pci_address = Some(String::from("0000:01:00.0"));
-        profile.resources.single_gpu_handoff = true;
+        profile.resources.primary_gpu_handoff = true;
         profile.display.mode = DisplayMode::Direct;
 
         backend

@@ -234,10 +234,16 @@ impl DaemonClient {
             .call_manager("LiveHardwareAllowed", &())
             .await
             .unwrap_or(false);
-        let single_gpu_handoff_allowed: bool = self
-            .call_manager("SingleGpuHandoffAllowed", &())
+        let single_gpu_handoff_allowed: bool = match self
+            .call_manager::<(), bool>("PrimaryGpuHandoffAllowed", &())
             .await
-            .unwrap_or(false);
+        {
+            Ok(v) => v,
+            Err(_) => self
+                .call_manager("SingleGpuHandoffAllowed", &())
+                .await
+                .unwrap_or(false),
+        };
         let active_raw: String = self
             .call_manager("ActiveProfileId", &())
             .await
@@ -529,7 +535,7 @@ mod tests {
                 memory_mib: 16_384,
                 gpu_pci_address: Some(String::from("0000:06:00.0")),
                 extra_pci_addresses: Vec::new(),
-                single_gpu_handoff: false,
+                primary_gpu_handoff: false,
                 secure_boot: true,
                 tpm2_enabled: true,
             },

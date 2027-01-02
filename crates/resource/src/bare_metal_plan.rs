@@ -107,11 +107,13 @@ pub struct BareMetalPreflightReport {
     pub cmdline_audit: CmdlineAudit,
     pub host_primary_gpu: Option<GpuDevice>,
     pub guest_gpu: Option<GpuDevice>,
-    /// `true` when the host has exactly 1 passthrough-eligible GPU and `guest_gpu` is selected
-    /// via Single-GPU Handoff mode (suspending host GNOME / GPU driver while the second OS runs).
-    pub single_gpu_handoff_eligible: bool,
+    /// `true` when `guest_gpu` is the host primary (`boot_vga=1`) GPU requiring Primary GPU Handoff.
+    pub primary_gpu_handoff_required: bool,
+    /// Optional remaining KMS-bound GPU that Host Linux GNOME falls back to during Primary GPU
+    /// Handoff (`Some` -> `FallbackToSecondaryGpu`, `None` -> `SuspendHostDisplay`).
+    pub primary_handoff_fallback_gpu: Option<GpuDevice>,
     /// `true` when a staged clean VBIOS Option ROM exists at `/var/lib/sidekernel/roms/<bdf>.rom`.
-    pub single_gpu_rom_staged: bool,
+    pub primary_gpu_rom_staged: bool,
     pub guest_gpu_group_endpoints: Vec<String>,
     pub unmounted_disks: Vec<StorageDevice>,
     pub usb_controllers: Vec<UsbControllerDevice>,
@@ -610,8 +612,6 @@ pub fn build_preflight_report_with_options(
         .find(|g: &&GpuDevice| g.is_primary_host_gpu)
         .cloned();
 
-    let single_gpu_handoff_eligible: bool = inventory.single_gpu_handoff_candidate().is_some();
-
     let guest_gpu: Option<GpuDevice> = match requested_gpu_bdf {
         Some(bdf) => inventory
             .gpus
@@ -624,14 +624,27 @@ pub fn build_preflight_report_with_options(
             .cloned(),
     };
 
-    let single_gpu_rom_staged: bool = if single_gpu_handoff_eligible && let Some(ref g) = guest_gpu
-    {
-        Path::new("/var/lib/sidekernel/roms")
-            .join(format!("{}.rom", g.pci_address))
-            .is_file()
-    } else {
-        false
-    };
+    let primary_gpu_handoff_required: bool = guest_gpu
+        .as_ref()
+        .is_some_and(|g: &GpuDevice| g.is_primary_host_gpu && g.passthrough_eligible);
+
+    let primary_handoff_fallback_gpu: Option<GpuDevice> =
+        if primary_gpu_handoff_required && let Some(ref g) = guest_gpu {
+            inventory
+                .host_display_fallback_gpu(&g.pci_address, &[])
+                .cloned()
+        } else {
+            None
+        };
+
+    let primary_gpu_rom_staged: bool =
+        if primary_gpu_handoff_required && let Some(ref g) = guest_gpu {
+            Path::new("/var/lib/sidekernel/roms")
+                .join(format!("{}.rom", g.pci_address))
+                .is_file()
+        } else {
+            false
+        };
 
     let guest_gpu_group_endpoints: Vec<String> = guest_gpu
         .as_ref()
@@ -729,8 +742,9 @@ pub fn build_preflight_report_with_options(
         cmdline_audit,
         host_primary_gpu,
         guest_gpu,
-        single_gpu_handoff_eligible,
-        single_gpu_rom_staged,
+        primary_gpu_handoff_required,
+        primary_handoff_fallback_gpu,
+        primary_gpu_rom_staged,
         guest_gpu_group_endpoints,
         unmounted_disks,
         usb_controllers,

@@ -257,17 +257,49 @@ impl HardwareInventory {
         found
     }
 
-    /// Returns the sole host GPU when Single-GPU Handoff mode is eligible.
+    /// Returns the sole host GPU when Single-GPU Handoff mode is the default recommendation.
     ///
     /// Strictly returns `None` whenever the host has 2 or more GPUs (where multi-GPU secondary
-    /// assignment applies and `boot_vga=1` must remain reserved for Host Linux) or when the sole
-    /// GPU is not IOMMU passthrough-eligible.
+    /// assignment avoids bouncing the display manager by default) or when the sole GPU is not
+    /// IOMMU passthrough-eligible.
     pub fn single_gpu_handoff_candidate(&self) -> Option<&GpuDevice> {
         if self.gpus.len() == 1 && self.gpus[0].passthrough_eligible {
             Some(&self.gpus[0])
         } else {
             None
         }
+    }
+
+    /// Returns the host's primary (`boot_vga=1`) GPU when it is IOMMU passthrough-eligible for
+    /// user-selected Primary GPU Handoff (on either 1-GPU or 2+ GPU hosts).
+    pub fn primary_gpu_handoff_candidate(&self) -> Option<&GpuDevice> {
+        if let Some(primary) = self
+            .gpus
+            .iter()
+            .find(|g: &&GpuDevice| g.is_primary_host_gpu && g.passthrough_eligible)
+        {
+            return Some(primary);
+        }
+        self.single_gpu_handoff_candidate()
+    }
+
+    /// Returns a remaining host KMS-driven GPU suitable as a GNOME fallback display when handing
+    /// off `primary_bdf` on a 2+ GPU host (`R45-P0-02`).
+    pub fn host_display_fallback_gpu(
+        &self,
+        primary_bdf: &str,
+        extra_leased_bdfs: &[String],
+    ) -> Option<&GpuDevice> {
+        self.gpus.iter().find(|g: &&GpuDevice| {
+            !g.pci_address.eq_ignore_ascii_case(primary_bdf)
+                && !extra_leased_bdfs
+                    .iter()
+                    .any(|ex: &String| ex.eq_ignore_ascii_case(&g.pci_address))
+                && matches!(
+                    g.bound_driver.as_deref(),
+                    Some("nvidia" | "amdgpu" | "xe" | "i915" | "nouveau")
+                )
+        })
     }
 
     /// Returns the first isolated xHCI USB controller safe to hand to the second OS without

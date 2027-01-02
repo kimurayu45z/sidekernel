@@ -79,7 +79,7 @@ fn format_hw_parts(
                 .find(|g: &&GpuDevice| &g.pci_address == addr)
                 .map(|g: &GpuDevice| g.vendor_name.clone())
                 .unwrap_or_else(|| addr.clone());
-            if rec.single_gpu_handoff {
+            if rec.primary_gpu_handoff {
                 format!("{vendor} ({})", s.handoff_tag)
             } else {
                 vendor
